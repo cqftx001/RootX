@@ -3,7 +3,15 @@ name = "rootcause-agent"
 version = "0.1.0"
 description = "Read-only, rules-first incident diagnosis agent for the StreamHub backend"
 requires-python = ">=3.13,<3.14"
-dependencies = ["pydantic==2.14.4"]
+dependencies = [
+    "confluent-kafka==2.16.2",
+    "cryptography==51.0.1",
+    "httpx==0.29.0",
+    "pydantic==2.14.4",
+    "pydantic-settings==2.16.4",
+    "pymysql==1.2.4",
+    "redis==8.2.1",
+]
 
 [dependency-groups]
 dev = [
@@ -22,7 +30,8 @@ packages = ["rootcause"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--strict-markers --strict-config"
+addopts = "--strict-markers --strict-config -m 'not lab'"
+markers = ["lab: needs the running lab (python -m lab up); select with -m lab"]
 
 [tool.ruff]
 line-length = 110

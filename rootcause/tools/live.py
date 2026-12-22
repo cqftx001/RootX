@@ -1,0 +1,364 @@
+"""Answers tool calls from the running lab, through accounts that cannot write."""
+
+import json
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
+from typing import Any, Literal
+
+import httpx
+import pymysql
+from confluent_kafka import ConsumerGroupTopicPartitions as GroupPartitions
+from confluent_kafka import KafkaError, KafkaException, TopicPartition
+from confluent_kafka.admin import AdminClient, OffsetSpec
+from pymysql.cursors import DictCursor
+from redis.cluster import RedisCluster
+from redis.exceptions import NoPermissionError, RedisClusterException, RedisError
+from redis.exceptions import TimeoutError as RedisTimeout
+
+from rootcause.config import ReadOnlySettings
+from rootcause.contracts.base import ErrorCode
+from rootcause.resources import INVENTORY, redis_keys
+from rootcause.tools import models as m
+from rootcause.tools.errors import ToolFailure
+from rootcause.tools.toolbox import Observation
+
+SCHEMA = "streamhub"
+_CLOCK_SKEW = timedelta(seconds=5)
+
+_PROMQL: dict[str, Callable[[str], str]] = {
+    "produce_rate": lambda t: f'sum(rate(kafka_topic_partition_current_offset{{topic="{t}"}}[30s]))',
+    "consume_rate": lambda g: (
+        f'sum(rate(kafka_consumergroup_current_offset{{consumergroup="{g}",'
+        f'topic="{INVENTORY.consumer_groups[g]}"}}[30s]))'
+    ),
+    # The exporter reports -1 for partitions without a committed offset. They are left out here, so this can
+    # be too low for a group that never committed; kafka_group_describe reports such a lag as unknown.
+    "group_lag": lambda g: f'sum(kafka_consumergroup_lag{{consumergroup="{g}"}} >= 0)',
+    "group_members": lambda g: f'max(kafka_consumergroup_members{{consumergroup="{g}"}})',
+    "service_up": lambda s: f'min(up{{service="{s}"}})',
+}
+
+
+def _utc(value: datetime | None) -> datetime | None:
+    return value.replace(tzinfo=UTC) if value else None
+
+
+def _from_millis(score: float) -> datetime:
+    return datetime.fromtimestamp(score / 1000, UTC)
+
+
+class LiveBackend:
+    source: Literal["live"] = "live"
+    snapshot_id = None
+
+    def __init__(self, settings: ReadOnlySettings) -> None:
+        self._settings = settings
+        self._timeout = settings.timeout_seconds
+        self._redis_client: RedisCluster | None = None
+        self._tools: dict[str, Callable[[Any], Any]] = {
+            "get_video_state": self._video_state,
+            "check_follow_relation": self._follow_relation,
+            "get_fanout_mode": self._fanout_mode,
+            "check_inbox_membership": lambda a: self._membership(redis_keys.inbox(a.viewer_id), a.video_id),
+            "check_outbox_membership": lambda a: self._membership(redis_keys.outbox(a.author_id), a.video_id),
+            "check_pull_follow": self._pull_follow,
+            "kafka_group_describe": self._group,
+            "mysql_top_digests": self._top_digests,
+            "mysql_explain": self._explain,
+            "mysql_table_indexes": self._table_indexes,
+            "prom_query_range": self._range,
+        }
+
+    def run(self, tool: str, args: Any) -> Observation:
+        observed_at = datetime.now(UTC)
+        try:
+            data = self._tools[tool](args)
+        except pymysql.MySQLError as error:
+            raise _mysql_failure(error) from None
+        except RedisTimeout:
+            raise ToolFailure(ErrorCode.TIMEOUT, "redis timed out") from None
+        except NoPermissionError:
+            raise ToolFailure(ErrorCode.QUERY_REJECTED, "redis refused the command") from None
+        except (RedisError, RedisClusterException):  # the second one is not a RedisError
+            raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "redis is unavailable") from None
+        except KafkaException as error:
+            raise _kafka_failure(error) from None
+        except httpx.TimeoutException:
+            raise ToolFailure(ErrorCode.TIMEOUT, "prometheus timed out") from None
+        except httpx.HTTPError:
+            raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "prometheus is unavailable") from None
+        except (LookupError, ValueError, TypeError):  # not the documented shape
+            raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "the source gave an unexpected answer") from None
+        complete = True
+        if isinstance(data, m.Series):
+            observed_at = data.samples[-1].at
+            steps = (args.window.end - args.window.start).total_seconds() // args.step_seconds
+            complete = len(data.samples) > steps
+        available_at = max(observed_at, datetime.now(UTC))
+        return Observation(data, observed_at=observed_at, available_at=available_at, complete=complete)
+
+    # ---- MySQL ----
+
+    def _query(
+        self, sql: str, params: tuple[Any, ...] = (), schema: str | None = None
+    ) -> list[dict[str, Any]]:
+        """Runs one statement. Without a default schema the agent's own queries stay out of StreamHub's
+        statement statistics."""
+        connection = pymysql.connect(
+            host=self._settings.mysql_host,
+            port=self._settings.mysql_port,
+            user=self._settings.mysql_user,
+            password=self._settings.mysql_password.get_secret_value(),
+            database=schema,
+            connect_timeout=self._timeout,
+            read_timeout=self._timeout,
+            init_command=f"SET SESSION time_zone = '+00:00', max_execution_time = {self._timeout * 1000},"
+            " transaction_read_only = ON",
+            autocommit=True,
+            cursorclass=DictCursor,
+        )
+        with connection, connection.cursor() as cursor:
+            cursor.execute(sql, params or None)
+            return list(cursor.fetchall())
+
+    def _video_state(self, args: m.VideoArgs) -> m.VideoState:
+        rows = self._query(
+            f"SELECT author_id, status, published_at, deleted_at, next_dispatch_at IS NOT NULL AS pending"
+            f" FROM {SCHEMA}.video_info WHERE id = %s",
+            (args.video_id,),
+        )
+        if not rows:
+            return m.VideoState(exists=False)
+        row = rows[0]
+        return m.VideoState(
+            exists=True,
+            author_id=str(row["author_id"]),
+            status=row["status"],
+            published_at=_utc(row["published_at"]),
+            deleted_at=_utc(row["deleted_at"]),
+            dispatch_pending=bool(row["pending"]),
+        )
+
+    def _follow_relation(self, args: m.RelationArgs) -> m.FollowRelation:
+        rows = self._query(
+            f"SELECT created_at FROM {SCHEMA}.user_follow WHERE follower_id = %s AND followee_id = %s",
+            (args.viewer_id, args.author_id),
+        )
+        return m.FollowRelation(following=bool(rows), since=_utc(rows[0]["created_at"]) if rows else None)
+
+    def _fanout_mode(self, args: m.AuthorArgs) -> m.FanoutModeState:
+        rows = self._query(
+            f"SELECT fanout_mode, upgrade_requested, follower_count FROM {SCHEMA}.user_stat"
+            " WHERE user_id = %s",
+            (args.author_id,),
+        )
+        row = rows[0] if rows else None
+        return m.FanoutModeState(
+            stored_mode=row["fanout_mode"] if row else None,
+            cached_mode=self._redis().get(redis_keys.fanout_mode(args.author_id)),
+            upgrade_requested=bool(row and row["upgrade_requested"]),
+            follower_count=row["follower_count"] if row else None,
+        )
+
+    def _top_digests(self, args: m.TopDigestsArgs) -> m.DigestList:
+        rows = self._query(
+            "SELECT digest, digest_text, count_star, sum_timer_wait, max_timer_wait, sum_rows_examined,"
+            " sum_rows_sent FROM performance_schema.events_statements_summary_by_digest"
+            " WHERE schema_name = %s AND digest_text LIKE 'SELECT%%' ORDER BY sum_timer_wait DESC LIMIT %s",
+            (SCHEMA, args.limit),
+        )
+        return m.DigestList(
+            digests=[
+                m.DigestStat(
+                    digest_id=row["DIGEST"],
+                    statement=row["DIGEST_TEXT"],
+                    executions=row["COUNT_STAR"],
+                    total_ms=row["SUM_TIMER_WAIT"] / 1e9,  # picoseconds
+                    max_ms=row["MAX_TIMER_WAIT"] / 1e9,
+                    rows_examined=row["SUM_ROWS_EXAMINED"],
+                    rows_sent=row["SUM_ROWS_SENT"],
+                )
+                for row in ({key.upper(): value for key, value in raw.items()} for raw in rows)
+            ]
+        )
+
+    def _explain(self, args: m.ExplainArgs) -> m.ExplainPlan:
+        rows = self._query(
+            "SELECT query_sample_text AS sample FROM performance_schema.events_statements_summary_by_digest"
+            " WHERE schema_name = %s AND digest = %s",
+            (SCHEMA, args.digest_id),
+        )
+        if not rows:
+            raise ToolFailure(ErrorCode.UNKNOWN_TARGET, "no such statement digest")
+        sample = rows[0]["sample"]
+        if not is_explainable(sample):
+            raise ToolFailure(ErrorCode.QUERY_REJECTED, "only a complete SELECT sample can be explained")
+        # The text comes from MySQL's own statistics, never from the caller, and EXPLAIN does not run it.
+        plan = json.loads(self._query(f"EXPLAIN FORMAT=JSON {sample}", schema=SCHEMA)[0]["EXPLAIN"])
+        accesses = list(read_accesses(plan))
+        if not accesses:
+            raise ToolFailure(ErrorCode.QUERY_REJECTED, "the statement reads no table")
+        return m.ExplainPlan(digest_id=args.digest_id, accesses=accesses)
+
+    def _table_indexes(self, args: m.TableArgs) -> m.TableIndexes:
+        rows = self._query(
+            "SELECT index_name AS name, column_name AS col FROM information_schema.statistics"
+            " WHERE table_schema = %s AND table_name = %s ORDER BY index_name, seq_in_index",
+            (SCHEMA, args.table),
+        )
+        if not rows:  # every registered table has a primary key, so nothing visible means no access
+            raise ToolFailure(ErrorCode.QUERY_REJECTED, "this table is not visible to the read-only account")
+        indexes: dict[str, list[str]] = {}
+        for row in rows:
+            indexes.setdefault(row["name"], []).append(row["col"])
+        missing = [name for name in INVENTORY.tables[args.table] if name not in indexes]
+        return m.TableIndexes(table=args.table, indexes=indexes, missing=missing)
+
+    # ---- Redis ----
+
+    def _redis(self) -> RedisCluster:
+        if self._redis_client is None:
+            self._redis_client = RedisCluster(
+                host=self._settings.redis_host,
+                port=self._settings.redis_port,
+                username=self._settings.redis_user,
+                password=self._settings.redis_password.get_secret_value(),
+                socket_timeout=self._timeout,
+                socket_connect_timeout=self._timeout,
+                decode_responses=True,
+            )
+        return self._redis_client
+
+    def _membership(self, key: str, video_id: str) -> m.TimelineMembership:
+        pipe = self._redis().pipeline()  # one key, one node, one round trip
+        pipe.zscore(key, video_id)
+        pipe.zcard(key)
+        pipe.zrange(key, 0, 0, withscores=True)
+        score, size, oldest = pipe.execute()
+        return m.TimelineMembership(
+            present=score is not None,
+            published_at=None if score is None else _from_millis(float(score)),
+            size=size,
+            oldest_at=_from_millis(float(oldest[0][1])) if oldest else None,
+        )
+
+    def _pull_follow(self, args: m.RelationArgs) -> m.PullFollowState:
+        key = redis_keys.pull_follow(args.viewer_id)
+        pipe = self._redis().pipeline()
+        pipe.sismember(key, args.author_id)
+        pipe.scard(key)
+        present, size = pipe.execute()
+        return m.PullFollowState(present=bool(present), size=size)
+
+    # ---- Kafka: describe and list offsets only ----
+
+    def _group(self, args: m.GroupArgs) -> m.GroupState:
+        admin = AdminClient(
+            {
+                "bootstrap.servers": self._settings.kafka_bootstrap,
+                "log_level": 0,
+                "socket.timeout.ms": self._timeout * 1000,
+            }
+        )
+        topic = INVENTORY.consumer_groups[args.group]
+        metadata = admin.list_topics(topic, timeout=self._timeout).topics[topic]
+        if metadata.error is not None:
+            raise KafkaException(metadata.error)
+        partitions = [TopicPartition(topic, number) for number in sorted(metadata.partitions)]
+        options = {"request_timeout": self._timeout}
+        described = admin.describe_consumer_groups([args.group], **options)[args.group]
+        committed = admin.list_consumer_group_offsets([GroupPartitions(args.group, partitions)], **options)
+        ends = admin.list_offsets({p: OffsetSpec.latest() for p in partitions}, **options)
+        group = described.result()
+        offsets = {p.partition: p.offset for p in committed[args.group].result().topic_partitions}
+        return m.GroupState(
+            state=group.state.name,
+            members=len(group.members),
+            partitions=[
+                m.PartitionOffset(
+                    partition=p.partition,
+                    end=ends[p].result().offset,
+                    # Negative offsets mean "nothing committed", which is not the same as offset 0.
+                    committed=offsets[p.partition] if offsets.get(p.partition, -1) >= 0 else None,
+                )
+                for p in partitions
+            ],
+        )
+
+    # ---- Prometheus ----
+
+    def _range(self, args: m.RangeArgs) -> m.Series:
+        if args.window.end > datetime.now(UTC) + _CLOCK_SKEW:
+            raise ToolFailure(ErrorCode.QUERY_REJECTED, "the window ends in the future")
+        response = httpx.get(
+            f"{self._settings.prometheus_url}/api/v1/query_range",
+            params={
+                "query": _PROMQL[args.metric](args.target),
+                "start": args.window.start.timestamp(),
+                "end": args.window.end.timestamp(),
+                "step": args.step_seconds,
+            },
+            timeout=self._timeout,
+        )
+        response.raise_for_status()
+        return m.Series(metric=args.metric, target=args.target, samples=read_samples(response.json()))
+
+
+def is_explainable(sample: str) -> bool:
+    """MySQL cuts long samples and marks the cut with "..."."""
+    text = sample.strip()
+    return text[:6].upper() == "SELECT" and not text.endswith("...") and ";" not in text
+
+
+def read_accesses(plan: object) -> Iterator[m.TableAccess]:
+    """Table accesses of an EXPLAIN FORMAT=JSON tree. Conditions are skipped: they contain literal ids."""
+    if isinstance(plan, list):
+        for item in plan:
+            yield from read_accesses(item)
+    elif isinstance(plan, dict):
+        if "table_name" in plan and "access_type" in plan:
+            yield m.TableAccess(
+                table=plan["table_name"],
+                access_type=plan["access_type"],
+                key=plan.get("key"),
+                possible_keys=plan.get("possible_keys", []),
+                rows_examined_per_scan=plan.get("rows_examined_per_scan"),
+                filtered_percent=plan.get("filtered"),
+            )
+        for value in plan.values():
+            yield from read_accesses(value)
+
+
+def read_samples(body: dict[str, Any]) -> list[m.Sample]:
+    """No series and NaN are gaps in the data. They are never read as 0."""
+    result = body["data"]["result"]
+    raw = result[0]["values"] if result else []
+    samples = [
+        m.Sample(at=datetime.fromtimestamp(at, UTC), value=float(value))
+        for at, value in raw
+        if value not in ("NaN", "+Inf", "-Inf")
+    ]
+    if not samples:
+        raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "prometheus has no samples in this window")
+    return samples
+
+
+def _mysql_failure(error: pymysql.MySQLError) -> ToolFailure:
+    code = error.args[0] if error.args else None
+    if code == 3024 or (code in (2003, 2013) and "timed out" in str(error)):
+        return ToolFailure(ErrorCode.TIMEOUT, "mysql timed out")
+    if code in (1142, 1143, 1044):
+        return ToolFailure(ErrorCode.QUERY_REJECTED, "mysql refused the query")
+    if isinstance(error, pymysql.OperationalError | pymysql.InterfaceError):
+        return ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "mysql is unavailable")
+    return ToolFailure(ErrorCode.QUERY_REJECTED, f"mysql rejected the query (error {code})")
+
+
+def _kafka_failure(error: KafkaException) -> ToolFailure:
+    detail = error.args[0]
+    if isinstance(detail, KafkaError) and detail.code() in (
+        KafkaError._TIMED_OUT,
+        KafkaError.REQUEST_TIMED_OUT,
+    ):
+        return ToolFailure(ErrorCode.TIMEOUT, "kafka timed out")
+    return ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "kafka is unavailable")

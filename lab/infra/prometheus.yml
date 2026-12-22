@@ -1,0 +1,14 @@
+global:
+  scrape_interval: 5s
+
+scrape_configs:
+  - job_name: streamhub
+    metrics_path: /actuator/prometheus
+    static_configs:
+      - targets: ["host.docker.internal:18080"]
+        labels: { service: streamhub-api }
+      - targets: ["host.docker.internal:18081"]
+        labels: { service: streamhub-worker }
+  - job_name: kafka
+    static_configs:
+      - targets: ["kafka-exporter:9308"]
