@@ -1,0 +1,118 @@
+{
+  "$defs": {
+    "ErrorCode": {
+      "enum": [
+        "E_TIMEOUT",
+        "E_SOURCE_UNAVAILABLE",
+        "E_QUERY_REJECTED",
+        "E_NOT_IN_SNAPSHOT",
+        "E_STALE_DATA",
+        "E_SCOPE_DENIED",
+        "E_BUDGET_EXCEEDED",
+        "E_UNKNOWN_TARGET",
+        "E_LLM_INVALID_OUTPUT"
+      ],
+      "title": "ErrorCode",
+      "type": "string"
+    },
+    "JsonValue": {},
+    "ToolError": {
+      "additionalProperties": false,
+      "properties": {
+        "code": {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        "message": {
+          "minLength": 1,
+          "title": "Message",
+          "type": "string"
+        },
+        "retryable": {
+          "title": "Retryable",
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "code",
+        "message",
+        "retryable"
+      ],
+      "title": "ToolError",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "contract_version": {
+      "const": "1",
+      "default": "1",
+      "title": "Contract Version",
+      "type": "string"
+    },
+    "ok": {
+      "title": "Ok",
+      "type": "boolean"
+    },
+    "data": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/JsonValue"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ToolError"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "source": {
+      "enum": [
+        "live",
+        "replay"
+      ],
+      "title": "Source",
+      "type": "string"
+    },
+    "cost_class": {
+      "enum": [
+        "cheap",
+        "normal",
+        "heavy"
+      ],
+      "title": "Cost Class",
+      "type": "string"
+    },
+    "elapsed_ms": {
+      "minimum": 0,
+      "title": "Elapsed Ms",
+      "type": "integer"
+    },
+    "evidence_ids": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Evidence Ids",
+      "type": "array"
+    }
+  },
+  "required": [
+    "ok",
+    "source",
+    "cost_class",
+    "elapsed_ms"
+  ],
+  "title": "ToolResult[JsonValue]",
+  "type": "object"
+}

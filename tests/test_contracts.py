@@ -6,7 +6,7 @@ from pydantic import ValidationError
 
 from rootcause.contracts import schemas
 from rootcause.contracts.base import ErrorCode, TimeWindow, ToolError, ToolResult
-from rootcause.contracts.diagnosis import EscalationReason, Hypothesis, RootCauseReport
+from rootcause.contracts.diagnosis import EscalationReason, Hypothesis, RootCauseClaim, RootCauseReport
 from rootcause.contracts.evidence import Evidence, evidence_id
 from rootcause.contracts.incident import Incident, IncidentRequest, Scope, Subject
 
@@ -85,12 +85,14 @@ def test_times_are_normalized_to_utc() -> None:
     ("start", "end", "message"),
     [
         (T0.replace(tzinfo=None), T0, "timezone"),
+        ("0001-01-01T00:00:00+01:00", T0, "out of range"),
+        (T0, "9999-12-31T23:59:59-01:00", "out of range"),
         (T0, T0, "after its start"),
         (T0, T0 - timedelta(seconds=1), "after its start"),
         (T0, T0 + timedelta(hours=2, seconds=1), "2 hours"),
     ],
 )
-def test_illegal_windows(start: datetime, end: datetime, message: str) -> None:
+def test_illegal_windows(start: object, end: object, message: str) -> None:
     rejects(TimeWindow, {"start": start, "end": end}, message)
 
 
@@ -126,6 +128,14 @@ def test_scope_denies_objects_outside_the_grant() -> None:
         "subject.viewer_id",
         "subject.video_id",
     ]
+
+
+def test_scope_covers_every_subject_field() -> None:
+    everything = Subject(viewer_id="1", author_id="2", video_id="3", request_id="r")
+    nothing = Scope(scope_ref="s", environment="lab")
+    assert nothing.denied_fields(everything) == [f"subject.{name}" for name in Subject.model_fields]
+    granted = Scope(scope_ref="s", environment="lab", request_ids={"r"})
+    assert granted.denied_fields(Subject(request_id="r")) == []
 
 
 def test_scope_exists_only_for_the_lab() -> None:
@@ -242,9 +252,7 @@ def test_optional_causes_may_compete_but_not_be_confirmed() -> None:
     assert Hypothesis(hyp_id="h2", type="redis.hot_key", origin="replan").status == "open"
 
 
-@pytest.mark.parametrize(
-    "kind", ["multi_anomaly", "missing_data", "change_interference", "rule_refuted", "no_rule"]
-)
+@pytest.mark.parametrize("kind", ["multi_anomaly", "missing_data", "change_interference", "rule_refuted"])
 def test_escalation_needs_its_trigger(kind: str) -> None:
     sources = {"missing_sources": ["loki"]} if kind == "missing_data" else {}
     EscalationReason.model_validate(ESCALATION | {"kind": kind} | sources)
@@ -254,6 +262,7 @@ def test_escalation_needs_its_trigger(kind: str) -> None:
 def test_escalation_specific_fields() -> None:
     rejects(EscalationReason, ESCALATION | {"kind": "missing_data"}, "missing_sources")
     rejects(EscalationReason, {"kind": "budget_insufficient", "note": "x"}, "budget_left")
+    EscalationReason.model_validate({"kind": "no_rule", "note": "没有规则覆盖该症状组合"})
     budget = {"calls": 8, "heavy_calls": 1, "tokens": 0, "wall_ms": 1}
     EscalationReason.model_validate({"kind": "budget_insufficient", "note": "x", "budget_left": budget})
 
@@ -293,6 +302,7 @@ def test_claims_are_stored_under_their_canonical_target() -> None:
         (NORMAL | {"root_causes": [CLAIM]}, "forbidden otherwise"),
         (FAULT | {"root_causes": [CLAIM | {"evidence_ids": []}]}, "at least 1 item"),
         (FAULT | {"root_causes": [CLAIM | {"target": "user_stat"}]}, "not a registered target"),
+        (FAULT | {"root_causes": [CLAIM | {"target": b"user_stat"}]}, "not a registered target"),
         (FAULT | {"root_causes": [CLAIM | {"type": "kafka.consumer_slow"}]}, "not enabled"),
         # Two spellings of one cause are still one cause.
         (FAULT | {"root_causes": [CLAIM, CLAIM | {"target": "user_follow.idx_followers"}]}, "twice"),
@@ -309,6 +319,14 @@ def test_illegal_reports(data: dict[str, Any], message: str) -> None:
     rejects(RootCauseReport, data, message)
 
 
+def test_a_claim_changed_after_validation_is_caught_by_the_report() -> None:
+    claim = RootCauseClaim.model_validate(CLAIM)
+    claim.evidence_ids.clear()
+    rejects(RootCauseReport, FAULT | {"root_causes": [claim]}, "at least 1 item")
+    moved = RootCauseClaim.model_validate(CLAIM).model_copy(update={"target": "user_stat"})
+    rejects(RootCauseReport, FAULT | {"root_causes": [moved]}, "not a registered target")
+
+
 def test_remediation_always_needs_a_person() -> None:
     action = {"action_id": "mysql.add_index", "risk": "medium", "rationale": "x"}
     report = RootCauseReport.model_validate(FAULT | {"remediation": [action]})
@@ -320,5 +338,14 @@ def test_remediation_always_needs_a_person() -> None:
 
 
 def test_exported_schemas_are_current() -> None:
+    required = {
+        "IncidentRequest",
+        "Incident",
+        "Evidence",
+        "EscalationReason",
+        "RootCauseReport",
+        "ToolResult",
+    }
+    assert required <= set(schemas.EXPORTED)
     on_disk = {path.name: path.read_text(encoding="utf-8") for path in schemas.SCHEMA_DIR.glob("*.json")}
     assert on_disk == schemas.render(), "run: python -m rootcause.contracts.schemas"

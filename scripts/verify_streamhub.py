@@ -1,14 +1,19 @@
-"""Checks rootcause/resources/streamhub.toml against a StreamHub checkout.
+"""Checks rootcause/resources against a StreamHub checkout. Needs a JDK to run StreamHub's own RedisKeys.
 
 Usage: python scripts/verify_streamhub.py <path to StreamHub>
 """
 
+import json
 import re
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 from rootcause.resources import INVENTORY, Inventory
+
+HERE = Path(__file__).resolve().parent
+VECTORS = HERE.parent / "tests" / "fixtures" / "redis_keys.json"
 
 _CREATE = re.compile(r"CREATE TABLE (\w+)\s*\((.*?)\n\)", re.S)
 _INDEX = re.compile(r"(?:ADD\s+)?(?:UNIQUE\s+)?(?:INDEX|KEY)\s+(\w+)\s*\(([^)]*)\)")
@@ -89,12 +94,18 @@ def find_drift(root: Path, inventory: Inventory = INVENTORY) -> list[str]:
         if (match := re.search(r"application:\s*\n\s*name:\s*(\S+)", path.read_text(encoding="utf-8")))
     }
     problems += [f"service {name} has no application.yml" for name in sorted(inventory.services - names)]
-
-    keys = next(root.glob("streamhub-common/src/main/java/**/RedisKeys.java")).read_text(encoding="utf-8")
-    for prefix in inventory.redis_prefixes:
-        if not re.search(rf'return "{re.escape(prefix)}\{{?"', keys):
-            problems.append(f"redis prefix {prefix} is not built by RedisKeys")
     return problems
+
+
+def read_java_vectors(root: Path) -> dict[str, object]:
+    """Compiles StreamHub's RedisKeys and prints the keys and shards it really produces."""
+    source = next(root.glob("streamhub-common/src/main/java/**/RedisKeys.java"))
+    with tempfile.TemporaryDirectory() as out:
+        subprocess.run(["javac", "-d", out, source, HERE / "RedisKeyVectors.java"], check=True)
+        run = subprocess.run(
+            ["java", "-cp", out, "RedisKeyVectors"], capture_output=True, text=True, check=True
+        )
+    return json.loads(run.stdout)
 
 
 def main() -> int:
@@ -106,12 +117,14 @@ def main() -> int:
         ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
     problems = find_drift(root)
+    if read_java_vectors(root) != json.loads(VECTORS.read_text(encoding="utf-8")):
+        problems.append(f"RedisKeys no longer produces {VECTORS.name}")
     if head != INVENTORY.commit:
         problems.insert(0, f"checkout is at {head}, inventory is pinned to {INVENTORY.commit}")
     for problem in problems:
         print(f"DRIFT {problem}")
     if not problems:
-        print(f"streamhub.toml matches StreamHub {head[:7]}")
+        print(f"resources match StreamHub {head[:7]}")
     return 1 if problems else 0
 
 

@@ -2,7 +2,7 @@
 
 from typing import Literal, Self
 
-from pydantic import Field, field_validator, model_validator
+from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from rootcause.contracts.base import Budget, ContractModel, Text, TimeWindow, UtcDatetime
 from rootcause.resources import INVENTORY
@@ -80,12 +80,12 @@ class EscalationReason(ContractModel):
 
     @model_validator(mode="after")
     def _check(self) -> Self:
-        # The budget check runs before any rule, so it is the only reason that may have no evidence yet.
-        if self.kind == "budget_insufficient":
-            if self.budget_left is None:
-                raise ValueError("budget_insufficient needs budget_left")
-        elif not self.evidence_ids:
+        # The budget is checked before any rule runs, and "no rule matches" is decided from the symptoms
+        # alone. Every other reason is a judgement about something a tool returned.
+        if self.kind not in ("budget_insufficient", "no_rule") and not self.evidence_ids:
             raise ValueError(f"{self.kind} needs the evidence that triggered it")
+        if self.kind == "budget_insufficient" and self.budget_left is None:
+            raise ValueError("budget_insufficient needs budget_left")
         if self.kind == "missing_data" and not self.missing_sources:
             raise ValueError("missing_data needs missing_sources")
         return self
@@ -98,16 +98,12 @@ class RootCauseClaim(ContractModel):
     evidence_ids: list[Text] = Field(min_length=1)
     explanation: Text
 
-    @model_validator(mode="before")
+    @field_validator("target")
     @classmethod
-    def _canonicalize(cls, data: object) -> object:
-        if (
-            isinstance(data, dict)
-            and isinstance(data.get("type"), str)
-            and isinstance(data.get("target"), str)
-        ):
-            return {**data, "target": INVENTORY.canonical_target(data["type"], data["target"].strip())}
-        return data
+    def _canonicalize(cls, target: str, info: ValidationInfo) -> str:
+        if "type" not in info.data:  # the type itself was rejected
+            return target
+        return INVENTORY.canonical_target(info.data["type"], target)
 
 
 class RuledOut(ContractModel):

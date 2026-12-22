@@ -19,13 +19,20 @@ _MAX_ID = 2**63 - 1
 
 
 class ContractModel(BaseModel):
-    """Unknown fields are errors, and a value cannot be reassigned after validation."""
+    """Unknown fields are errors, and fields cannot be reassigned after validation.
 
-    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False)
+    ``frozen`` does not stop someone from mutating a list inside a model, or from skipping validation with
+    ``model_copy``. Instances are therefore validated again whenever they enter another contract.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True, allow_inf_nan=False, revalidate_instances="always")
 
 
 def _to_utc(value: datetime) -> datetime:
-    return value.astimezone(UTC)
+    try:
+        return value.astimezone(UTC)
+    except OverflowError as error:
+        raise ValueError("time is out of range in UTC") from error
 
 
 def _fits_bigint(value: str) -> str:

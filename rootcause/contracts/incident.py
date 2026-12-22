@@ -82,6 +82,7 @@ class Scope(ContractModel):
     viewer_ids: frozenset[EntityId] = frozenset()
     author_ids: frozenset[EntityId] = frozenset()
     video_ids: frozenset[EntityId] = frozenset()
+    request_ids: frozenset[Text] = frozenset()
 
     def denied_fields(self, subject: Subject) -> list[str]:
         """Subject fields that name an object outside the grant."""
@@ -89,6 +90,7 @@ class Scope(ContractModel):
             "viewer_id": self.viewer_ids,
             "author_id": self.author_ids,
             "video_id": self.video_ids,
+            "request_id": self.request_ids,
         }
         return [
             f"subject.{name}"
