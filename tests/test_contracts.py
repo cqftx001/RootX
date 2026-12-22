@@ -1,7 +1,9 @@
+import json
 from datetime import UTC, datetime, timedelta, timezone
 from typing import Any
 
 import pytest
+from jsonschema import Draft202012Validator
 from pydantic import ValidationError
 
 from rootcause.contracts import schemas
@@ -178,13 +180,19 @@ def test_tool_result_is_either_data_or_error() -> None:
     error = ToolError.of(ErrorCode.NOT_IN_SNAPSHOT, "没有观察记录")
     assert ToolResult[int].model_validate(base | {"ok": True, "data": 0}).data == 0
     assert ToolResult[int].model_validate(base | {"ok": False, "error": error}).data is None
+    schema = Draft202012Validator(json.loads(schemas.render()["ToolResult.json"]))
+    assert schema.is_valid(base | {"ok": True, "data": 0})
+    assert schema.is_valid(base | {"ok": False, "error": error.model_dump(mode="json")})
     for broken in (
         {"ok": True},
+        {"ok": True, "data": None},
         {"ok": True, "data": 0, "error": error},
         {"ok": False},
         {"ok": False, "data": 0, "error": error},
     ):
         rejects(ToolResult[int], base | broken, "result carries")
+        as_json = {k: v.model_dump(mode="json") if v is error else v for k, v in broken.items()}
+        assert not schema.is_valid(base | as_json), broken
 
 
 @pytest.mark.parametrize(

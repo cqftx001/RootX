@@ -1,4 +1,5 @@
 import json
+import re
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -33,10 +34,9 @@ def test_keys_match_java() -> None:
 
 
 def test_inventory_prefixes_are_exactly_the_ones_java_builds() -> None:
-    keys = VECTORS["keys"].values()
-    used = {prefix for prefix in INVENTORY.redis_prefixes if any(key.startswith(prefix) for key in keys)}
-    assert used == set(INVENTORY.redis_prefixes)
-    assert all(key.startswith(INVENTORY.redis_prefixes) for key in keys)
+    # Everything before the first id or hash tag. A wider prefix such as "feed:" must not pass.
+    built = {re.match(r"[a-z_:]+", key).group() for key in VECTORS["keys"].values()}
+    assert set(INVENTORY.redis_prefixes) == built
 
 
 @pytest.mark.parametrize("shard", [-1, 16])

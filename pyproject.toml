@@ -6,7 +6,12 @@ requires-python = ">=3.13,<3.14"
 dependencies = ["pydantic==2.14.4"]
 
 [dependency-groups]
-dev = ["import-linter==2.18", "pytest==9.2.0", "ruff==0.17.8"]
+dev = [
+    "import-linter==2.18",
+    "jsonschema==4.26.0",
+    "pytest==9.2.0",
+    "ruff==0.17.8",
+]
 
 [build-system]
 requires = ["hatchling"]

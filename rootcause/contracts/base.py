@@ -91,7 +91,25 @@ class ToolError(ContractModel):
         return cls(code=code, message=message, retryable=code in RETRYABLE)
 
 
+_NULL = {"type": "null"}
+# The same rule as ToolResult._check, for readers that only have the JSON Schema.
+_DATA_OR_ERROR = {
+    "oneOf": [
+        {
+            "properties": {"ok": {"const": True}, "data": {"not": _NULL}, "error": _NULL},
+            "required": ["data"],
+        },
+        {
+            "properties": {"ok": {"const": False}, "data": _NULL, "error": {"not": _NULL}},
+            "required": ["error"],
+        },
+    ]
+}
+
+
 class ToolResult[T](ContractModel):
+    model_config = ConfigDict(json_schema_extra=_DATA_OR_ERROR)
+
     contract_version: Literal["1"] = "1"
     ok: bool
     data: T | None = None

@@ -42,6 +42,44 @@
     }
   },
   "additionalProperties": false,
+  "oneOf": [
+    {
+      "properties": {
+        "ok": {
+          "const": true
+        },
+        "data": {
+          "not": {
+            "type": "null"
+          }
+        },
+        "error": {
+          "type": "null"
+        }
+      },
+      "required": [
+        "data"
+      ]
+    },
+    {
+      "properties": {
+        "ok": {
+          "const": false
+        },
+        "data": {
+          "type": "null"
+        },
+        "error": {
+          "not": {
+            "type": "null"
+          }
+        }
+      },
+      "required": [
+        "error"
+      ]
+    }
+  ],
   "properties": {
     "contract_version": {
       "const": "1",
