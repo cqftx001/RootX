@@ -19,6 +19,16 @@ CREATE DEFINER = 'rootcause_explain'@'localhost' PROCEDURE rootcause.explain_dig
 BEGIN
     DECLARE sample LONGTEXT;
     DECLARE found_rows INT DEFAULT 0;
+    -- Errors quote the statement, and what is left in the session could be read afterwards.
+    DECLARE EXIT HANDLER FOR SQLEXCEPTION
+    BEGIN
+        SET @rootcause_sql = NULL, @rootcause_plan = NULL;
+        PREPARE rootcause_statement FROM 'DO 0';
+        DEALLOCATE PREPARE rootcause_statement;
+        SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'the sample cannot be explained';
+    END;
+    -- Version 2 repeats the statement and its conditions in other fields. The caller must not choose it.
+    SET SESSION explain_json_format_version = 1;
     SELECT COUNT(*), MAX(query_sample_text) INTO found_rows, sample
         FROM performance_schema.events_statements_summary_by_digest
         WHERE schema_name = 'streamhub' AND digest = wanted;
@@ -28,9 +38,9 @@ BEGIN
         ELSE
             SET @rootcause_plan = NULL;
             SET @rootcause_sql = CONCAT('EXPLAIN FORMAT=JSON INTO @rootcause_plan FOR SCHEMA streamhub ', sample);
-            PREPARE statement FROM @rootcause_sql;
-            EXECUTE statement;
-            DEALLOCATE PREPARE statement;
+            PREPARE rootcause_statement FROM @rootcause_sql;
+            EXECUTE rootcause_statement;
+            DEALLOCATE PREPARE rootcause_statement;
             SET @rootcause_sql = NULL;
             -- Conditions repeat the literals of the sample.
             SELECT REGEXP_REPLACE(@rootcause_plan, '("[a-z_]*condition[a-z_]*": )"([^"\\\\]|\\\\.)*"', '$1null') AS plan;

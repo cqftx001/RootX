@@ -137,13 +137,14 @@ class PullFollowState(ContractModel):
 
 class PartitionOffset(ContractModel):
     partition: int
+    start: int  # oldest message still in the log
     end: int
     committed: int | None  # None: this group never committed here
 
     @property
     def lag(self) -> int:
-        """Without a commit StreamHub's groups start at the beginning (auto-offset-reset: earliest)."""
-        return max(0, self.end - (self.committed or 0))
+        """Without a usable commit StreamHub's groups start at the oldest message (auto-offset-reset)."""
+        return max(0, self.end - max(self.start, self.committed or 0))
 
 
 class GroupState(ContractModel):
@@ -158,7 +159,7 @@ class GroupState(ContractModel):
     @property
     def unread_partitions(self) -> int:
         """Partitions with messages where the group never committed anything."""
-        return sum(partition.committed is None and partition.end > 0 for partition in self.partitions)
+        return sum(partition.committed is None and partition.lag > 0 for partition in self.partitions)
 
 
 class DigestStat(ContractModel):

@@ -1,9 +1,13 @@
 """The toolbox rules, with a scripted backend: no data source is needed."""
 
 import ast
+import contextlib
 import logging
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -11,6 +15,7 @@ import pytest
 from confluent_kafka import KafkaError, KafkaException, TopicPartition
 
 import rootcause.tools.live as live
+from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow
 from rootcause.contracts.incident import Scope
 from rootcause.tools import models as m
@@ -77,7 +82,7 @@ class ErrorPartition:
 
 
 def empty_group(committed: int | None) -> m.GroupState:
-    offset = m.PartitionOffset(partition=0, end=3, committed=committed)
+    offset = m.PartitionOffset(partition=0, start=0, end=3, committed=committed)
     return m.GroupState(state="EMPTY", members=0, partitions=[offset])
 
 
@@ -144,6 +149,42 @@ def test_an_unavailable_source_is_a_gap_not_an_absence(code: ErrorCode) -> None:
     assert (evidence.kind, evidence.complete, evidence.anomalous) == ("source_unavailable", False, False)
 
 
+def test_a_gap_names_the_window_asked_for_and_whether_the_source_answered() -> None:
+    window = {"start": BASELINE.start.isoformat(), "end": BASELINE.end.isoformat()}
+    args = {"metric": "service_up", "target": "streamhub-api", "window": window}
+    for no_data in (True, False):
+        box = toolbox(ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "nothing", no_data=no_data))
+        evidence = box.evidence[box.call("prom_query_range", args).evidence_ids[0]]
+        assert evidence.window == BASELINE
+        assert evidence.values["source_answered"] == ("yes" if no_data else "no")
+
+
+def test_a_dripping_answer_does_not_outlive_the_deadline() -> None:
+    class Drip(BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(200)
+            self.end_headers()
+            with contextlib.suppress(OSError):
+                for _ in range(20):
+                    self.wfile.write(b" ")
+                    time.sleep(0.1)
+
+        def log_message(self, *_: Any) -> None:
+            pass
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Drip) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        config = ReadOnlySettings.model_construct(
+            prometheus_url=f"http://127.0.0.1:{server.server_port}", timeout_seconds=5
+        )
+        args = m.RangeArgs(metric="service_up", target="streamhub-api", window=WINDOW)
+        started = time.monotonic()
+        with pytest.raises(ToolFailure) as failure:
+            live.LiveBackend(config).run("prom_query_range", args, timeout=0.3)
+        assert failure.value.code is ErrorCode.TIMEOUT and time.monotonic() - started < 0.6
+        server.shutdown()
+
+
 def test_only_timeouts_are_retried_and_each_attempt_is_paid_for() -> None:
     present = m.PullFollowState(present=True, size=1)
     args = {"viewer_id": "101", "author_id": "203"}
@@ -170,9 +211,9 @@ def test_budget_limits() -> None:
     box = toolbox(calls=0)
     assert box.call("get_video_state", {"video_id": "303"}).error.code is ErrorCode.BUDGET_EXCEEDED
 
-    time = [0.0]
-    box = toolbox(clock=lambda: time[0])
-    time[0] = 1.0
+    now = [0.0]
+    box = toolbox(clock=lambda: now[0])
+    now[0] = 1.0
     assert box.call("get_video_state", {"video_id": "303"}).error.code is ErrorCode.BUDGET_EXCEEDED
     assert box.budget.left().wall_ms == 0
 
@@ -185,9 +226,9 @@ def test_parallel_calls_cannot_overspend() -> None:
 
 
 def test_the_time_left_is_handed_to_the_backend() -> None:
-    time = [0.0]
-    box = toolbox(m.VideoState(exists=False), clock=lambda: time[0])
-    time[0] = 0.75
+    now = [0.0]
+    box = toolbox(m.VideoState(exists=False), clock=lambda: now[0])
+    now[0] = 0.75
     box.call("get_video_state", {"video_id": "303"})
     assert box._backend.calls == [("get_video_state", 0.25)]
 
@@ -216,7 +257,7 @@ def test_metrics_stay_inside_the_incident_window_and_its_baseline() -> None:
 def test_only_facts_that_stand_alone_are_marked_anomalous() -> None:
     box = toolbox(
         m.GroupState(
-            state="EMPTY", members=0, partitions=[m.PartitionOffset(partition=0, end=3, committed=1)]
+            state="EMPTY", members=0, partitions=[m.PartitionOffset(partition=0, start=0, end=3, committed=1)]
         ),
         m.TableIndexes(table="user_follow", indexes={"PRIMARY": ["follower_id"]}, missing=["idx_followers"]),
         m.TimelineMembership(present=False, size=0),
@@ -246,8 +287,18 @@ def test_unknown_numbers_stay_out_of_the_evidence() -> None:
 def test_a_group_that_never_committed_is_behind_not_up_to_date() -> None:
     group = empty_group(committed=None)
     assert (group.lag, group.unread_partitions) == (3, 1)
-    idle = m.PartitionOffset(partition=0, end=0, committed=None)
+    idle = m.PartitionOffset(partition=0, start=0, end=0, committed=None)
     assert m.GroupState(state="STABLE", members=1, partitions=[idle]).unread_partitions == 0
+
+
+@pytest.mark.parametrize(
+    ("committed", "lag", "unread"),
+    [(None, 20, 1), (10, 20, 0), (90, 10, 0), (100, 0, 0)],  # 10: the log was cleaned past the commit
+)
+def test_deleted_messages_are_not_backlog(committed: int | None, lag: int, unread: int) -> None:
+    offset = m.PartitionOffset(partition=0, start=80, end=100, committed=committed)
+    group = m.GroupState(state="STABLE", members=1, partitions=[offset])
+    assert (group.lag, group.unread_partitions) == (lag, unread)
 
 
 def test_partition_errors_are_not_offsets() -> None:

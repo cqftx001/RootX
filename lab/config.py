@@ -1,5 +1,6 @@
 """Addresses of the isolated lab. They differ from StreamHub's development ports on purpose."""
 
+import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -7,6 +8,8 @@ STREAMHUB = ROOT / ".streamhub"  # checkout of the pinned commit
 STATE = ROOT / ".lab"  # process ids and logs
 COMPOSE_FILE = ROOT / "lab" / "infra" / "compose.yml"
 PROJECT = "rootx-lab"
+# Shared by all checkouts, like the project itself.
+LOCK_FILE = Path(tempfile.gettempdir()) / f"{PROJECT}.lock"
 
 MYSQL_PORT = 13306
 REDIS_PORTS = tuple(range(17001, 17007))

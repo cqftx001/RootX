@@ -18,7 +18,17 @@ import httpx
 import pymysql
 
 from lab import seed, services
-from lab.config import AGENT_ENV, COMPOSE_FILE, MYSQL_PORT, PROJECT, ROOT, SERVICE_PORTS, STATE, STREAMHUB
+from lab.config import (
+    AGENT_ENV,
+    COMPOSE_FILE,
+    LOCK_FILE,
+    MYSQL_PORT,
+    PROJECT,
+    ROOT,
+    SERVICE_PORTS,
+    STATE,
+    STREAMHUB,
+)
 from rootcause.resources import INVENTORY
 
 
@@ -163,7 +173,7 @@ def main(argv: list[str]) -> None:
     if argv[0] in READ_ONLY:
         return COMMANDS[argv[0]]()
     STATE.mkdir(exist_ok=True)
-    with (STATE / "lock").open("w") as lock:
+    with LOCK_FILE.open("w") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

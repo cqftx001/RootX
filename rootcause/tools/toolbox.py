@@ -170,9 +170,9 @@ class Toolbox:
             source_id=spec.source,
             kind="source_unavailable",
             subject=spec.source,
-            window=self._window,
+            window=getattr(args, "window", self._window),
             summary=f"{spec.name}: {failure.message}",
-            values={"error": failure.code.value},
+            values={"error": failure.code.value, "source_answered": "yes" if failure.no_data else "no"},
             anomalous=False,
             produced_by=call_id,
         )

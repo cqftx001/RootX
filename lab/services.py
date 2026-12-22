@@ -1,5 +1,6 @@
 """Starts and stops the StreamHub jars of the lab, and only those."""
 
+import contextlib
 import json
 import os
 import signal
@@ -46,7 +47,8 @@ def owned_pid(name: str) -> int | None:
     if not file.exists():
         return None
     record = json.loads(file.read_text())
-    return record["pid"] if process_identity(record["pid"]) == record["identity"] else None
+    current = process_identity(record["pid"])
+    return record["pid"] if current and current == record["identity"] else None
 
 
 def healthy(name: str) -> bool:
@@ -105,7 +107,8 @@ def _launch(name: str) -> int:
 def stop(name: str) -> None:
     pid = owned_pid(name)
     if pid:
-        os.kill(pid, signal.SIGTERM)
+        with contextlib.suppress(ProcessLookupError):  # it ended by itself just now
+            os.kill(pid, signal.SIGTERM)
         deadline = time.monotonic() + 30
         while owned_pid(name) and time.monotonic() < deadline:
             time.sleep(0.2)

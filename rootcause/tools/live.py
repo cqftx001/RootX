@@ -28,15 +28,19 @@ from rootcause.tools.toolbox import Observation
 SCHEMA = "streamhub"
 _CLOCK_SKEW = timedelta(seconds=5)
 
-# Offsets are gauges that can go back, so delta() and not rate(), which would read a step back as a counter
-# reset and invent traffic. The exporter reports -1 for "never committed"; StreamHub's groups then start at
-# the beginning, so that counts as offset 0.
-_TOPIC_END = 'kafka_topic_partition_current_offset{{topic="{t}"}}'
-_COMMITTED = 'clamp_min(kafka_consumergroup_current_offset{{consumergroup="{g}",topic="{t}"}}, 0)'
+# Offsets are gauges that can go back (an offset reset, a recreated topic). rate() would read that as traffic
+# and delta() as negative traffic, so a window with a step back has no rate at all: a gap, not a number.
+# The exporter reports -1 for "never committed". StreamHub's groups then start at the oldest message.
+_END = 'kafka_topic_partition_current_offset{{topic="{t}"}}'
+_OLDEST = 'kafka_topic_partition_oldest_offset{{topic="{t}"}}'
+_COMMITTED = 'kafka_consumergroup_current_offset{{consumergroup="{g}",topic="{t}"}}'
+_POSITION = f"(({_COMMITTED} > on(partition) {_OLDEST}) or on(partition) {_OLDEST})"
 _PROMQL = {
-    "produce_rate": f"sum(delta({_TOPIC_END}[30s])) / 30",
-    "consume_rate": f"sum(delta({_COMMITTED}[30s:5s])) / 30",
-    "group_lag": f"sum(clamp_min({_TOPIC_END} - on(partition) {_COMMITTED}, 0))",
+    "produce_rate": f"sum(delta({_END}[30s])) / 30 unless sum(resets({_END}[30s])) > 0",
+    "consume_rate": (
+        f"sum(delta(clamp_min({_COMMITTED}, 0)[30s:5s])) / 30 unless sum(resets({_COMMITTED}[30s])) > 0"
+    ),
+    "group_lag": f"sum(clamp_min({_END} - on(partition) {_POSITION}, 0))",
     "group_members": 'max(kafka_consumergroup_members{{consumergroup="{g}"}})',
     "service_up": 'min(up{{service="{g}"}})',
 }
@@ -67,6 +71,7 @@ class LiveBackend:
         call = _Call(self._settings, min(timeout, self._settings.timeout_seconds))
         try:
             data = call.answer(tool, args)
+            call.left()  # an answer after the deadline does not count
         except pymysql.MySQLError as error:
             raise _mysql_failure(error) from None
         except RedisTimeout:
@@ -115,7 +120,7 @@ class _Call:
         }
         return tools[tool](args)
 
-    def _left(self) -> float:
+    def left(self) -> float:
         left = self._deadline - time.monotonic()
         if left <= 0.001:
             raise ToolFailure(ErrorCode.TIMEOUT, "no time left for this call")
@@ -126,7 +131,7 @@ class _Call:
     def _query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         """Runs one statement. There is no default schema, so the agent's own queries stay out of StreamHub's
         statement statistics."""
-        left = self._left()
+        left = self.left()
         connection = pymysql.connect(
             host=self._settings.mysql_host,
             port=self._settings.mysql_port,
@@ -237,7 +242,7 @@ class _Call:
     # ---- Redis ----
 
     def _redis(self) -> RedisCluster:
-        left = self._left()
+        left = self.left()
         return RedisCluster(
             host=self._settings.redis_host,
             port=self._settings.redis_port,
@@ -278,16 +283,17 @@ class _Call:
         admin = AdminClient({"bootstrap.servers": self._settings.kafka_bootstrap, "log_level": 0})
         topic = INVENTORY.consumer_groups[args.group]
         # All topics, not this one: asking a broker for a named topic may create it.
-        metadata = admin.list_topics(timeout=self._left()).topics.get(topic)
+        metadata = admin.list_topics(timeout=self.left()).topics.get(topic)
         if metadata is None:
             raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "the topic of this group does not exist")
         if metadata.error is not None:
             raise KafkaException(metadata.error)
         partitions = [TopicPartition(topic, number) for number in sorted(metadata.partitions)]
-        options = {"request_timeout": self._left()}
+        options = {"request_timeout": self.left()}
         described = admin.describe_consumer_groups([args.group], **options)[args.group]
         committed = admin.list_consumer_group_offsets([GroupPartitions(args.group, partitions)], **options)
         ends = admin.list_offsets({p: OffsetSpec.latest() for p in partitions}, **options)
+        starts = admin.list_offsets({p: OffsetSpec.earliest() for p in partitions}, **options)
         group = described.result()
         offsets = committed_offsets(committed[args.group].result().topic_partitions, len(partitions))
         return m.GroupState(
@@ -296,6 +302,7 @@ class _Call:
             partitions=[
                 m.PartitionOffset(
                     partition=p.partition,
+                    start=starts[p].result().offset,
                     end=ends[p].result().offset,
                     committed=offsets[p.partition],
                 )
@@ -308,18 +315,20 @@ class _Call:
     def _range(self, args: m.RangeArgs) -> m.Series:
         if args.window.end > datetime.now(UTC) + _CLOCK_SKEW:
             raise ToolFailure(ErrorCode.QUERY_REJECTED, "the window ends in the future")
-        response = httpx.get(
-            f"{self._settings.prometheus_url}/api/v1/query_range",
-            params={
-                "query": promql(args.metric, args.target),
-                "start": args.window.start.timestamp(),
-                "end": args.window.end.timestamp(),
-                "step": args.step_seconds,
-            },
-            timeout=self._left(),
-        )
-        response.raise_for_status()
-        return m.Series(metric=args.metric, target=args.target, samples=read_samples(response.json()))
+        params = {
+            "query": promql(args.metric, args.target),
+            "start": args.window.start.timestamp(),
+            "end": args.window.end.timestamp(),
+            "step": args.step_seconds,
+        }
+        url = f"{self._settings.prometheus_url}/api/v1/query_range"
+        body = bytearray()
+        with httpx.stream("GET", url, params=params, timeout=self.left()) as response:
+            response.raise_for_status()
+            for chunk in response.iter_bytes():  # httpx limits the wait for each chunk, not the whole answer
+                body += chunk
+                self.left()
+        return m.Series(metric=args.metric, target=args.target, samples=read_samples(json.loads(body)))
 
 
 def committed_offsets(partitions: list[TopicPartition], expected: int) -> dict[int, int | None]:
@@ -362,7 +371,9 @@ def read_samples(body: dict[str, Any]) -> list[m.Sample]:
         if value not in ("NaN", "+Inf", "-Inf")
     ]
     if not samples:
-        raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "prometheus has no samples in this window")
+        raise ToolFailure(
+            ErrorCode.SOURCE_UNAVAILABLE, "prometheus has no samples in this window", no_data=True
+        )
     return samples
 
 
@@ -372,6 +383,8 @@ def _mysql_failure(error: pymysql.MySQLError) -> ToolFailure:
         return ToolFailure(ErrorCode.TIMEOUT, "mysql timed out")
     if code in (1142, 1143, 1044):
         return ToolFailure(ErrorCode.QUERY_REJECTED, "mysql refused the query")
+    if code == 1644:  # raised by our own procedure
+        return ToolFailure(ErrorCode.QUERY_REJECTED, "the sample cannot be explained")
     if isinstance(error, pymysql.OperationalError | pymysql.InterfaceError):
         return ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "mysql is unavailable")
     return ToolFailure(ErrorCode.QUERY_REJECTED, f"mysql rejected the query (error {code})")

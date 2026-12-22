@@ -17,6 +17,7 @@ from lab.config import ROOT
 def state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     monkeypatch.setattr(services, "STATE", tmp_path)
     monkeypatch.setattr(control, "STATE", tmp_path)
+    monkeypatch.setattr(control, "LOCK_FILE", tmp_path / "lock")
     return tmp_path
 
 
@@ -33,6 +34,21 @@ def test_a_reused_pid_is_never_signalled(state: Path, monkeypatch: pytest.Monkey
     record(state, os.getpid(), f"Mon Jan  1 00:00:00 2001 java -jar {services.jar('api')}")
     assert services.owned_pid("api") is None
     services.stop("api")
+    assert not (state / "api.json").exists()
+
+
+def test_a_process_that_is_already_gone_counts_as_stopped(
+    state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    ended = subprocess.Popen(["true"])
+    ended.wait()
+    record(state, ended.pid, services.process_identity(ended.pid))  # ended before it was recorded
+    assert services.owned_pid("api") is None
+
+    record(state, ended.pid, "running")
+    answers = iter(["running", ""])
+    monkeypatch.setattr(services, "process_identity", lambda _: next(answers, ""))
+    services.stop("api")  # ended between the check and the signal
     assert not (state / "api.json").exists()
 
 

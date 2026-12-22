@@ -1,6 +1,8 @@
 """Against the running lab: python -m lab up, then pytest -m lab."""
 
+import json
 import socket
+import subprocess
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -16,12 +18,12 @@ from redis.exceptions import AuthenticationError, NoPermissionError
 from redis.retry import Retry
 
 from lab import seed
-from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, MYSQL_PORT, REDIS_PORTS
+from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, MYSQL_PORT, PROJECT, REDIS_PORTS
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
 from rootcause.contracts.incident import Scope
 from rootcause.tools.budget import BudgetMeter
-from rootcause.tools.live import LiveBackend
+from rootcause.tools.live import LiveBackend, promql
 from rootcause.tools.toolbox import Toolbox
 
 pytestmark = pytest.mark.lab
@@ -211,10 +213,74 @@ def test_sampled_literals_do_not_leave_mysql(mysql: pymysql.cursors.Cursor) -> N
         " WHERE schema_name = 'streamhub' AND"
         " digest_text LIKE 'SELECT `id` FROM `video_info` WHERE `title`%'"
     )
-    mysql.execute("CALL rootcause.explain_digest(%s)", (mysql.fetchone()[0],))
-    plan = mysql.fetchone()[0]
-    assert "video_info" in plan and "condition" in plan
-    assert "secret-literal" not in plan and "424242" not in plan
+    digest = mysql.fetchone()[0]
+    for version in (1, 2):  # the caller cannot switch to the format that repeats the statement
+        mysql.execute("SET SESSION explain_json_format_version = %s", (version,))
+        mysql.execute("CALL rootcause.explain_digest(%s)", (digest,))
+        plan = mysql.fetchone()[0]
+        assert "video_info" in plan and "condition" in plan
+        assert "secret-literal" not in plan and "424242" not in plan
+
+
+def test_a_failed_explain_leaves_nothing_behind(box: Toolbox, mysql: pymysql.cursors.Cursor) -> None:
+    with seed.app_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("CREATE TABLE IF NOT EXISTS rootx_gone (name VARCHAR(20))")
+        cursor.execute("SELECT name FROM rootx_gone WHERE name = 'secret-literal'")
+        cursor.execute("DROP TABLE rootx_gone")
+    mysql.execute(
+        "SELECT digest FROM performance_schema.events_statements_summary_by_digest"
+        " WHERE digest_text LIKE 'SELECT%`rootx_gone`%'"
+    )
+    digest = mysql.fetchone()[0]
+    with pytest.raises(pymysql.MySQLError) as refusal:
+        mysql.execute("CALL rootcause.explain_digest(%s)", (digest,))
+    assert refusal.value.args == (1644, "the sample cannot be explained")
+    mysql.execute("SELECT @rootcause_sql, @rootcause_plan")
+    assert mysql.fetchone() == (None, None)
+    with pytest.raises(pymysql.MySQLError):
+        mysql.execute("EXECUTE rootcause_statement")
+    assert box.call("mysql_explain", {"digest_id": digest}).error.code is ErrorCode.QUERY_REJECTED
+
+
+def test_metric_formulas_on_known_series() -> None:
+    """Runs the real expressions in promtool against hand-written offsets, one sample every 5 s."""
+    end, oldest = "kafka_topic_partition_current_offset", "kafka_topic_partition_oldest_offset"
+    committed = "kafka_consumergroup_current_offset"
+    topic, group = 'topic="video.published"', f'consumergroup="{GROUP}"'
+    steady = {
+        f'{end}{{{topic},partition="0"}}': "0+10x12",
+        f'{end}{{{topic},partition="1"}}': "100x12",
+        f'{oldest}{{{topic},partition="0"}}': "0x12",
+        f'{oldest}{{{topic},partition="1"}}': "80x12",
+        f'{committed}{{{group},{topic},partition="0"}}': "0+5x12",
+        f'{committed}{{{group},{topic},partition="1"}}': "-1x12",
+    }
+    back = steady | {f'{committed}{{{group},{topic},partition="0"}}': "100x8 80 85 90 95"}
+    cases = [
+        (steady, "produce_rate", "video.published", 2.0),
+        (steady, "consume_rate", GROUP, 1.0),
+        (steady, "group_lag", GROUP, 75.0),  # 110 - 55, and the 20 messages still in partition 1
+        (back, "consume_rate", GROUP, None),
+    ]
+    tests = [
+        {
+            "interval": "5s",
+            "input_series": [{"series": name, "values": values} for name, values in series.items()],
+            "promql_expr_test": [
+                {
+                    "expr": promql(metric, target),
+                    "eval_time": "55s",
+                    "exp_samples": [] if value is None else [{"labels": "{}", "value": value}],
+                }
+            ],
+        }
+        for series, metric, target, value in cases
+    ]
+    rules = {"evaluation_interval": "5s", "tests": tests}  # the default of 1m would load samples too late
+    script = "cat > /tmp/rootx.yml && promtool test rules /tmp/rootx.yml"
+    command = ["docker", "exec", "-i", f"{PROJECT}-prometheus-1", "sh", "-c", script]
+    result = subprocess.run(command, input=json.dumps(rules), capture_output=True, text=True)
+    assert result.returncode == 0, result.stdout + result.stderr
 
 
 def test_only_selects_are_explained(box: Toolbox, mysql: pymysql.cursors.Cursor) -> None:
