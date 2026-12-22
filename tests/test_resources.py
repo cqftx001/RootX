@@ -34,8 +34,8 @@ def test_keys_match_java() -> None:
 
 
 def test_inventory_prefixes_are_exactly_the_ones_java_builds() -> None:
-    # Everything before the first id or hash tag. A wider prefix such as "feed:" must not pass.
-    built = {re.match(r"[a-z_:]+", key).group() for key in VECTORS["keys"].values()}
+    # Everything before the sample id and its hash tag. A wider prefix such as "feed:" must not pass.
+    built = {re.split(r"\{?(?:101|202|303)\b", key)[0] for key in VECTORS["keys"].values()}
     assert set(INVENTORY.redis_prefixes) == built
 
 
