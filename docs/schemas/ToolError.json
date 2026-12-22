@@ -1,0 +1,41 @@
+{
+  "$defs": {
+    "ErrorCode": {
+      "enum": [
+        "E_TIMEOUT",
+        "E_SOURCE_UNAVAILABLE",
+        "E_QUERY_REJECTED",
+        "E_NOT_IN_SNAPSHOT",
+        "E_STALE_DATA",
+        "E_SCOPE_DENIED",
+        "E_BUDGET_EXCEEDED",
+        "E_UNKNOWN_TARGET",
+        "E_LLM_INVALID_OUTPUT"
+      ],
+      "title": "ErrorCode",
+      "type": "string"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "code": {
+      "$ref": "#/$defs/ErrorCode"
+    },
+    "message": {
+      "minLength": 1,
+      "title": "Message",
+      "type": "string"
+    },
+    "retryable": {
+      "title": "Retryable",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "code",
+    "message",
+    "retryable"
+  ],
+  "title": "ToolError",
+  "type": "object"
+}

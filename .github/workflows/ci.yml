@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  # The StreamHub commit this project diagnoses. Keep in sync with rootcause/resources/streamhub.toml.
+  STREAMHUB_REF: ca256362c1f5e4d951443d5e71e12265bfadcdd2
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7
+        with:
+          repository: cqftx001/StreamHub
+          ref: ${{ env.STREAMHUB_REF }}
+          path: .streamhub
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          version: "0.14.0"
+      - run: uv sync --locked
+      - run: uv run ruff check .
+      - run: uv run ruff format --check .
+      - run: uv run lint-imports
+      - run: uv run pytest
+      - run: uv run python scripts/verify_streamhub.py .streamhub

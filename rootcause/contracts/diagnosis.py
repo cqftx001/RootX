@@ -1,0 +1,193 @@
+"""Hypotheses, the reasons a case leaves the rules, and the final report."""
+
+from typing import Literal, Self
+
+from pydantic import Field, ValidationInfo, field_validator, model_validator
+
+from rootcause.contracts.base import Budget, ContractModel, Text, TimeWindow, UtcDatetime
+from rootcause.resources import INVENTORY
+
+# Closed set. Only the types registered in streamhub.toml can be confirmed; the rest may still be proposed
+# as competing explanations.
+RootCauseType = Literal[
+    "mysql.missing_index",
+    "mysql.lock_wait",
+    "mysql.slow_query_other",
+    "db_pool.misconfigured",
+    "network.db_latency",
+    "redis.hot_key",
+    "redis.node_stall",
+    "kafka.consumer_down",
+    "kafka.consumer_slow",
+    "traffic.surge",
+    "transcoder.cpu_limited",
+    "transcoder.down",
+    "storage.latency",
+    "downstream.timeout",
+    "jvm.heap_pressure",
+    "none.planned_load",
+    "feed.pull_relation_gap",
+    "like.dispatch_pending",
+    "recommend.snapshot_fallback",
+    "cache.detail_miss",
+]
+
+
+class Hypothesis(ContractModel):
+    hyp_id: Text
+    type: RootCauseType
+    target: Text | None = None  # unknown until located
+    status: Literal["open", "supported", "refuted", "confirmed", "inconclusive"] = "open"
+    score: float = Field(default=0, ge=0, le=1)  # ordering only, not a probability
+    supporting: list[Text] = []
+    refuting: list[Text] = []
+    origin: Literal["triage", "replan", "skill_finding", "retrieval"]
+    source_case_ids: list[Text] = []
+    note: str = ""
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.status in ("supported", "confirmed") and not self.supporting:
+            raise ValueError(f"a {self.status} hypothesis needs supporting evidence")
+        if self.status == "refuted" and not self.refuting:
+            raise ValueError("a refuted hypothesis needs refuting evidence")
+        if self.status == "confirmed":
+            if self.target is None:
+                raise ValueError("a confirmed hypothesis needs a target")
+            if (canonical := INVENTORY.canonical_target(self.type, self.target)) != self.target:
+                raise ValueError(f"use the canonical target {canonical!r}")
+        if (self.origin == "retrieval") != bool(self.source_case_ids):
+            raise ValueError("source_case_ids belong to hypotheses that came from retrieval")
+        return self
+
+
+class EscalationReason(ContractModel):
+    """Why the rules could not finish, handed to the model together with what they already found."""
+
+    kind: Literal[
+        "multi_anomaly",
+        "missing_data",
+        "change_interference",
+        "rule_refuted",
+        "budget_insufficient",
+        "no_rule",
+    ]
+    candidates: list[Text] = []
+    evidence_ids: list[Text] = []
+    missing_sources: list[Text] = []
+    budget_left: Budget | None = None
+    note: Text
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        # The budget is checked before any rule runs, and "no rule matches" is decided from the symptoms
+        # alone. Every other reason is a judgement about something a tool returned.
+        if self.kind not in ("budget_insufficient", "no_rule") and not self.evidence_ids:
+            raise ValueError(f"{self.kind} needs the evidence that triggered it")
+        if self.kind == "budget_insufficient" and self.budget_left is None:
+            raise ValueError("budget_insufficient needs budget_left")
+        if self.kind == "missing_data" and not self.missing_sources:
+            raise ValueError("missing_data needs missing_sources")
+        return self
+
+
+class RootCauseClaim(ContractModel):
+    type: RootCauseType
+    target: Text
+    confidence: Literal["high", "medium", "low"]
+    evidence_ids: list[Text] = Field(min_length=1)
+    explanation: Text
+
+    @field_validator("target")
+    @classmethod
+    def _canonicalize(cls, target: str, info: ValidationInfo) -> str:
+        if "type" not in info.data:  # the type itself was rejected
+            return target
+        return INVENTORY.canonical_target(info.data["type"], target)
+
+
+class RuledOut(ContractModel):
+    hyp_id: Text
+    type: RootCauseType
+    target: Text | None = None
+    reason: Text
+    evidence_ids: list[Text] = Field(min_length=1)
+
+
+class TimelineEvent(ContractModel):
+    at: UtcDatetime
+    subject: Text
+    description: Text
+    evidence_ids: list[Text] = Field(min_length=1)
+
+
+class Impact(ContractModel):
+    summary: Text
+    affected: list[Text] = []
+    window: TimeWindow | None = None
+    error_count: int | None = Field(default=None, ge=0)  # None means not measured, never 0
+
+
+class RemediationSuggestion(ContractModel):
+    action_id: Text
+    params: dict[str, str] = {}
+    risk: Literal["low", "medium", "high"]
+    requires_approval: Literal[True] = True
+    rationale: Text
+
+
+class RunCost(ContractModel):
+    calls: int = Field(ge=0)
+    heavy_calls: int = Field(ge=0)
+    tokens: int = Field(ge=0)
+    elapsed_ms: int = Field(ge=0)
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.heavy_calls > self.calls:
+            raise ValueError("heavy calls are part of all calls")
+        return self
+
+
+class RootCauseReport(ContractModel):
+    """Structural rules only. Checks that need the evidence store belong to ReportValidator (T3.7)."""
+
+    incident_id: Text
+    verdict: Literal["fault", "normal", "observing", "unknown"]
+    route: Literal["rules", "model"]
+    escalation_reasons: list[EscalationReason] = []
+    business_path: Text
+    finding: Text
+    finding_evidence_ids: list[Text] = []
+    candidates: list[Text] = []
+    recheck_at: UtcDatetime | None = None
+    root_causes: list[RootCauseClaim] = []
+    ruled_out: list[RuledOut] = []
+    timeline: list[TimelineEvent] = []
+    impact: Impact
+    remediation: list[RemediationSuggestion] = []
+    unknowns: list[Text] = []
+    unknown_reason: Text | None = None
+    related_cases: list[Text] = []
+    cost: RunCost
+
+    @field_validator("root_causes")
+    @classmethod
+    def _distinct(cls, claims: list[RootCauseClaim]) -> list[RootCauseClaim]:
+        if len({(claim.type, claim.target) for claim in claims}) != len(claims):
+            raise ValueError("the same root cause is reported twice")
+        return claims
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if (self.verdict == "fault") != bool(self.root_causes):
+            raise ValueError("root causes are required for a fault and forbidden otherwise")
+        if self.verdict != "unknown" and not self.finding_evidence_ids:
+            raise ValueError(f"a {self.verdict} verdict needs evidence for its finding")
+        if self.verdict == "observing" and self.recheck_at is None:
+            raise ValueError("an observing verdict needs recheck_at")
+        if self.verdict == "unknown" and not (self.unknown_reason and self.unknowns):
+            raise ValueError("an unknown verdict needs a reason and the missing facts")
+        if (self.route == "model") != bool(self.escalation_reasons):
+            raise ValueError("escalation reasons are required on the model route and forbidden otherwise")
+        return self

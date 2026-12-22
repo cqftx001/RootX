@@ -1,0 +1,584 @@
+{
+  "$defs": {
+    "Budget": {
+      "additionalProperties": false,
+      "description": "What is left to spend on one incident.",
+      "properties": {
+        "calls": {
+          "minimum": 0,
+          "title": "Calls",
+          "type": "integer"
+        },
+        "heavy_calls": {
+          "minimum": 0,
+          "title": "Heavy Calls",
+          "type": "integer"
+        },
+        "tokens": {
+          "minimum": 0,
+          "title": "Tokens",
+          "type": "integer"
+        },
+        "wall_ms": {
+          "minimum": 0,
+          "title": "Wall Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "calls",
+        "heavy_calls",
+        "tokens",
+        "wall_ms"
+      ],
+      "title": "Budget",
+      "type": "object"
+    },
+    "EscalationReason": {
+      "additionalProperties": false,
+      "description": "Why the rules could not finish, handed to the model together with what they already found.",
+      "properties": {
+        "kind": {
+          "enum": [
+            "multi_anomaly",
+            "missing_data",
+            "change_interference",
+            "rule_refuted",
+            "budget_insufficient",
+            "no_rule"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
+        "candidates": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Candidates",
+          "type": "array"
+        },
+        "evidence_ids": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Evidence Ids",
+          "type": "array"
+        },
+        "missing_sources": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Missing Sources",
+          "type": "array"
+        },
+        "budget_left": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Budget"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "note": {
+          "minLength": 1,
+          "title": "Note",
+          "type": "string"
+        }
+      },
+      "required": [
+        "kind",
+        "note"
+      ],
+      "title": "EscalationReason",
+      "type": "object"
+    },
+    "Impact": {
+      "additionalProperties": false,
+      "properties": {
+        "summary": {
+          "minLength": 1,
+          "title": "Summary",
+          "type": "string"
+        },
+        "affected": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Affected",
+          "type": "array"
+        },
+        "window": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/TimeWindow"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "error_count": {
+          "anyOf": [
+            {
+              "minimum": 0,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Error Count"
+        }
+      },
+      "required": [
+        "summary"
+      ],
+      "title": "Impact",
+      "type": "object"
+    },
+    "RemediationSuggestion": {
+      "additionalProperties": false,
+      "properties": {
+        "action_id": {
+          "minLength": 1,
+          "title": "Action Id",
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "title": "Params",
+          "type": "object"
+        },
+        "risk": {
+          "enum": [
+            "low",
+            "medium",
+            "high"
+          ],
+          "title": "Risk",
+          "type": "string"
+        },
+        "requires_approval": {
+          "const": true,
+          "default": true,
+          "title": "Requires Approval",
+          "type": "boolean"
+        },
+        "rationale": {
+          "minLength": 1,
+          "title": "Rationale",
+          "type": "string"
+        }
+      },
+      "required": [
+        "action_id",
+        "risk",
+        "rationale"
+      ],
+      "title": "RemediationSuggestion",
+      "type": "object"
+    },
+    "RootCauseClaim": {
+      "additionalProperties": false,
+      "properties": {
+        "type": {
+          "enum": [
+            "mysql.missing_index",
+            "mysql.lock_wait",
+            "mysql.slow_query_other",
+            "db_pool.misconfigured",
+            "network.db_latency",
+            "redis.hot_key",
+            "redis.node_stall",
+            "kafka.consumer_down",
+            "kafka.consumer_slow",
+            "traffic.surge",
+            "transcoder.cpu_limited",
+            "transcoder.down",
+            "storage.latency",
+            "downstream.timeout",
+            "jvm.heap_pressure",
+            "none.planned_load",
+            "feed.pull_relation_gap",
+            "like.dispatch_pending",
+            "recommend.snapshot_fallback",
+            "cache.detail_miss"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "target": {
+          "minLength": 1,
+          "title": "Target",
+          "type": "string"
+        },
+        "confidence": {
+          "enum": [
+            "high",
+            "medium",
+            "low"
+          ],
+          "title": "Confidence",
+          "type": "string"
+        },
+        "evidence_ids": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Evidence Ids",
+          "type": "array"
+        },
+        "explanation": {
+          "minLength": 1,
+          "title": "Explanation",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "target",
+        "confidence",
+        "evidence_ids",
+        "explanation"
+      ],
+      "title": "RootCauseClaim",
+      "type": "object"
+    },
+    "RuledOut": {
+      "additionalProperties": false,
+      "properties": {
+        "hyp_id": {
+          "minLength": 1,
+          "title": "Hyp Id",
+          "type": "string"
+        },
+        "type": {
+          "enum": [
+            "mysql.missing_index",
+            "mysql.lock_wait",
+            "mysql.slow_query_other",
+            "db_pool.misconfigured",
+            "network.db_latency",
+            "redis.hot_key",
+            "redis.node_stall",
+            "kafka.consumer_down",
+            "kafka.consumer_slow",
+            "traffic.surge",
+            "transcoder.cpu_limited",
+            "transcoder.down",
+            "storage.latency",
+            "downstream.timeout",
+            "jvm.heap_pressure",
+            "none.planned_load",
+            "feed.pull_relation_gap",
+            "like.dispatch_pending",
+            "recommend.snapshot_fallback",
+            "cache.detail_miss"
+          ],
+          "title": "Type",
+          "type": "string"
+        },
+        "target": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Target"
+        },
+        "reason": {
+          "minLength": 1,
+          "title": "Reason",
+          "type": "string"
+        },
+        "evidence_ids": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Evidence Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "hyp_id",
+        "type",
+        "reason",
+        "evidence_ids"
+      ],
+      "title": "RuledOut",
+      "type": "object"
+    },
+    "RunCost": {
+      "additionalProperties": false,
+      "properties": {
+        "calls": {
+          "minimum": 0,
+          "title": "Calls",
+          "type": "integer"
+        },
+        "heavy_calls": {
+          "minimum": 0,
+          "title": "Heavy Calls",
+          "type": "integer"
+        },
+        "tokens": {
+          "minimum": 0,
+          "title": "Tokens",
+          "type": "integer"
+        },
+        "elapsed_ms": {
+          "minimum": 0,
+          "title": "Elapsed Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "calls",
+        "heavy_calls",
+        "tokens",
+        "elapsed_ms"
+      ],
+      "title": "RunCost",
+      "type": "object"
+    },
+    "TimeWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "format": "date-time",
+          "title": "Start",
+          "type": "string"
+        },
+        "end": {
+          "format": "date-time",
+          "title": "End",
+          "type": "string"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "title": "TimeWindow",
+      "type": "object"
+    },
+    "TimelineEvent": {
+      "additionalProperties": false,
+      "properties": {
+        "at": {
+          "format": "date-time",
+          "title": "At",
+          "type": "string"
+        },
+        "subject": {
+          "minLength": 1,
+          "title": "Subject",
+          "type": "string"
+        },
+        "description": {
+          "minLength": 1,
+          "title": "Description",
+          "type": "string"
+        },
+        "evidence_ids": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Evidence Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "at",
+        "subject",
+        "description",
+        "evidence_ids"
+      ],
+      "title": "TimelineEvent",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Structural rules only. Checks that need the evidence store belong to ReportValidator (T3.7).",
+  "properties": {
+    "incident_id": {
+      "minLength": 1,
+      "title": "Incident Id",
+      "type": "string"
+    },
+    "verdict": {
+      "enum": [
+        "fault",
+        "normal",
+        "observing",
+        "unknown"
+      ],
+      "title": "Verdict",
+      "type": "string"
+    },
+    "route": {
+      "enum": [
+        "rules",
+        "model"
+      ],
+      "title": "Route",
+      "type": "string"
+    },
+    "escalation_reasons": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/EscalationReason"
+      },
+      "title": "Escalation Reasons",
+      "type": "array"
+    },
+    "business_path": {
+      "minLength": 1,
+      "title": "Business Path",
+      "type": "string"
+    },
+    "finding": {
+      "minLength": 1,
+      "title": "Finding",
+      "type": "string"
+    },
+    "finding_evidence_ids": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Finding Evidence Ids",
+      "type": "array"
+    },
+    "candidates": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Candidates",
+      "type": "array"
+    },
+    "recheck_at": {
+      "anyOf": [
+        {
+          "format": "date-time",
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Recheck At"
+    },
+    "root_causes": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/RootCauseClaim"
+      },
+      "title": "Root Causes",
+      "type": "array"
+    },
+    "ruled_out": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/RuledOut"
+      },
+      "title": "Ruled Out",
+      "type": "array"
+    },
+    "timeline": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/TimelineEvent"
+      },
+      "title": "Timeline",
+      "type": "array"
+    },
+    "impact": {
+      "$ref": "#/$defs/Impact"
+    },
+    "remediation": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/RemediationSuggestion"
+      },
+      "title": "Remediation",
+      "type": "array"
+    },
+    "unknowns": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Unknowns",
+      "type": "array"
+    },
+    "unknown_reason": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Unknown Reason"
+    },
+    "related_cases": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Related Cases",
+      "type": "array"
+    },
+    "cost": {
+      "$ref": "#/$defs/RunCost"
+    }
+  },
+  "required": [
+    "incident_id",
+    "verdict",
+    "route",
+    "business_path",
+    "finding",
+    "impact",
+    "cost"
+  ],
+  "title": "RootCauseReport",
+  "type": "object"
+}

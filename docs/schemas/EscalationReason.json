@@ -1,0 +1,103 @@
+{
+  "$defs": {
+    "Budget": {
+      "additionalProperties": false,
+      "description": "What is left to spend on one incident.",
+      "properties": {
+        "calls": {
+          "minimum": 0,
+          "title": "Calls",
+          "type": "integer"
+        },
+        "heavy_calls": {
+          "minimum": 0,
+          "title": "Heavy Calls",
+          "type": "integer"
+        },
+        "tokens": {
+          "minimum": 0,
+          "title": "Tokens",
+          "type": "integer"
+        },
+        "wall_ms": {
+          "minimum": 0,
+          "title": "Wall Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "calls",
+        "heavy_calls",
+        "tokens",
+        "wall_ms"
+      ],
+      "title": "Budget",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Why the rules could not finish, handed to the model together with what they already found.",
+  "properties": {
+    "kind": {
+      "enum": [
+        "multi_anomaly",
+        "missing_data",
+        "change_interference",
+        "rule_refuted",
+        "budget_insufficient",
+        "no_rule"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "candidates": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Candidates",
+      "type": "array"
+    },
+    "evidence_ids": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Evidence Ids",
+      "type": "array"
+    },
+    "missing_sources": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Missing Sources",
+      "type": "array"
+    },
+    "budget_left": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Budget"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "note": {
+      "minLength": 1,
+      "title": "Note",
+      "type": "string"
+    }
+  },
+  "required": [
+    "kind",
+    "note"
+  ],
+  "title": "EscalationReason",
+  "type": "object"
+}
