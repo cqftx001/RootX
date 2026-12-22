@@ -1,0 +1,135 @@
+{
+  "$defs": {
+    "TimeWindow": {
+      "additionalProperties": false,
+      "properties": {
+        "start": {
+          "format": "date-time",
+          "title": "Start",
+          "type": "string"
+        },
+        "end": {
+          "format": "date-time",
+          "title": "End",
+          "type": "string"
+        }
+      },
+      "required": [
+        "start",
+        "end"
+      ],
+      "title": "TimeWindow",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "evidence_id": {
+      "minLength": 1,
+      "title": "Evidence Id",
+      "type": "string"
+    },
+    "observed_at": {
+      "format": "date-time",
+      "title": "Observed At",
+      "type": "string"
+    },
+    "available_at": {
+      "format": "date-time",
+      "title": "Available At",
+      "type": "string"
+    },
+    "complete": {
+      "title": "Complete",
+      "type": "boolean"
+    },
+    "source_id": {
+      "minLength": 1,
+      "title": "Source Id",
+      "type": "string"
+    },
+    "kind": {
+      "enum": [
+        "metric_shift",
+        "metric_onset",
+        "saturation",
+        "slow_query",
+        "explain_plan",
+        "missing_index",
+        "lock_wait",
+        "node_skew",
+        "hot_key",
+        "consumer_state",
+        "rate_compare",
+        "log_pattern",
+        "change_record",
+        "resource_throttle",
+        "client_server_gap",
+        "source_unavailable",
+        "feed_path",
+        "follow_relation",
+        "like_state",
+        "compensation",
+        "transcode_state",
+        "recall_path",
+        "cache_path",
+        "business_impact",
+        "skill_finding"
+      ],
+      "title": "Kind",
+      "type": "string"
+    },
+    "subject": {
+      "minLength": 1,
+      "title": "Subject",
+      "type": "string"
+    },
+    "window": {
+      "$ref": "#/$defs/TimeWindow"
+    },
+    "summary": {
+      "minLength": 1,
+      "title": "Summary",
+      "type": "string"
+    },
+    "values": {
+      "additionalProperties": {
+        "anyOf": [
+          {
+            "type": "number"
+          },
+          {
+            "type": "string"
+          }
+        ]
+      },
+      "title": "Values",
+      "type": "object"
+    },
+    "anomalous": {
+      "title": "Anomalous",
+      "type": "boolean"
+    },
+    "produced_by": {
+      "minLength": 1,
+      "title": "Produced By",
+      "type": "string"
+    }
+  },
+  "required": [
+    "evidence_id",
+    "observed_at",
+    "available_at",
+    "complete",
+    "source_id",
+    "kind",
+    "subject",
+    "window",
+    "summary",
+    "values",
+    "anomalous",
+    "produced_by"
+  ],
+  "title": "Evidence",
+  "type": "object"
+}

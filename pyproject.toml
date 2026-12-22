@@ -38,3 +38,8 @@ name = "The agent never imports the lab or the evaluator"
 type = "forbidden"
 source_modules = ["rootcause"]
 forbidden_modules = ["lab", "eval"]
+
+[[tool.importlinter.contracts]]
+name = "The resource inventory never imports the contracts"
+type = "layers"
+layers = ["rootcause.contracts", "rootcause.resources"]

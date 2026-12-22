@@ -1,0 +1,202 @@
+{
+  "$defs": {
+    "ObservationContext": {
+      "additionalProperties": false,
+      "properties": {
+        "refresh": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Refresh"
+        },
+        "cursor": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cursor"
+        },
+        "page_size": {
+          "anyOf": [
+            {
+              "maximum": 50,
+              "minimum": 1,
+              "type": "integer"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Page Size"
+        },
+        "baseline_ref": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Baseline Ref"
+        },
+        "candidate_ref": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Candidate Ref"
+        }
+      },
+      "title": "ObservationContext",
+      "type": "object"
+    },
+    "Subject": {
+      "additionalProperties": false,
+      "properties": {
+        "viewer_id": {
+          "anyOf": [
+            {
+              "pattern": "^[1-9][0-9]{0,18}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Viewer Id"
+        },
+        "author_id": {
+          "anyOf": [
+            {
+              "pattern": "^[1-9][0-9]{0,18}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Author Id"
+        },
+        "video_id": {
+          "anyOf": [
+            {
+              "pattern": "^[1-9][0-9]{0,18}$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Video Id"
+        },
+        "request_id": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Request Id"
+        }
+      },
+      "title": "Subject",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "description": "Body of ``POST /incidents``. The ids in it are claims, not permissions.",
+  "properties": {
+    "entry": {
+      "enum": [
+        "complaint",
+        "alert",
+        "regression"
+      ],
+      "title": "Entry",
+      "type": "string"
+    },
+    "symptom": {
+      "enum": [
+        "feed_missing",
+        "like_gap",
+        "recommend_repeat",
+        "detail_slow",
+        "transcode_stuck",
+        "component_alert",
+        "regression"
+      ],
+      "title": "Symptom",
+      "type": "string"
+    },
+    "observed_at": {
+      "format": "date-time",
+      "title": "Observed At",
+      "type": "string"
+    },
+    "subject": {
+      "$ref": "#/$defs/Subject",
+      "default": {
+        "viewer_id": null,
+        "author_id": null,
+        "video_id": null,
+        "request_id": null
+      }
+    },
+    "context": {
+      "$ref": "#/$defs/ObservationContext",
+      "default": {
+        "refresh": null,
+        "cursor": null,
+        "page_size": null,
+        "baseline_ref": null,
+        "candidate_ref": null
+      }
+    },
+    "question": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Question"
+    }
+  },
+  "required": [
+    "entry",
+    "symptom",
+    "observed_at"
+  ],
+  "title": "IncidentRequest",
+  "type": "object"
+}

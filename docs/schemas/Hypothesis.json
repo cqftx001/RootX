@@ -1,0 +1,117 @@
+{
+  "additionalProperties": false,
+  "properties": {
+    "hyp_id": {
+      "minLength": 1,
+      "title": "Hyp Id",
+      "type": "string"
+    },
+    "type": {
+      "enum": [
+        "mysql.missing_index",
+        "mysql.lock_wait",
+        "mysql.slow_query_other",
+        "db_pool.misconfigured",
+        "network.db_latency",
+        "redis.hot_key",
+        "redis.node_stall",
+        "kafka.consumer_down",
+        "kafka.consumer_slow",
+        "traffic.surge",
+        "transcoder.cpu_limited",
+        "transcoder.down",
+        "storage.latency",
+        "downstream.timeout",
+        "jvm.heap_pressure",
+        "none.planned_load",
+        "feed.pull_relation_gap",
+        "like.dispatch_pending",
+        "recommend.snapshot_fallback",
+        "cache.detail_miss"
+      ],
+      "title": "Type",
+      "type": "string"
+    },
+    "target": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Target"
+    },
+    "status": {
+      "default": "open",
+      "enum": [
+        "open",
+        "supported",
+        "refuted",
+        "confirmed",
+        "inconclusive"
+      ],
+      "title": "Status",
+      "type": "string"
+    },
+    "score": {
+      "default": 0,
+      "maximum": 1,
+      "minimum": 0,
+      "title": "Score",
+      "type": "number"
+    },
+    "supporting": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Supporting",
+      "type": "array"
+    },
+    "refuting": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Refuting",
+      "type": "array"
+    },
+    "origin": {
+      "enum": [
+        "triage",
+        "replan",
+        "skill_finding",
+        "retrieval"
+      ],
+      "title": "Origin",
+      "type": "string"
+    },
+    "source_case_ids": {
+      "default": [],
+      "items": {
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": "Source Case Ids",
+      "type": "array"
+    },
+    "note": {
+      "default": "",
+      "title": "Note",
+      "type": "string"
+    }
+  },
+  "required": [
+    "hyp_id",
+    "type",
+    "origin"
+  ],
+  "title": "Hypothesis",
+  "type": "object"
+}

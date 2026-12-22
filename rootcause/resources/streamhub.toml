@@ -1,0 +1,77 @@
+# What the agent may name, limited to the core business paths B1 (following feed) and B2 (likes).
+# Checked against the StreamHub source by scripts/verify_streamhub.py.
+commit = "ca256362c1f5e4d951443d5e71e12265bfadcdd2"
+
+services = ["streamhub-api", "streamhub-worker"]
+
+topics = [
+  "video.published",
+  "video.deleted",
+  "user.follow",
+  "creator.upgrade",
+  "interaction.like",
+]
+
+# Redis key prefixes used by the core paths. rootcause.resources.redis_keys builds the full keys.
+redis_prefixes = ["inbox:", "outbox:", "pull_follow:", "fanout_mode:", "feed:deleted:", "like:"]
+
+[consumer_groups]
+"streamhub-feed-fanout" = "video.published"
+"streamhub-feed-deletion" = "video.deleted"
+"streamhub-feed-follow" = "user.follow"
+"streamhub-feed-upgrade" = "creator.upgrade"
+"streamhub-like-write-behind" = "interaction.like"
+
+# table -> index -> columns, in index order
+[tables.video_info]
+PRIMARY = ["id"]
+idx_video_dispatch = ["status", "next_dispatch_at"]
+idx_video_author = ["author_id", "status", "published_at", "id"]
+
+[tables.user_stat]
+PRIMARY = ["user_id"]
+
+[tables.user_follow]
+PRIMARY = ["follower_id", "followee_id"]
+idx_followers = ["followee_id", "follower_id"]
+
+[tables.interaction_like_record]
+PRIMARY = ["video_id", "user_id"]
+idx_like_refill = ["video_id", "shard", "status", "user_id"]
+idx_user_likes = ["user_id", "status", "event_at", "video_id"]
+
+[tables.interaction_video_counter]
+PRIMARY = ["video_id"]
+idx_like_updated = ["like_updated_at", "video_id"]
+idx_count_updated = ["count_updated_at", "video_id"]
+
+[tables.interaction_like_compensation]
+PRIMARY = ["event_id"]
+idx_like_retry = ["next_attempt_at", "event_id"]
+idx_pending_video = ["video_id"]
+
+# Root causes the core version may confirm, with their canonical targets and accepted aliases.
+[root_causes."mysql.missing_index"]
+fault = "F01"
+[root_causes."mysql.missing_index".targets]
+"user_follow.idx_followers" = ["user_follow(followee_id,follower_id)", "idx_followers"]
+
+[root_causes."kafka.consumer_down"]
+fault = "F08"
+[root_causes."kafka.consumer_down".targets]
+"streamhub-worker" = ["worker"]
+
+[root_causes."traffic.surge"]
+fault = "F09"
+[root_causes."traffic.surge".targets]
+"video.published" = []
+
+[root_causes."feed.pull_relation_gap"]
+fault = "F14"
+[root_causes."feed.pull_relation_gap".targets]
+"pull_follow" = ["pull_follow:"]
+
+[root_causes."like.dispatch_pending"]
+fault = "F15"
+[root_causes."like.dispatch_pending".targets]
+"interaction.like" = ["interaction_like_compensation"]

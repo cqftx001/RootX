@@ -25,4 +25,6 @@ uv run ruff check .
 uv run ruff format --check .
 uv run lint-imports
 uv run pytest
+uv run python scripts/verify_streamhub.py <StreamHub 源码目录>
+uv run python -m rootcause.contracts.schemas   # 契约变化后重新生成 docs/schemas
 ```
