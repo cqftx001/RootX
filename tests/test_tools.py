@@ -2,11 +2,13 @@
 
 import ast
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
+from confluent_kafka import KafkaError, KafkaException, TopicPartition
 
 import rootcause.tools.live as live
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow
@@ -20,6 +22,7 @@ from rootcause.tools.toolbox import Observation, Toolbox
 
 NOW = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
 WINDOW = TimeWindow(start=NOW - timedelta(minutes=10), end=NOW)
+BASELINE = TimeWindow(start=NOW - timedelta(minutes=30), end=NOW - timedelta(minutes=10))
 WINDOW_JSON = {"start": WINDOW.start.isoformat(), "end": WINDOW.end.isoformat()}
 SCOPE = Scope(
     scope_ref="s", environment="lab", viewer_ids={"101"}, author_ids={"202", "203"}, video_ids={"303"}
@@ -35,8 +38,8 @@ class ScriptedBackend:
         self.answers = list(answers)
         self.calls: list[tuple[str, Any]] = []
 
-    def run(self, tool: str, args: Any) -> Observation:
-        self.calls.append((tool, args))
+    def run(self, tool: str, args: Any, timeout: float) -> Observation:
+        self.calls.append((tool, timeout))
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
             raise answer
@@ -45,7 +48,14 @@ class ScriptedBackend:
 
 def toolbox(*answers: Any, calls: int = 10, heavy: int = 1, clock: Any = lambda: 0.0) -> Toolbox:
     meter = BudgetMeter(Budget(calls=calls, heavy_calls=heavy, tokens=0, wall_ms=1000), clock)
-    return Toolbox(run_id="r", scope=SCOPE, window=WINDOW, budget=meter, backend=ScriptedBackend(*answers))
+    return Toolbox(
+        run_id="r",
+        scope=SCOPE,
+        window=WINDOW,
+        baseline=BASELINE,
+        budget=meter,
+        backend=ScriptedBackend(*answers),
+    )
 
 
 def plan() -> m.ExplainPlan:
@@ -58,6 +68,17 @@ def plan() -> m.ExplainPlan:
         filtered_percent=None,
     )
     return m.ExplainPlan(digest_id=DIGEST, accesses=[access])
+
+
+class ErrorPartition:
+    """The client gives no way to build a TopicPartition with an error."""
+
+    partition, offset, error = 1, -1001, KafkaError(KafkaError.UNKNOWN_TOPIC_OR_PART)
+
+
+def empty_group(committed: int | None) -> m.GroupState:
+    offset = m.PartitionOffset(partition=0, end=3, committed=committed)
+    return m.GroupState(state="EMPTY", members=0, partitions=[offset])
 
 
 def test_a_result_becomes_traceable_evidence() -> None:
@@ -109,6 +130,10 @@ def test_rejected_input_is_not_repeated_in_the_answer_or_the_log(caplog: pytest.
     assert "ignore" not in result.error.message
     assert "E_QUERY_REJECTED" in caplog.text and "ignore" not in caplog.text
 
+    for tool, args in [("get_video_state", {"video_id": "303", "ignore_me": 1}), ("ignore_me", {})]:
+        result = toolbox().call(tool, args)
+        assert "ignore" not in result.error.message and "ignore" not in caplog.text
+
 
 @pytest.mark.parametrize("code", [ErrorCode.TIMEOUT, ErrorCode.SOURCE_UNAVAILABLE])
 def test_an_unavailable_source_is_a_gap_not_an_absence(code: ErrorCode) -> None:
@@ -152,6 +177,42 @@ def test_budget_limits() -> None:
     assert box.budget.left().wall_ms == 0
 
 
+def test_parallel_calls_cannot_overspend() -> None:
+    meter = BudgetMeter(Budget(calls=50, heavy_calls=0, tokens=0, wall_ms=60_000))
+    with ThreadPoolExecutor(16) as pool:
+        granted = sum(result is None for result in pool.map(lambda _: meter.reserve("cheap"), range(400)))
+    assert granted == 50 and meter.left().calls == 0
+
+
+def test_the_time_left_is_handed_to_the_backend() -> None:
+    time = [0.0]
+    box = toolbox(m.VideoState(exists=False), clock=lambda: time[0])
+    time[0] = 0.75
+    box.call("get_video_state", {"video_id": "303"})
+    assert box._backend.calls == [("get_video_state", 0.25)]
+
+
+def test_metrics_stay_inside_the_incident_window_and_its_baseline() -> None:
+    def ask(start: datetime, end: datetime) -> Any:
+        sample = m.Sample(at=end, value=1.0)
+        box = toolbox(m.Series(metric="service_up", target="streamhub-api", samples=[sample]))
+        window = {"start": start.isoformat(), "end": end.isoformat()}
+        args = {"metric": "service_up", "target": "streamhub-api", "window": window}
+        return box.call("prom_query_range", args)
+
+    minute = timedelta(minutes=1)
+    for allowed in (WINDOW, BASELINE):
+        assert ask(allowed.start, allowed.end).ok
+        assert ask(allowed.start + minute, allowed.end - minute).ok
+    day_before = (NOW - timedelta(days=1), NOW - timedelta(days=1) + minute)
+    for start, end in [
+        day_before,
+        (WINDOW.start, WINDOW.end + minute),
+        (BASELINE.start - minute, BASELINE.end),
+    ]:
+        assert ask(start, end).error.code is ErrorCode.SCOPE_DENIED
+
+
 def test_only_facts_that_stand_alone_are_marked_anomalous() -> None:
     box = toolbox(
         m.GroupState(
@@ -172,28 +233,42 @@ def test_only_facts_that_stand_alone_are_marked_anomalous() -> None:
 
 
 def test_unknown_numbers_stay_out_of_the_evidence() -> None:
-    group = m.GroupState(
-        state="EMPTY", members=0, partitions=[m.PartitionOffset(partition=0, end=3, committed=None)]
+    box = toolbox(
+        plan(),
+        m.FanoutModeState(stored_mode=None, cached_mode=None, upgrade_requested=None, follower_count=None),
     )
-    assert group.lag is None
-    box = toolbox(group, plan())
-    evidence = box.evidence[
-        box.call("kafka_group_describe", {"group": "streamhub-feed-fanout"}).evidence_ids[0]
-    ]
-    assert "lag" not in evidence.values and "lag unknown" in evidence.summary
-    evidence = box.evidence[box.call("mysql_explain", {"digest_id": DIGEST}).evidence_ids[0]]
-    assert "rows_examined_per_scan" not in evidence.values and "key" not in evidence.values
+    explained = box.evidence[box.call("mysql_explain", {"digest_id": DIGEST}).evidence_ids[0]]
+    assert "rows_examined_per_scan" not in explained.values and "key" not in explained.values
+    mode = box.evidence[box.call("get_fanout_mode", {"author_id": "202"}).evidence_ids[0]]
+    assert mode.values == {}
 
 
-def digest(executions: int, total_ms: float, name: str = DIGEST) -> m.DigestStat:
+def test_a_group_that_never_committed_is_behind_not_up_to_date() -> None:
+    group = empty_group(committed=None)
+    assert (group.lag, group.unread_partitions) == (3, 1)
+    idle = m.PartitionOffset(partition=0, end=0, committed=None)
+    assert m.GroupState(state="STABLE", members=1, partitions=[idle]).unread_partitions == 0
+
+
+def test_partition_errors_are_not_offsets() -> None:
+    fine, unread, broken = TopicPartition("t", 0, 7), TopicPartition("t", 1, -1001), ErrorPartition()
+    assert live.committed_offsets([fine, unread], 2) == {0: 7, 1: None}
+    with pytest.raises(KafkaException):
+        live.committed_offsets([fine, broken], 2)
+    with pytest.raises(ToolFailure):
+        live.committed_offsets([fine], 2)
+
+
+def digest(executions: int, total_ms: float, first_seen: datetime = NOW) -> m.DigestStat:
     return m.DigestStat(
-        digest_id=name,
+        digest_id=DIGEST,
         statement="SELECT ?",
         executions=executions,
         total_ms=total_ms,
         max_ms=9.0,
         rows_examined=executions * 10,
         rows_sent=executions,
+        first_seen=first_seen,
     )
 
 
@@ -204,23 +279,10 @@ def test_statement_statistics_of_a_window() -> None:
     row = diff([digest(5, 50.0)], [digest(8, 110.0)])[DIGEST]
     assert row is not None
     assert (row.executions, row.total_ms, row.rows_examined, row.rows_sent) == (3, 60.0, 30, 3)
-    assert diff([digest(5, 50.0)], [digest(2, 20.0)]) == {DIGEST: None}  # counters were reset
+    # A reset is visible even when the new counters have already passed the old ones.
+    later = NOW + timedelta(seconds=1)
+    assert diff([digest(5, 50.0)], [digest(8, 110.0, later)]) == {DIGEST: None}
     assert diff([], [digest(2, 20.0)]) == {DIGEST: None}  # not read before
-
-
-@pytest.mark.parametrize(
-    ("sample", "allowed"),
-    [
-        ("SELECT follower_id FROM user_follow WHERE followee_id = 1", True),
-        ("  select 1", True),
-        ("SELECT id FROM video_info WHERE title = 'aaaa...", False),  # cut by MySQL
-        ("SELECT 1; DELETE FROM user_follow", False),
-        ("DELETE FROM user_follow", False),
-        ("INSERT INTO user_follow SELECT 1, 2", False),
-    ],
-)
-def test_only_complete_selects_are_explained(sample: str, allowed: bool) -> None:
-    assert live.is_explainable(sample) is allowed
 
 
 def test_plans_lose_their_literals() -> None:

@@ -82,11 +82,10 @@ def _pull(a: m.RelationArgs, d: m.PullFollowState) -> Finding:
 
 
 def _group(a: m.GroupArgs, d: m.GroupState) -> Finding:
-    lag = "unknown" if d.lag is None else d.lag
     return Finding(
         a.group,
-        f"{a.group}: {d.members} members, state {d.state}, lag {lag}",
-        _known(members=d.members, state=d.state, lag=d.lag),
+        f"{a.group}: {d.members} members, state {d.state}, lag {d.lag}",
+        _known(members=d.members, state=d.state, lag=d.lag, unread_partitions=d.unread_partitions),
         anomalous=d.members == 0,
     )
 
@@ -99,7 +98,9 @@ def _digests(a: m.TopDigestsArgs, d: m.DigestList) -> Finding:
             f"avg_ms_{rank}": row.total_ms / row.executions if row.executions else 0.0,
             f"rows_examined_{rank}": float(row.rows_examined),
         }
-    return Finding("mysql", f"{len(d.digests)} statements by total latency since server start", values)
+    return Finding(
+        "mysql", f"{len(d.digests)} statements by total latency since the statistics were reset", values
+    )
 
 
 def _explain(a: m.ExplainArgs, d: m.ExplainPlan) -> Finding:

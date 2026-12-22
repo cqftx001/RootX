@@ -1,6 +1,7 @@
 """Answers tool calls from the running lab, through accounts that cannot write."""
 
 import json
+import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -11,9 +12,11 @@ from confluent_kafka import ConsumerGroupTopicPartitions as GroupPartitions
 from confluent_kafka import KafkaError, KafkaException, TopicPartition
 from confluent_kafka.admin import AdminClient, OffsetSpec
 from pymysql.cursors import DictCursor
+from redis.backoff import NoBackoff
 from redis.cluster import RedisCluster
 from redis.exceptions import NoPermissionError, RedisClusterException, RedisError
 from redis.exceptions import TimeoutError as RedisTimeout
+from redis.retry import Retry
 
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import ErrorCode
@@ -25,18 +28,23 @@ from rootcause.tools.toolbox import Observation
 SCHEMA = "streamhub"
 _CLOCK_SKEW = timedelta(seconds=5)
 
-_PROMQL: dict[str, Callable[[str], str]] = {
-    "produce_rate": lambda t: f'sum(rate(kafka_topic_partition_current_offset{{topic="{t}"}}[30s]))',
-    "consume_rate": lambda g: (
-        f'sum(rate(kafka_consumergroup_current_offset{{consumergroup="{g}",'
-        f'topic="{INVENTORY.consumer_groups[g]}"}}[30s]))'
-    ),
-    # The exporter reports -1 for partitions without a committed offset. They are left out here, so this can
-    # be too low for a group that never committed; kafka_group_describe reports such a lag as unknown.
-    "group_lag": lambda g: f'sum(kafka_consumergroup_lag{{consumergroup="{g}"}} >= 0)',
-    "group_members": lambda g: f'max(kafka_consumergroup_members{{consumergroup="{g}"}})',
-    "service_up": lambda s: f'min(up{{service="{s}"}})',
+# Offsets are gauges that can go back, so delta() and not rate(), which would read a step back as a counter
+# reset and invent traffic. The exporter reports -1 for "never committed"; StreamHub's groups then start at
+# the beginning, so that counts as offset 0.
+_TOPIC_END = 'kafka_topic_partition_current_offset{{topic="{t}"}}'
+_COMMITTED = 'clamp_min(kafka_consumergroup_current_offset{{consumergroup="{g}",topic="{t}"}}, 0)'
+_PROMQL = {
+    "produce_rate": f"sum(delta({_TOPIC_END}[30s])) / 30",
+    "consume_rate": f"sum(delta({_COMMITTED}[30s:5s])) / 30",
+    "group_lag": f"sum(clamp_min({_TOPIC_END} - on(partition) {_COMMITTED}, 0))",
+    "group_members": 'max(kafka_consumergroup_members{{consumergroup="{g}"}})',
+    "service_up": 'min(up{{service="{g}"}})',
 }
+
+
+def promql(metric: str, target: str) -> str:
+    """``target`` is a registered name, so it cannot close the quotes."""
+    return _PROMQL[metric].format(g=target, t=INVENTORY.consumer_groups.get(target, target))
 
 
 def _utc(value: datetime | None) -> datetime | None:
@@ -53,26 +61,12 @@ class LiveBackend:
 
     def __init__(self, settings: ReadOnlySettings) -> None:
         self._settings = settings
-        self._timeout = settings.timeout_seconds
-        self._redis_client: RedisCluster | None = None
-        self._tools: dict[str, Callable[[Any], Any]] = {
-            "get_video_state": self._video_state,
-            "check_follow_relation": self._follow_relation,
-            "get_fanout_mode": self._fanout_mode,
-            "check_inbox_membership": lambda a: self._membership(redis_keys.inbox(a.viewer_id), a.video_id),
-            "check_outbox_membership": lambda a: self._membership(redis_keys.outbox(a.author_id), a.video_id),
-            "check_pull_follow": self._pull_follow,
-            "kafka_group_describe": self._group,
-            "mysql_top_digests": self._top_digests,
-            "mysql_explain": self._explain,
-            "mysql_table_indexes": self._table_indexes,
-            "prom_query_range": self._range,
-        }
 
-    def run(self, tool: str, args: Any) -> Observation:
+    def run(self, tool: str, args: Any, timeout: float) -> Observation:
         observed_at = datetime.now(UTC)
+        call = _Call(self._settings, min(timeout, self._settings.timeout_seconds))
         try:
-            data = self._tools[tool](args)
+            data = call.answer(tool, args)
         except pymysql.MySQLError as error:
             raise _mysql_failure(error) from None
         except RedisTimeout:
@@ -97,22 +91,50 @@ class LiveBackend:
         available_at = max(observed_at, datetime.now(UTC))
         return Observation(data, observed_at=observed_at, available_at=available_at, complete=complete)
 
+
+class _Call:
+    """One tool call. All its requests share one deadline, and no client retries on its own."""
+
+    def __init__(self, settings: ReadOnlySettings, timeout: float) -> None:
+        self._settings = settings
+        self._deadline = time.monotonic() + timeout
+
+    def answer(self, tool: str, args: Any) -> Any:
+        tools: dict[str, Callable[[Any], Any]] = {
+            "get_video_state": self._video_state,
+            "check_follow_relation": self._follow_relation,
+            "get_fanout_mode": self._fanout_mode,
+            "check_inbox_membership": lambda a: self._membership(redis_keys.inbox(a.viewer_id), a.video_id),
+            "check_outbox_membership": lambda a: self._membership(redis_keys.outbox(a.author_id), a.video_id),
+            "check_pull_follow": self._pull_follow,
+            "kafka_group_describe": self._group,
+            "mysql_top_digests": self._top_digests,
+            "mysql_explain": self._explain,
+            "mysql_table_indexes": self._table_indexes,
+            "prom_query_range": self._range,
+        }
+        return tools[tool](args)
+
+    def _left(self) -> float:
+        left = self._deadline - time.monotonic()
+        if left <= 0.001:
+            raise ToolFailure(ErrorCode.TIMEOUT, "no time left for this call")
+        return left
+
     # ---- MySQL ----
 
-    def _query(
-        self, sql: str, params: tuple[Any, ...] = (), schema: str | None = None
-    ) -> list[dict[str, Any]]:
-        """Runs one statement. Without a default schema the agent's own queries stay out of StreamHub's
+    def _query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        """Runs one statement. There is no default schema, so the agent's own queries stay out of StreamHub's
         statement statistics."""
+        left = self._left()
         connection = pymysql.connect(
             host=self._settings.mysql_host,
             port=self._settings.mysql_port,
             user=self._settings.mysql_user,
             password=self._settings.mysql_password.get_secret_value(),
-            database=schema,
-            connect_timeout=self._timeout,
-            read_timeout=self._timeout,
-            init_command=f"SET SESSION time_zone = '+00:00', max_execution_time = {self._timeout * 1000},"
+            connect_timeout=left,
+            read_timeout=left,
+            init_command=f"SET SESSION time_zone = '+00:00', max_execution_time = {max(1, int(left * 1000))},"
             " transaction_read_only = ON",
             autocommit=True,
             cursorclass=DictCursor,
@@ -153,17 +175,19 @@ class LiveBackend:
             (args.author_id,),
         )
         row = rows[0] if rows else None
+        with self._redis() as redis:
+            cached = redis.get(redis_keys.fanout_mode(args.author_id))
         return m.FanoutModeState(
             stored_mode=row["fanout_mode"] if row else None,
-            cached_mode=self._redis().get(redis_keys.fanout_mode(args.author_id)),
-            upgrade_requested=bool(row and row["upgrade_requested"]),
+            cached_mode=cached,
+            upgrade_requested=bool(row["upgrade_requested"]) if row else None,
             follower_count=row["follower_count"] if row else None,
         )
 
     def _top_digests(self, args: m.TopDigestsArgs) -> m.DigestList:
         rows = self._query(
             "SELECT digest, digest_text, count_star, sum_timer_wait, max_timer_wait, sum_rows_examined,"
-            " sum_rows_sent FROM performance_schema.events_statements_summary_by_digest"
+            " sum_rows_sent, first_seen FROM performance_schema.events_statements_summary_by_digest"
             " WHERE schema_name = %s AND digest_text LIKE 'SELECT%%' ORDER BY sum_timer_wait DESC LIMIT %s",
             (SCHEMA, args.limit),
         )
@@ -177,25 +201,21 @@ class LiveBackend:
                     max_ms=row["MAX_TIMER_WAIT"] / 1e9,
                     rows_examined=row["SUM_ROWS_EXAMINED"],
                     rows_sent=row["SUM_ROWS_SENT"],
+                    first_seen=_utc(row["FIRST_SEEN"]),
                 )
                 for row in ({key.upper(): value for key, value in raw.items()} for raw in rows)
             ]
         )
 
     def _explain(self, args: m.ExplainArgs) -> m.ExplainPlan:
-        rows = self._query(
-            "SELECT query_sample_text AS sample FROM performance_schema.events_statements_summary_by_digest"
-            " WHERE schema_name = %s AND digest = %s",
-            (SCHEMA, args.digest_id),
-        )
+        # The sampled statement can hold literals of any query, so this account cannot read it. A stored
+        # procedure of the lab explains it (EXPLAIN never runs it) and blanks the conditions.
+        rows = self._query("CALL rootcause.explain_digest(%s)", (args.digest_id,))
         if not rows:
             raise ToolFailure(ErrorCode.UNKNOWN_TARGET, "no such statement digest")
-        sample = rows[0]["sample"]
-        if not is_explainable(sample):
+        if rows[0]["plan"] is None:
             raise ToolFailure(ErrorCode.QUERY_REJECTED, "only a complete SELECT sample can be explained")
-        # The text comes from MySQL's own statistics, never from the caller, and EXPLAIN does not run it.
-        plan = json.loads(self._query(f"EXPLAIN FORMAT=JSON {sample}", schema=SCHEMA)[0]["EXPLAIN"])
-        accesses = list(read_accesses(plan))
+        accesses = list(read_accesses(json.loads(rows[0]["plan"])))
         if not accesses:
             raise ToolFailure(ErrorCode.QUERY_REJECTED, "the statement reads no table")
         return m.ExplainPlan(digest_id=args.digest_id, accesses=accesses)
@@ -217,24 +237,25 @@ class LiveBackend:
     # ---- Redis ----
 
     def _redis(self) -> RedisCluster:
-        if self._redis_client is None:
-            self._redis_client = RedisCluster(
-                host=self._settings.redis_host,
-                port=self._settings.redis_port,
-                username=self._settings.redis_user,
-                password=self._settings.redis_password.get_secret_value(),
-                socket_timeout=self._timeout,
-                socket_connect_timeout=self._timeout,
-                decode_responses=True,
-            )
-        return self._redis_client
+        left = self._left()
+        return RedisCluster(
+            host=self._settings.redis_host,
+            port=self._settings.redis_port,
+            username=self._settings.redis_user,
+            password=self._settings.redis_password.get_secret_value(),
+            socket_timeout=left,
+            socket_connect_timeout=left,
+            retry=Retry(NoBackoff(), 0),
+            decode_responses=True,
+        )
 
     def _membership(self, key: str, video_id: str) -> m.TimelineMembership:
-        pipe = self._redis().pipeline()  # one key, one node, one round trip
-        pipe.zscore(key, video_id)
-        pipe.zcard(key)
-        pipe.zrange(key, 0, 0, withscores=True)
-        score, size, oldest = pipe.execute()
+        with self._redis() as redis:
+            pipe = redis.pipeline()  # one key, one node, one round trip
+            pipe.zscore(key, video_id)
+            pipe.zcard(key)
+            pipe.zrange(key, 0, 0, withscores=True)
+            score, size, oldest = pipe.execute()
         return m.TimelineMembership(
             present=score is not None,
             published_at=None if score is None else _from_millis(float(score)),
@@ -244,33 +265,31 @@ class LiveBackend:
 
     def _pull_follow(self, args: m.RelationArgs) -> m.PullFollowState:
         key = redis_keys.pull_follow(args.viewer_id)
-        pipe = self._redis().pipeline()
-        pipe.sismember(key, args.author_id)
-        pipe.scard(key)
-        present, size = pipe.execute()
+        with self._redis() as redis:
+            pipe = redis.pipeline()
+            pipe.sismember(key, args.author_id)
+            pipe.scard(key)
+            present, size = pipe.execute()
         return m.PullFollowState(present=bool(present), size=size)
 
     # ---- Kafka: describe and list offsets only ----
 
     def _group(self, args: m.GroupArgs) -> m.GroupState:
-        admin = AdminClient(
-            {
-                "bootstrap.servers": self._settings.kafka_bootstrap,
-                "log_level": 0,
-                "socket.timeout.ms": self._timeout * 1000,
-            }
-        )
+        admin = AdminClient({"bootstrap.servers": self._settings.kafka_bootstrap, "log_level": 0})
         topic = INVENTORY.consumer_groups[args.group]
-        metadata = admin.list_topics(topic, timeout=self._timeout).topics[topic]
+        # All topics, not this one: asking a broker for a named topic may create it.
+        metadata = admin.list_topics(timeout=self._left()).topics.get(topic)
+        if metadata is None:
+            raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "the topic of this group does not exist")
         if metadata.error is not None:
             raise KafkaException(metadata.error)
         partitions = [TopicPartition(topic, number) for number in sorted(metadata.partitions)]
-        options = {"request_timeout": self._timeout}
+        options = {"request_timeout": self._left()}
         described = admin.describe_consumer_groups([args.group], **options)[args.group]
         committed = admin.list_consumer_group_offsets([GroupPartitions(args.group, partitions)], **options)
         ends = admin.list_offsets({p: OffsetSpec.latest() for p in partitions}, **options)
         group = described.result()
-        offsets = {p.partition: p.offset for p in committed[args.group].result().topic_partitions}
+        offsets = committed_offsets(committed[args.group].result().topic_partitions, len(partitions))
         return m.GroupState(
             state=group.state.name,
             members=len(group.members),
@@ -278,8 +297,7 @@ class LiveBackend:
                 m.PartitionOffset(
                     partition=p.partition,
                     end=ends[p].result().offset,
-                    # Negative offsets mean "nothing committed", which is not the same as offset 0.
-                    committed=offsets[p.partition] if offsets.get(p.partition, -1) >= 0 else None,
+                    committed=offsets[p.partition],
                 )
                 for p in partitions
             ],
@@ -293,25 +311,30 @@ class LiveBackend:
         response = httpx.get(
             f"{self._settings.prometheus_url}/api/v1/query_range",
             params={
-                "query": _PROMQL[args.metric](args.target),
+                "query": promql(args.metric, args.target),
                 "start": args.window.start.timestamp(),
                 "end": args.window.end.timestamp(),
                 "step": args.step_seconds,
             },
-            timeout=self._timeout,
+            timeout=self._left(),
         )
         response.raise_for_status()
         return m.Series(metric=args.metric, target=args.target, samples=read_samples(response.json()))
 
 
-def is_explainable(sample: str) -> bool:
-    """MySQL cuts long samples and marks the cut with "..."."""
-    text = sample.strip()
-    return text[:6].upper() == "SELECT" and not text.endswith("...") and ";" not in text
+def committed_offsets(partitions: list[TopicPartition], expected: int) -> dict[int, int | None]:
+    """Kafka answers per partition: one can fail while the others are fine. A negative offset means that
+    nothing was committed, which is not the same as offset 0."""
+    for partition in partitions:
+        if partition.error is not None:
+            raise KafkaException(partition.error)
+    if len(partitions) != expected:
+        raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "kafka left out some partitions")
+    return {p.partition: p.offset if p.offset >= 0 else None for p in partitions}
 
 
 def read_accesses(plan: object) -> Iterator[m.TableAccess]:
-    """Table accesses of an EXPLAIN FORMAT=JSON tree. Conditions are skipped: they contain literal ids."""
+    """Table accesses of an EXPLAIN FORMAT=JSON tree. Conditions are skipped: they can hold literals."""
     if isinstance(plan, list):
         for item in plan:
             yield from read_accesses(item)

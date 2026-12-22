@@ -34,20 +34,28 @@ class Backend(Protocol):
     source: Literal["live", "replay"]
     snapshot_id: str | None
 
-    def run(self, tool: str, args: Any) -> Observation:
-        """Answers one validated call, or raises ToolFailure."""
+    def run(self, tool: str, args: Any, timeout: float) -> Observation:
+        """Answers one validated call within ``timeout`` seconds, or raises ToolFailure."""
         ...
 
 
 class Toolbox:
     def __init__(
-        self, *, run_id: str, scope: Scope, window: TimeWindow, budget: BudgetMeter, backend: Backend
+        self,
+        *,
+        run_id: str,
+        scope: Scope,
+        window: TimeWindow,
+        baseline: TimeWindow,
+        budget: BudgetMeter,
+        backend: Backend,
     ) -> None:
         self.budget = budget
         self.evidence: dict[str, Evidence] = {}
         self._run_id = run_id
         self._scope = scope
         self._window = window
+        self._windows = (window, baseline)
         self._backend = backend
         self._calls = 0
 
@@ -57,7 +65,8 @@ class Toolbox:
         call_id = f"{self._run_id}-{self._calls}"
         spec = TOOLS.get(tool)
         if spec is None:
-            return self._fail(ErrorCode.QUERY_REJECTED, "unknown tool", "cheap", started, call_id, tool)
+            # Unknown names are not repeated: they can carry anything.
+            return self._fail(ErrorCode.QUERY_REJECTED, "unknown tool", "cheap", started, call_id, "unknown")
 
         def fail(code: ErrorCode, message: str, evidence_ids: list[str] | None = None) -> ToolResult[Any]:
             return self._fail(code, message, spec.cost, started, call_id, tool, evidence_ids)
@@ -68,13 +77,21 @@ class Toolbox:
             # The offending input is left out: it may be a prompt injection or someone else's id.
             problems = error.errors(include_url=False, include_input=False, include_context=False)
             unknown = any(problem["type"] == UNKNOWN_TARGET for problem in problems)
-            fields = ", ".join(sorted({".".join(map(str, p["loc"])) or "arguments" for p in problems}))
+            names = {str(p["loc"][0]) if p["loc"] else "arguments" for p in problems}
+            known = names & {*spec.args.model_fields, "arguments"}
+            fields = ", ".join(sorted(known | ({"an unknown field"} if names - known else set())))
             code = ErrorCode.UNKNOWN_TARGET if unknown else ErrorCode.QUERY_REJECTED
             return fail(code, f"invalid arguments: {fields}")
 
         named = {name: value for name, value in dict(parsed).items() if name in Subject.model_fields}
         if denied := self._scope.denied_fields(Subject(**named)):
             return fail(ErrorCode.SCOPE_DENIED, f"outside the incident scope: {', '.join(denied)}")
+
+        requested = getattr(parsed, "window", None)
+        if requested and not any(
+            w.start <= requested.start and requested.end <= w.end for w in self._windows
+        ):
+            return fail(ErrorCode.SCOPE_DENIED, "outside the incident window and its baseline")
 
         failure: ToolFailure | None = None
         for _ in range(2):  # one retry, for timeouts only
@@ -83,7 +100,7 @@ class Toolbox:
                     return fail(ErrorCode.BUDGET_EXCEEDED, f"no {exhausted} left")
                 break
             try:
-                observation = self._backend.run(tool, parsed)
+                observation = self._backend.run(tool, parsed, self.budget.left().wall_ms / 1000)
             except ToolFailure as error:
                 failure = error
                 if error.code is not ErrorCode.TIMEOUT:
@@ -112,7 +129,7 @@ class Toolbox:
         tool: str,
         evidence_ids: list[str] | None = None,
     ) -> ToolResult[Any]:
-        audit.warning("call=%s tool=%s code=%s reason=%s", call_id, tool[:64], code, message)
+        audit.warning("call=%s tool=%s code=%s reason=%s", call_id, tool, code, message)
         return ToolResult[Any](
             ok=False,
             error=ToolError.of(code, message),

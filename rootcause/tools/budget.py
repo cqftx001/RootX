@@ -1,5 +1,6 @@
 """Spending limit of one incident. Every attempt to run a tool is booked here first,
-retries included."""
+retries included. A tool sends a small fixed number of
+requests, and the time left caps how long they may take."""
 
 import threading
 import time

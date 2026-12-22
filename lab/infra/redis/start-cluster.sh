@@ -3,6 +3,8 @@
 # MOVED redirects. Same idea as StreamHub's own script, with lab ports and the read-only ACL user.
 set -e
 
+# redis-cli reads the password of the application account from here.
+export REDISCLI_AUTH=streamhub
 PORTS="17001 17002 17003 17004 17005 17006"
 
 for port in $PORTS; do
@@ -10,7 +12,7 @@ for port in $PORTS; do
   redis-server --port "$port" --dir "/data/$port" \
     --cluster-enabled yes --cluster-config-file "nodes-$port.conf" --cluster-node-timeout 5000 \
     --cluster-announce-ip 127.0.0.1 \
-    --aclfile /lab/users.acl --protected-mode no \
+    --aclfile /lab/users.acl --protected-mode no --masteruser default --masterauth streamhub \
     --appendonly yes --appendfsync everysec \
     --logfile "/data/$port/redis.log" --daemonize yes
 done

@@ -8,6 +8,7 @@ down     stop everything, keep the data
 destroy  stop everything and delete the lab's own volumes
 """
 
+import fcntl
 import os
 import subprocess
 import sys
@@ -17,12 +18,46 @@ import httpx
 import pymysql
 
 from lab import seed, services
-from lab.config import AGENT_ENV, COMPOSE_FILE, MYSQL_PORT, PROJECT, SERVICE_PORTS, STREAMHUB
+from lab.config import AGENT_ENV, COMPOSE_FILE, MYSQL_PORT, PROJECT, ROOT, SERVICE_PORTS, STATE, STREAMHUB
 from rootcause.resources import INVENTORY
 
 
+def docker(*args: str) -> str:
+    return subprocess.run(["docker", *args], capture_output=True, text=True, check=True).stdout.strip()
+
+
 def compose(*args: str) -> None:
-    subprocess.run(["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE_FILE), *args], check=True)
+    env = os.environ | {"ROOTX_CHECKOUT": str(ROOT)}
+    subprocess.run(["docker", "compose", "-p", PROJECT, "-f", str(COMPOSE_FILE), *args], env=env, check=True)
+
+
+def check_owner() -> None:
+    """The project name is shared by every checkout on this Docker, so look whose volumes these are."""
+    listing = docker(
+        "volume",
+        "ls",
+        "--filter",
+        f"label=com.docker.compose.project={PROJECT}",
+        "--format",
+        '{{.Name}}\t{{.Label "rootx.checkout"}}',
+    )
+    for line in listing.splitlines():
+        name, _, owner = line.partition("\t")
+        if owner != str(ROOT):
+            raise SystemExit(f"volume {name} belongs to {owner or 'an unknown checkout'}, not to {ROOT}")
+
+
+def check_running() -> None:
+    """The lab's own containers hold the lab's ports, so nothing else can be behind them."""
+    listing = docker(
+        "ps",
+        "--filter",
+        f"label=com.docker.compose.project={PROJECT}",
+        "--format",
+        '{{.Label "com.docker.compose.service"}}',
+    )
+    if missing := {"mysql", "redis-cluster", "kafka"} - set(listing.split()):
+        raise SystemExit(f"the lab is not running: {', '.join(sorted(missing))}")
 
 
 def build_streamhub() -> None:
@@ -47,10 +82,9 @@ def build_streamhub() -> None:
 
 def create_accounts() -> None:
     sql = (COMPOSE_FILE.parent / "accounts.sql").read_text(encoding="utf-8")
-    statements = "\n".join(line for line in sql.splitlines() if not line.startswith("--")).split(";")
     root = pymysql.connect(host="127.0.0.1", port=MYSQL_PORT, user="root", password="root")
     with root, root.cursor() as cursor:
-        for statement in filter(str.strip, statements):
+        for statement in sql.split("\n//\n"):
             cursor.execute(statement)
 
 
@@ -60,16 +94,21 @@ def up() -> None:
     services.start("api")  # first: it runs Flyway and declares the Kafka topics
     services.start("worker")
     create_accounts()
-    seed.seed()
+    load_seed()
     wait_for_metrics()
     status()
+
+
+def load_seed() -> None:
+    check_running()
+    seed.seed()
 
 
 def wait_for_metrics(timeout: float = 60) -> None:
     """A rate needs two scrapes. Before that a healthy lab would look like a monitoring gap."""
     ready = (
-        'sum(rate(kafka_consumergroup_current_offset{consumergroup="streamhub-feed-fanout"}[30s]))'
-        ' and sum(rate(kafka_topic_partition_current_offset{topic="video.published"}[30s]))'
+        'sum(delta(kafka_consumergroup_current_offset{consumergroup="streamhub-feed-fanout"}[30s]))'
+        ' and sum(delta(kafka_topic_partition_current_offset{topic="video.published"}[30s]))'
     )
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -92,21 +131,46 @@ def env() -> None:
 
 
 def down(*args: str) -> None:
-    for name in ("worker", "api"):
-        services.stop(name)
-    compose("down", *args)
+    failures = []
+    for step in (
+        lambda: services.stop("worker"),
+        lambda: services.stop("api"),
+        lambda: compose("down", *args),
+    ):
+        try:
+            step()
+        except (SystemExit, subprocess.CalledProcessError) as error:  # still clean up the rest
+            failures.append(str(error))
+    if failures:
+        raise SystemExit("\n".join(failures))
 
 
 COMMANDS = {
     "up": up,
-    "seed": seed.seed,
+    "seed": load_seed,
     "status": status,
     "env": env,
     "down": down,
     "destroy": lambda: down("--volumes"),
 }
 
-if __name__ == "__main__":
-    if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
+READ_ONLY = {"status", "env"}
+
+
+def main(argv: list[str]) -> None:
+    if len(argv) != 1 or argv[0] not in COMMANDS:
         raise SystemExit(__doc__)
-    COMMANDS[sys.argv[1]]()
+    if argv[0] in READ_ONLY:
+        return COMMANDS[argv[0]]()
+    STATE.mkdir(exist_ok=True)
+    with (STATE / "lock").open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise SystemExit("another lab command is running") from None
+        check_owner()
+        COMMANDS[argv[0]]()
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

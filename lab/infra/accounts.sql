@@ -1,10 +1,60 @@
--- The agent's MySQL identity. Column-level grants: titles, storage keys, upload ids, lease tokens, e-mails
--- and password hashes are not readable, and nothing is writable. Applied after Flyway created the tables.
-CREATE USER IF NOT EXISTS 'rootcause_ro'@'%' IDENTIFIED BY 'rootcause_ro' WITH MAX_USER_CONNECTIONS 8;
-REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'rootcause_ro'@'%';
+-- The agent's MySQL identity. Column-level grants: titles, storage keys, upload ids, lease tokens, e-mails,
+-- password hashes and the sampled statement text (it holds literals of any query, sign-in included) are not
+-- readable, and nothing is writable. Applied after Flyway created the tables. A line with two slashes separates statements.
+CREATE DATABASE IF NOT EXISTS rootcause
+//
+-- Owner of the procedure below. Nobody can sign in with it.
+CREATE USER IF NOT EXISTS 'rootcause_explain'@'localhost' ACCOUNT LOCK
+//
+GRANT SELECT ON streamhub.* TO 'rootcause_explain'@'localhost'
+//
+GRANT SELECT ON performance_schema.events_statements_summary_by_digest TO 'rootcause_explain'@'localhost'
+//
+DROP PROCEDURE IF EXISTS rootcause.explain_digest
+//
+-- Explains the sample MySQL kept for a digest, without showing the sample. One row: plan is NULL when the
+-- sample is not a complete SELECT (long samples are cut and end with "..."). No row: no such digest.
+CREATE DEFINER = 'rootcause_explain'@'localhost' PROCEDURE rootcause.explain_digest(IN wanted VARCHAR(64))
+    READS SQL DATA SQL SECURITY DEFINER
+BEGIN
+    DECLARE sample LONGTEXT;
+    DECLARE found_rows INT DEFAULT 0;
+    SELECT COUNT(*), MAX(query_sample_text) INTO found_rows, sample
+        FROM performance_schema.events_statements_summary_by_digest
+        WHERE schema_name = 'streamhub' AND digest = wanted;
+    IF found_rows > 0 THEN
+        IF sample IS NULL OR UPPER(LEFT(TRIM(sample), 6)) <> 'SELECT' OR RIGHT(TRIM(sample), 3) = '...' THEN
+            SELECT NULL AS plan;
+        ELSE
+            SET @rootcause_plan = NULL;
+            SET @rootcause_sql = CONCAT('EXPLAIN FORMAT=JSON INTO @rootcause_plan FOR SCHEMA streamhub ', sample);
+            PREPARE statement FROM @rootcause_sql;
+            EXECUTE statement;
+            DEALLOCATE PREPARE statement;
+            SET @rootcause_sql = NULL;
+            -- Conditions repeat the literals of the sample.
+            SELECT REGEXP_REPLACE(@rootcause_plan, '("[a-z_]*condition[a-z_]*": )"([^"\\\\]|\\\\.)*"', '$1null') AS plan;
+            SET @rootcause_plan = NULL;
+        END IF;
+    END IF;
+END
+//
+GRANT EXECUTE ON PROCEDURE rootcause.explain_digest TO 'rootcause_explain'@'localhost'
+//
+CREATE USER IF NOT EXISTS 'rootcause_ro'@'%' IDENTIFIED BY 'rootcause_ro' WITH MAX_USER_CONNECTIONS 8
+//
+REVOKE ALL PRIVILEGES, GRANT OPTION FROM 'rootcause_ro'@'%'
+//
 GRANT SELECT (id, author_id, status, published_at, deleted_at, next_dispatch_at)
-    ON streamhub.video_info TO 'rootcause_ro'@'%';
-GRANT SELECT (follower_id, followee_id, created_at) ON streamhub.user_follow TO 'rootcause_ro'@'%';
+    ON streamhub.video_info TO 'rootcause_ro'@'%'
+//
+GRANT SELECT (follower_id, followee_id, created_at) ON streamhub.user_follow TO 'rootcause_ro'@'%'
+//
 GRANT SELECT (user_id, follower_count, fanout_mode, upgrade_requested)
-    ON streamhub.user_stat TO 'rootcause_ro'@'%';
-GRANT SELECT ON performance_schema.events_statements_summary_by_digest TO 'rootcause_ro'@'%';
+    ON streamhub.user_stat TO 'rootcause_ro'@'%'
+//
+GRANT SELECT (schema_name, digest, digest_text, count_star, sum_timer_wait, max_timer_wait,
+              sum_rows_examined, sum_rows_sent, first_seen)
+    ON performance_schema.events_statements_summary_by_digest TO 'rootcause_ro'@'%'
+//
+GRANT EXECUTE ON PROCEDURE rootcause.explain_digest TO 'rootcause_ro'@'%'

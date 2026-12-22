@@ -1,17 +1,22 @@
 """Against the running lab: python -m lab up, then pytest -m lab."""
 
 import socket
+import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pymysql
 import pytest
+from confluent_kafka.admin import AdminClient
+from redis import Redis
+from redis.backoff import NoBackoff
 from redis.cluster import RedisCluster
-from redis.exceptions import NoPermissionError
+from redis.exceptions import AuthenticationError, NoPermissionError
+from redis.retry import Retry
 
 from lab import seed
-from lab.config import AGENT_ENV, MYSQL_PORT
+from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, MYSQL_PORT, REDIS_PORTS
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
 from rootcause.contracts.incident import Scope
@@ -33,7 +38,7 @@ def settings(**changes: Any) -> ReadOnlySettings:
     return ReadOnlySettings(**(values | changes))
 
 
-def toolbox(config: ReadOnlySettings) -> Toolbox:
+def toolbox(config: ReadOnlySettings, wall_ms: int = 120_000) -> Toolbox:
     now = datetime.now(UTC)
     scope = Scope(
         scope_ref="lab",
@@ -45,8 +50,9 @@ def toolbox(config: ReadOnlySettings) -> Toolbox:
     return Toolbox(
         run_id="lab",
         scope=scope,
-        window=TimeWindow(start=now - timedelta(minutes=5), end=now),
-        budget=BudgetMeter(Budget(calls=99, heavy_calls=9, tokens=0, wall_ms=120_000)),
+        window=TimeWindow(start=now - timedelta(minutes=5), end=now + timedelta(seconds=60)),
+        baseline=TimeWindow(start=now - timedelta(minutes=15), end=now - timedelta(minutes=5)),
+        budget=BudgetMeter(Budget(calls=99, heavy_calls=9, tokens=0, wall_ms=wall_ms)),
         backend=LiveBackend(config),
     )
 
@@ -87,6 +93,7 @@ def mysql() -> Iterator[pymysql.cursors.Cursor]:
         "SET GLOBAL max_connections = 1",
         "TRUNCATE TABLE performance_schema.events_statements_summary_by_digest",
         "SELECT title FROM video_info",
+        "SELECT query_sample_text FROM performance_schema.events_statements_summary_by_digest",
         "SELECT * FROM auth_account",
     ],
 )
@@ -121,6 +128,20 @@ def test_redis_account_refuses(command: tuple[str, ...]) -> None:
     )
     with pytest.raises(NoPermissionError):
         client.execute_command(*command)
+
+
+@pytest.mark.parametrize("port", REDIS_PORTS)
+def test_redis_gives_anonymous_clients_nothing(port: int) -> None:
+    with pytest.raises(AuthenticationError):
+        Redis(host="127.0.0.1", port=port, retry=Retry(NoBackoff(), 0)).execute_command("GET", "x")
+
+
+def test_describing_a_group_does_not_create_topics() -> None:
+    admin = AdminClient({"bootstrap.servers": KAFKA_BOOTSTRAP})
+    before = set(admin.list_topics(timeout=5).topics)
+    admin.list_topics("rootx.no-such-topic", timeout=5)  # the call that would create it
+    data(toolbox(settings()).call("kafka_group_describe", {"group": GROUP}))
+    assert set(admin.list_topics(timeout=5).topics) == before
 
 
 # ---- what the tools see ----
@@ -168,6 +189,44 @@ def test_consumer_group_and_metrics(box: Toolbox) -> None:
         assert data(box.call("prom_query_range", args)).samples, metric
 
 
+def test_rates_match_the_traffic(box: Toolbox) -> None:
+    """Publishes one video again 30 times: the fan-out is idempotent, so the seed data stays the same."""
+    published = data(box.call("get_video_state", {"video_id": PUSH_VIDEO})).published_at
+    for _ in range(30):
+        seed.publish(seed.PUSH_VIDEO, seed.PUSH_AUTHOR, published)
+    time.sleep(12)  # two scrapes
+    now = datetime.now(UTC)
+    window = {"start": (now - timedelta(seconds=10)).isoformat(), "end": now.isoformat()}
+    for metric, target in [("produce_rate", "video.published"), ("consume_rate", GROUP)]:
+        args = {"metric": metric, "target": target, "window": window, "step_seconds": 5}
+        rate = data(box.call("prom_query_range", args)).samples[-1].value
+        assert 0.8 <= rate <= 1.6, (metric, rate)  # 30 messages in a 30 s range, with extrapolation
+
+
+def test_sampled_literals_do_not_leave_mysql(mysql: pymysql.cursors.Cursor) -> None:
+    with seed.app_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT id FROM video_info WHERE title = 'secret-literal' AND id > 424242")
+    mysql.execute(
+        "SELECT digest FROM performance_schema.events_statements_summary_by_digest"
+        " WHERE schema_name = 'streamhub' AND"
+        " digest_text LIKE 'SELECT `id` FROM `video_info` WHERE `title`%'"
+    )
+    mysql.execute("CALL rootcause.explain_digest(%s)", (mysql.fetchone()[0],))
+    plan = mysql.fetchone()[0]
+    assert "video_info" in plan and "condition" in plan
+    assert "secret-literal" not in plan and "424242" not in plan
+
+
+def test_only_selects_are_explained(box: Toolbox, mysql: pymysql.cursors.Cursor) -> None:
+    mysql.execute(
+        "SELECT digest FROM performance_schema.events_statements_summary_by_digest"
+        " WHERE schema_name = 'streamhub' AND digest_text LIKE 'DELETE FROM `user_follow`%'"
+    )
+    result = box.call("mysql_explain", {"digest_id": mysql.fetchone()[0]})
+    assert result.error.code is ErrorCode.QUERY_REJECTED
+    assert box.call("mysql_explain", {"digest_id": "0" * 64}).error.code is ErrorCode.UNKNOWN_TARGET
+
+
 def follower_page_plan(box: Toolbox) -> Any:
     digests = data(box.call("mysql_top_digests", {"limit": 20})).digests
     page = next(row for row in digests if row.statement.startswith(FOLLOWER_PAGE))
@@ -201,6 +260,16 @@ ONE_PER_SOURCE = [
 ]
 
 
+def test_a_call_ends_when_the_incident_runs_out_of_time() -> None:
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        config = pointed_at(server.getsockname()[1])
+        config.timeout_seconds = 30
+        for tool, args in ONE_PER_SOURCE:
+            box = toolbox(config, wall_ms=500)
+            result = call_with_window(box, tool, args)
+            assert not result.ok and result.elapsed_ms < 1_500, tool
+
+
 def pointed_at(port: int) -> ReadOnlySettings:
     return settings(
         mysql_port=port,
@@ -227,7 +296,7 @@ def test_closed_port_and_silent_server(tool: str, args: dict[str, Any]) -> None:
         assert not result.ok and result.data is None
         assert result.error.code in (ErrorCode.TIMEOUT, ErrorCode.SOURCE_UNAVAILABLE)
         assert len(result.evidence_ids) == 1
-        assert result.elapsed_ms < 10_000
+        assert result.elapsed_ms < 2_500  # two attempts of one second, no hidden retries
 
 
 def test_wrong_password_is_not_an_empty_answer() -> None:

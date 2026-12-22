@@ -1,4 +1,4 @@
-# Infrastructure of the isolated lab. Own project name, ports and volumes, so it never touches a StreamHub
+# Infrastructure of the isolated lab. Start it with "python -m lab", which checks who owns it. Own project name, ports and volumes, so it never touches a StreamHub
 # development stack. Everything listens on 127.0.0.1 only. The passwords are local defaults, not secrets.
 name: rootx-lab
 
@@ -27,7 +27,7 @@ services:
       - ./redis:/lab:ro
       - redis-data:/data
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -p 17001 cluster info | grep -q cluster_state:ok"]
+      test: ["CMD-SHELL", "REDISCLI_AUTH=streamhub redis-cli -p 17001 cluster info | grep -q cluster_state:ok"]
       interval: 2s
       retries: 60
 
@@ -35,6 +35,8 @@ services:
     image: apache/kafka:4.1.0
     environment:
       KAFKA_NODE_ID: 1
+      # Asking for a missing topic must not create it. StreamHub declares its own topics.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       KAFKA_PROCESS_ROLES: broker,controller
       KAFKA_LISTENERS: HOST://0.0.0.0:19092,INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
       KAFKA_ADVERTISED_LISTENERS: HOST://127.0.0.1:19092,INTERNAL://kafka:29092
@@ -73,5 +75,8 @@ services:
 
 volumes:
   mysql-data:
+    labels: &owner { rootx.checkout: "${ROOTX_CHECKOUT:?start the lab with python -m lab}" }
   redis-data:
+    labels: *owner
   kafka-data:
+    labels: *owner

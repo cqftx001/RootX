@@ -22,6 +22,8 @@ def _registered(names: object, label: str) -> AfterValidator:
 
 GroupName = Annotated[str, _registered(INVENTORY.consumer_groups, "consumer group")]
 TableName = Annotated[str, _registered(INVENTORY.tables, "table")]
+# Names in a plan come from MySQL, but they are text of the explained statement.
+PlanName = Annotated[str, StringConstraints(pattern=r"^[\w$<>,]{1,64}$")]
 DigestId = Annotated[str, StringConstraints(pattern=r"^[0-9a-f]{64}$")]
 
 # ---- arguments ----
@@ -116,14 +118,14 @@ class FanoutModeState(ContractModel):
 
     stored_mode: Literal["PUSH", "PULL"] | None
     cached_mode: Literal["PUSH", "PULL"] | None
-    upgrade_requested: bool
+    upgrade_requested: bool | None  # None, like stored_mode: the author has no statistics row
     follower_count: int | None
 
 
 class TimelineMembership(ContractModel):
     present: bool
     published_at: UtcDatetime | None = None
-    size: int
+    size: int  # 0 also when the key does not exist: Redis has no empty sorted sets
     # Timelines keep only the newest entries. A video older than this may have been trimmed.
     oldest_at: UtcDatetime | None = None
 
@@ -139,10 +141,9 @@ class PartitionOffset(ContractModel):
     committed: int | None  # None: this group never committed here
 
     @property
-    def lag(self) -> int | None:
-        if self.committed is None:
-            return 0 if self.end == 0 else None
-        return max(0, self.end - self.committed)
+    def lag(self) -> int:
+        """Without a commit StreamHub's groups start at the beginning (auto-offset-reset: earliest)."""
+        return max(0, self.end - (self.committed or 0))
 
 
 class GroupState(ContractModel):
@@ -151,14 +152,17 @@ class GroupState(ContractModel):
     partitions: list[PartitionOffset]
 
     @property
-    def lag(self) -> int | None:
-        """Total lag, or None when some partition's lag is unknown."""
-        lags = [partition.lag for partition in self.partitions]
-        return None if None in lags else sum(lag for lag in lags if lag is not None)
+    def lag(self) -> int:
+        return sum(partition.lag for partition in self.partitions)
+
+    @property
+    def unread_partitions(self) -> int:
+        """Partitions with messages where the group never committed anything."""
+        return sum(partition.committed is None and partition.end > 0 for partition in self.partitions)
 
 
 class DigestStat(ContractModel):
-    """Counters since the server started. A window needs the difference of two readings."""
+    """Counters since ``first_seen``. A window needs the difference of two readings, see ``digests``."""
 
     digest_id: DigestId
     statement: str  # normalized by MySQL: literals are already "?"
@@ -167,6 +171,7 @@ class DigestStat(ContractModel):
     max_ms: float
     rows_examined: int
     rows_sent: int
+    first_seen: UtcDatetime  # changes when the statistics are reset
 
 
 class DigestList(ContractModel):
@@ -176,10 +181,10 @@ class DigestList(ContractModel):
 class TableAccess(ContractModel):
     """The parts of a plan that carry no literal values."""
 
-    table: str
+    table: PlanName
     access_type: str
-    key: str | None
-    possible_keys: list[str]
+    key: PlanName | None
+    possible_keys: list[PlanName]
     rows_examined_per_scan: int | None
     filtered_percent: float | None
 

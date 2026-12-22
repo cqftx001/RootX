@@ -9,7 +9,7 @@ import pymysql
 from confluent_kafka import Producer
 from redis.cluster import RedisCluster
 
-from lab.config import KAFKA_BOOTSTRAP, MYSQL_PORT, REDIS_PORTS
+from lab.config import KAFKA_BOOTSTRAP, MYSQL_PORT, REDIS_PASSWORD, REDIS_PORTS
 
 VIEWER = 101
 STRANGER = 102  # follows nobody
@@ -35,7 +35,12 @@ def app_connection() -> pymysql.Connection:
     )
 
 
+def app_redis() -> RedisCluster:
+    return RedisCluster(host="127.0.0.1", port=REDIS_PORTS[0], password=REDIS_PASSWORD, decode_responses=True)
+
+
 def seed(timeout: float = 60) -> None:
+    """Replaces everything in the three tables and in Redis. The caller checks that this is our lab."""
     now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
     published = now - timedelta(minutes=1)
     users = [VIEWER, STRANGER, PUSH_AUTHOR, PULL_AUTHOR, *FANS]
@@ -67,7 +72,7 @@ def seed(timeout: float = 60) -> None:
         )
         connection.commit()
 
-    redis = RedisCluster(host="127.0.0.1", port=REDIS_PORTS[0], decode_responses=True)
+    redis = app_redis()
     redis.flushall(target_nodes=RedisCluster.PRIMARIES)
     # What the worker does when someone follows a PULL author.
     for user in (VIEWER, *FANS):

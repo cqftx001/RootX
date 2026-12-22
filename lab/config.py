@@ -10,6 +10,7 @@ PROJECT = "rootx-lab"
 
 MYSQL_PORT = 13306
 REDIS_PORTS = tuple(range(17001, 17007))
+REDIS_PASSWORD = "streamhub"  # of the application account; anonymous clients get nothing
 KAFKA_BOOTSTRAP = "127.0.0.1:19092"
 SERVICE_PORTS = {"api": 18080, "worker": 18081}
 
