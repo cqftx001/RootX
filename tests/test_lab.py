@@ -256,27 +256,35 @@ def test_metric_formulas_on_known_series() -> None:
         f'{committed}{{{group},{topic},partition="1"}}': "-1x12",
     }
     back = steady | {f'{committed}{{{group},{topic},partition="0"}}': "100x8 80 85 90 95"}
+    unread = {name: values for name, values in steady.items() if not name.startswith(committed)}
+    partly = unread | {f'{committed}{{{group},{topic},partition="0"}}': "0+5x12"}
+    # The step back is between second 26 and 31, half outside the 30 s before second 57.
+    points = " _x4 ".join(map(str, (100, 80, 81, 82, 83, 84, 85)))
+    shifted = {f'{committed}{{{group},{topic},partition="0"}}': f"_x26 {points}"}
     cases = [
         (steady, "produce_rate", "video.published", 2.0),
         (steady, "consume_rate", GROUP, 1.0),
         (steady, "group_lag", GROUP, 75.0),  # 110 - 55, and the 20 messages still in partition 1
         (back, "consume_rate", GROUP, None),
+        (shifted, "consume_rate", GROUP, None),
+        (unread, "group_lag", GROUP, None),
+        (partly, "group_lag", GROUP, None),
     ]
     tests = [
         {
-            "interval": "5s",
+            "interval": "1s" if series is shifted else "5s",
             "input_series": [{"series": name, "values": values} for name, values in series.items()],
             "promql_expr_test": [
                 {
                     "expr": promql(metric, target),
-                    "eval_time": "55s",
+                    "eval_time": "57s" if series is shifted else "55s",
                     "exp_samples": [] if value is None else [{"labels": "{}", "value": value}],
                 }
             ],
         }
         for series, metric, target, value in cases
     ]
-    rules = {"evaluation_interval": "5s", "tests": tests}  # the default of 1m would load samples too late
+    rules = {"evaluation_interval": "1s", "tests": tests}  # the default of 1m would load samples too late
     script = "cat > /tmp/rootx.yml && promtool test rules /tmp/rootx.yml"
     command = ["docker", "exec", "-i", f"{PROJECT}-prometheus-1", "sh", "-c", script]
     result = subprocess.run(command, input=json.dumps(rules), capture_output=True, text=True)

@@ -35,12 +35,14 @@ _END = 'kafka_topic_partition_current_offset{{topic="{t}"}}'
 _OLDEST = 'kafka_topic_partition_oldest_offset{{topic="{t}"}}'
 _COMMITTED = 'kafka_consumergroup_current_offset{{consumergroup="{g}",topic="{t}"}}'
 _POSITION = f"(({_COMMITTED} > on(partition) {_OLDEST}) or on(partition) {_OLDEST})"
+# The exporter drops a partition whose offset it could not read. That is a gap, not a backlog.
+_SOME_UNREAD = f"count({_END}) != count({_COMMITTED}) or absent({_COMMITTED})"
 _PROMQL = {
     "produce_rate": f"sum(delta({_END}[30s])) / 30 unless sum(resets({_END}[30s])) > 0",
     "consume_rate": (
-        f"sum(delta(clamp_min({_COMMITTED}, 0)[30s:5s])) / 30 unless sum(resets({_COMMITTED}[30s])) > 0"
+        f"sum(delta(clamp_min({_COMMITTED}, 0)[30s:5s])) / 30 unless sum(resets({_COMMITTED}[30s:5s])) > 0"
     ),
-    "group_lag": f"sum(clamp_min({_END} - on(partition) {_POSITION}, 0))",
+    "group_lag": f"sum(clamp_min({_END} - on(partition) {_POSITION}, 0)) unless on() ({_SOME_UNREAD})",
     "group_members": 'max(kafka_consumergroup_members{{consumergroup="{g}"}})',
     "service_up": 'min(up{{service="{g}"}})',
 }
