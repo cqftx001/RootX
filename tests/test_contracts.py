@@ -16,7 +16,7 @@ T0 = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
 WINDOW = {"start": T0, "end": T0 + timedelta(minutes=10)}
 BASELINE = {"start": T0 - timedelta(minutes=30), "end": T0}
 
-# The example request of plan 2.1.
+# "I follow this author but their new video is missing from my feed."
 REQUEST: dict[str, Any] = {
     "entry": "complaint",
     "symptom": "feed_missing",
@@ -101,7 +101,7 @@ def test_illegal_windows(start: object, end: object, message: str) -> None:
 # ---- request, scope, incident ----
 
 
-def test_plan_example_is_a_complete_request() -> None:
+def test_a_complete_complaint_misses_nothing() -> None:
     assert IncidentRequest.model_validate(REQUEST).missing_fields() == []
 
 

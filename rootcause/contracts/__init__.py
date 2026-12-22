@@ -1,1 +1,1 @@
-"""Data contracts shared by tools, rules, agent and evaluation (plan 6)."""
+"""Data contracts shared by tools, rules, agent and evaluation."""

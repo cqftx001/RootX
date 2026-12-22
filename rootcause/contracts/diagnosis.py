@@ -7,8 +7,8 @@ from pydantic import Field, ValidationInfo, field_validator, model_validator
 from rootcause.contracts.base import Budget, ContractModel, Text, TimeWindow, UtcDatetime
 from rootcause.resources import INVENTORY
 
-# Closed set of plan 4.1 and 4.2. Only the types registered in streamhub.toml can be confirmed; the rest
-# may still be proposed as competing explanations.
+# Closed set. Only the types registered in streamhub.toml can be confirmed; the rest may still be proposed
+# as competing explanations.
 RootCauseType = Literal[
     "mysql.missing_index",
     "mysql.lock_wait",

@@ -1,0 +1,58 @@
+# RootX · RootCause Agent
+
+一个只读的故障诊断 Agent，被诊断的系统是短视频后端 [StreamHub](https://github.com/cqftx001/StreamHub)。
+
+输入一个业务问题，例如「我关注的作者发了视频，我刷新后看不到」，系统查询业务状态、指标、日志、数据库和消息队列，给出四种结论之一：**故障**、**正常**、**仍在观察窗口内**、**证据不足**。每条结论都能追溯到一次具体查询。系统只给处置建议，不执行任何修改。
+
+> **状态：开发中。** 目前完成工程底座和数据契约，还不能诊断。准确率等数字在实测之前不会出现在这里。
+
+## 核心思路
+
+- **规则优先。** 已知的单一故障和正常情况由业务规则直接判定，不调用模型。
+- **规则判定不了才升级给模型。** 只有 6 类：多组件同时异常、数据源不可用、无关变更干扰、初始假设被推翻、查询预算不足、没有匹配的规则。
+- **模型决定怎么查，程序守住边界。** 计划要通过校验才能执行，权限、预算和证据引用都由程序检查。
+- **用注入的故障做评测。** 在隔离环境注入故障并录制，所有策略在同一份回放上比较。Agent 代码接触不到标准答案。
+
+设计细节见 [docs/design.md](docs/design.md)。
+
+## 进度
+
+| 阶段 | 内容 | 状态 |
+|---|---|---|
+| 0 | 工程、数据契约、资源清单 | 完成，见 [T0.1](docs/execution/T0.1.md)、[T0.2](docs/execution/T0.2.md) |
+| 1 | 最小观测、故障注入、录制回放、独立判定 | 未开始 |
+| 2 | 原型：规则与模型在升级事件上的可行性比较 | 未开始 |
+| 3 | 只读工具、诊断技能、规则基线 | 未开始 |
+| 4 | MCP Server、规则优先路由、规划与重规划、报告 | 未开始 |
+| 5 | 恢复测试、冻结测试集评测、演示 | 未开始 |
+
+## 本地运行
+
+需要 [uv](https://docs.astral.sh/uv/)；Python 3.13 由 uv 自动准备。
+
+```bash
+uv sync --locked
+uv run pytest
+uv run ruff check .
+uv run lint-imports
+```
+
+核对资源清单与 StreamHub 源码是否一致（需要 JDK，StreamHub 切到清单里锁定的提交）：
+
+```bash
+uv run python scripts/verify_streamhub.py ../StreamHub
+```
+
+## 目录
+
+| 路径 | 内容 |
+|---|---|
+| `rootcause/contracts/` | 事件、证据、假设、升级原因、报告的数据契约 |
+| `rootcause/resources/` | Agent 允许提到的 StreamHub 资源，以及 Redis key 规则 |
+| `lab/`、`eval/` | 故障注入与评测，`rootcause` 不允许导入 |
+| `docs/schemas/` | 导出的 JSON Schema |
+| `docs/execution/` | 每个任务的实现说明、实测结果和验收记录 |
+
+## English summary
+
+A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; six kinds of hard cases are escalated to a model whose plans are validated by code. Work in progress: the project foundation and data contracts are done, diagnosis is not implemented yet.

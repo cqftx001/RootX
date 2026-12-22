@@ -37,7 +37,7 @@ ignore = ["RUF001", "RUF002", "RUF003", "RUF012"]
 [tool.importlinter]
 root_packages = ["rootcause", "lab", "eval"]
 
-# plan 3.4: the agent must not reach the fault injector, the ground truth or the oracle.
+# docs/design.md 5: the agent must not reach the fault injector, the ground truth or the oracle.
 [[tool.importlinter.contracts]]
 name = "The agent never imports the lab or the evaluator"
 type = "forbidden"
