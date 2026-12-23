@@ -5,7 +5,7 @@ recording, which also cannot answer from after the cutoff, and only counts evide
 Free text (``finding``, ``explanation``) is not judged.
 """
 
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 from typing import Any
 
@@ -14,7 +14,7 @@ from pydantic import JsonValue
 from eval.facts import NORMAL, REFUTES, RULES, Fact, Facts, confirmed, excluded, only_unrelated_changes
 from eval.samples import Sample
 from rootcause.contracts.base import Budget, ErrorCode
-from rootcause.contracts.diagnosis import RootCauseClaim, RootCauseReport
+from rootcause.contracts.diagnosis import RootCauseClaim, RootCauseReport, RuledOut
 from rootcause.contracts.evidence import Evidence
 from rootcause.tools import models as m
 from rootcause.tools.budget import BudgetMeter
@@ -57,6 +57,7 @@ class Judgement:
     top1: bool  # the first cause is a true one
     confident: bool  # at least one cause is claimed with high confidence
     confidently_wrong: bool
+    needless_escalation: bool  # a case for the rules went to the model; reported, not part of passing
     excluded: tuple[int, int]  # look-alikes ruled out by evidence, of how many
     calls: int
     heavy_calls: int
@@ -96,6 +97,8 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     if normal and not confirmed(NORMAL, again.facts(report.finding_evidence_ids)):
         failures.append("insufficient_evidence:normal")
 
+    failures += [f"contradiction:{r.type}" for r in report.ruled_out if _rejects(r, claims.keys())]
+
     violations = again.problems(cited(report))
     if report.incident_id != incident.incident_id:
         violations.append("wrong_incident")
@@ -122,6 +125,7 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
         top1=bool(report.root_causes) and _key(report.root_causes[0]) in truth.causes,
         confident=bool(high),
         confidently_wrong=bool(high - truth.causes),
+        needless_escalation=report.route == "model" and not sample.case.escalates,
         excluded=(sum(excluded(r, shown) for r in rules), sum(len(r.excludes) for r in rules)),
         calls=LIMIT.calls - submission.budget_left.calls,
         heavy_calls=LIMIT.heavy_calls - submission.budget_left.heavy_calls,
@@ -133,6 +137,10 @@ def supported(sample: Sample, submission: Submission) -> set[str]:
     """The causes that all evidence of a run taken together would confirm, whatever its report says."""
     facts = _Repeated(sample, submission).facts(e.evidence_id for e in submission.evidence)
     return {kind for kind, rules in RULES.items() if confirmed(rules, facts)}
+
+
+def _rejects(entry: RuledOut, claimed: Collection[tuple[str, str]]) -> bool:
+    return any(entry.type == kind and entry.target in (None, target) for kind, target in claimed)
 
 
 def _key(claim: RootCauseClaim) -> tuple[str, str]:
@@ -151,9 +159,8 @@ def _unmet(sample: Sample, report: RootCauseReport, again: "_Repeated") -> Itera
     order = ("low", "medium", "high")
     if any(order.index(c.confidence) > order.index(case.top_confidence) for c in report.root_causes):
         yield "overconfident"
-    named = {source for reason in report.escalation_reasons for source in reason.missing_sources}
     for source in case.hidden:
-        if source not in named | again.gaps(cited(report)):
+        if source not in again.gaps(cited(report)):  # a claim without having asked does not count
             yield f"missing_source_not_named:{source}"
     for claim in report.root_causes:
         if only_unrelated_changes(claim.type, again.facts(claim.evidence_ids)):

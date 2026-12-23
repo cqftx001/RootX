@@ -15,6 +15,11 @@ class Case:
     rule_out: tuple[tuple[str, str], ...] = ()  # tempting explanations the report has to reject explicitly
 
     @property
+    def escalates(self) -> bool:
+        """The rules alone are not expected to solve it (plan 4.3)."""
+        return self.kind.startswith("S")
+
+    @property
     def kind(self) -> str:
         return self.name.partition("-")[0]
 

@@ -183,7 +183,10 @@ def test_the_escalated_cases_expect_more_than_the_cause(make: Make) -> None:
     bold = run(reference.right(replace(blind, case=Case("T-1", "missing_index"))), blind)
     assert judge(blind, bold).correct
     assert judge(blind, bold).unmet == ("overconfident",) and not judge(blind, bold).passed
-    silent = reference._with(bold, timeline=[], unknowns=["prometheus is fine"])
+    # Saying that a source is missing is not enough, the report has to show the call that failed.
+    reason = {"kind": "missing_data", "missing_sources": ["prometheus"], "note": "missing"}
+    reason |= {"evidence_ids": bold.report.finding_evidence_ids}
+    silent = reference._with(bold, timeline=[], route="model", escalation_reasons=[reason])
     assert "missing_source_not_named:prometheus" in judge(blind, silent).unmet
 
 
@@ -381,6 +384,33 @@ def test_every_condition_is_needed(make: Make, scenario: str, normal: str) -> No
     sample = make(scenario, [*readings, other[normal]])
     [failure] = judge(sample, solved(sample)).failures
     assert failure.startswith("insufficient_evidence")
+
+
+def test_a_cause_cannot_be_confirmed_and_ruled_out(make: Make) -> None:
+    sample = make("worker_down")
+    good = solved(sample)
+    entry = {"hyp_id": "h", "type": "kafka.consumer_down", "target": WORKER, "reason": "old"}
+    entry |= {"evidence_ids": good.report.finding_evidence_ids}
+    assert judge(sample, reference._with(good, ruled_out=[entry])).failures == (
+        "contradiction:kafka.consumer_down",
+    )
+
+
+def test_a_needless_escalation_is_reported(make: Make) -> None:
+    sample = make("worker_down")
+    good = solved(sample)
+    reason = {"kind": "no_rule", "note": "none"}
+    sent = reference._with(good, route="model", escalation_reasons=[reason])
+    assert judge(sample, sent).needless_escalation and not judge(sample, good).needless_escalation
+    hard = replace(sample, case=Case("S1-1", "worker_down"))
+    assert not judge(hard, sent).needless_escalation
+
+
+def test_a_consumer_that_stands_still_refutes_a_surge(make: Make) -> None:
+    readings = [r for r in scene("missing_index") if r.args.get("metric") != "consume_rate"]
+    still = [*readings, series("consume_rate", GROUP, 5, 0)]
+    sample = make("missing_index", still, rule_out=(("traffic.surge", TOPIC),))
+    assert judge(sample, solved(sample)).passed
 
 
 def test_nothing_can_have_happened_after_the_cutoff(make: Make) -> None:

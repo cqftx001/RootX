@@ -156,6 +156,11 @@ def _consumes_less(f: Facts) -> bool:
     return ratio is not None and 0 < ratio < 1
 
 
+def _consumes_less_or_nothing(f: Facts) -> bool:
+    """For a short window, a consumer that is stuck in one slow query shows as nothing at all."""
+    return _below(f.ratio("consume_rate", GROUP), 1)
+
+
 def _mode_is_pull(f: Facts) -> bool:
     return any(d.stored_mode == "PULL" for d in f.about_complaint("get_fanout_mode"))
 
@@ -237,7 +242,7 @@ def only_unrelated_changes(kind: str, facts: Facts) -> bool:
 
 
 # What a report has to cite to reject an explanation that fits at first sight.
-REFUTES: dict[tuple[str, str], Check] = {("traffic.surge", TOPIC): _consumes_less}
+REFUTES: dict[tuple[str, str], Check] = {("traffic.surge", TOPIC): _consumes_less_or_nothing}
 
 
 def confirmed(rules: Rules, facts: Facts) -> bool:
