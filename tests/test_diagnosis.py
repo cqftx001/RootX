@@ -12,8 +12,9 @@ from scenes import (
     Make,
     at,
     author_mode,
-    group,
-    queued,
+    fan_out,
+    follow_seen,
+    followed,
     reading,
     scene,
     series,
@@ -22,7 +23,7 @@ from scenes import (
 
 from eval.cases import TIGHT
 from eval.compare import attempt, strategies
-from eval.facts import GROUP, TOPIC, WORKER
+from eval.facts import FOLLOW_GROUP, TOPIC, WORKER
 from eval.oracle import LIMIT, judge
 from eval.runner import run
 from eval.samples import Sample
@@ -324,26 +325,62 @@ def test_without_the_database_the_true_cause_stays_a_candidate(make: Make) -> No
     assert judge(sample, result).passed and result.report.verdict == "unknown"
 
 
-@pytest.mark.parametrize("budget", [None, Budget(calls=6, heavy_calls=0, tokens=0, wall_ms=9000)])
+@pytest.mark.parametrize("budget", [None, Budget(calls=9, heavy_calls=0, tokens=0, wall_ms=9000)])
 def test_a_lost_pull_relation_needs_no_look_at_the_fan_out(make: Make, budget: Budget | None) -> None:
     sample = make("pull_relation_gap", **({"budget": budget} if budget else {}))
     result = run(lambda incident, box: diagnose(incident, box), sample)
     assert judge(sample, result).passed and result.report.route == "rules"
-    assert {call.tool for call in result.calls}.isdisjoint({"kafka_group_describe", "prom_query_range"})
+    assert "prom_query_range" not in {call.tool for call in result.calls}
+    [asked] = [call.args for call in result.calls if call.tool == "kafka_group_describe"]
+    assert asked["group"] == FOLLOW_GROUP
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES.values())
 def test_a_follow_that_may_still_be_retried_is_no_lost_relation(make: Make, strategy: Any) -> None:
-    fresh = reading("check_follow_relation", WHO, 60, {"following": True, "since": at(45).isoformat()})
-    readings = [*without("pull_relation_gap", "check_follow_relation"), fresh]
+    readings = [*without("pull_relation_gap", "check_follow_relation"), followed(since=45)]
+    assert run(strategy, make("pull_relation_gap", readings)).report.verdict == "unknown"
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES.values())
+@pytest.mark.parametrize(
+    "stuck",
+    [
+        followed(unsent=1),  # never got to Kafka
+        followed(unsent=None),
+        follow_seen(lag=90),  # the worker has not got to it
+        follow_seen(lag=89),  # it may have, or not
+    ],
+)
+def test_a_follow_the_worker_never_saw_is_no_lost_relation(
+    make: Make, stuck: SnapshotReading, strategy: Any
+) -> None:
+    readings = [
+        stuck if (r.tool, r.args) == (stuck.tool, stuck.args) else r for r in scene("pull_relation_gap")
+    ]
+    assert stuck in readings
     assert run(strategy, make("pull_relation_gap", readings)).report.verdict == "unknown"
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES.values())
 def test_a_worker_with_nothing_left_to_do_did_not_keep_the_video(make: Make, strategy: Any) -> None:
-    done = reading("kafka_group_describe", {"group": GROUP}, 60, group(0, queued(0)))
-    readings = [*without("worker_down", "kafka_group_describe"), done]
+    readings = [*without("worker_down", "kafka_group_describe"), *fan_out(0, 0)]
     assert run(strategy, make("worker_down", readings)).report.verdict == "unknown"
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES.values())
+@pytest.mark.parametrize("scenario", FANOUT)
+def test_a_long_queue_did_not_keep_a_video_that_has_left_it(make: Make, scenario: str, strategy: Any) -> None:
+    """Dead-lettered, say, and only then the fault began. The other videos are late because of it."""
+    down = scenario == "worker_down"
+    passed = [*without(scenario, "kafka_group_describe"), *fan_out(0 if down else 1, 60, 10, 20)]
+    report = run(strategy, make(scenario, passed)).report
+    assert report.verdict == "unknown" and not report.root_causes and not report.candidates
+    if strategy is not STRATEGIES["fixed"]:
+        assert "死信队列" in f"{report.unknown_reason}"
+    # Between the two marks nobody can tell, so nothing is confirmed.
+    unclear = [*without(scenario, "kafka_group_describe"), *fan_out(0 if down else 1, 60, 30, 50)]
+    report = run(strategy, make(scenario, unclear)).report
+    assert report.verdict == "unknown" and not report.root_causes
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES.values())

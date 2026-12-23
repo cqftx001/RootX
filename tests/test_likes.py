@@ -146,6 +146,19 @@ def test_a_new_like_that_waits_to_be_sent_may_still_be_in_time(make_like: Make) 
     assert judge(sample, run(reference.right(sample), sample)).correct
 
 
+def test_what_waits_may_have_been_withdrawn_since(make_like: Make) -> None:
+    """Liked, taken back, liked again: only the first like still waits to be sent."""
+    readings = [likes(viewer_stored_at=at(50).isoformat()), waiting(1, since=30)]
+    assert solve(make_like("like_dispatch_pending", *readings)).verdict == "observing"
+    refused = make_like("like_dispatch_pending", *readings)
+    assert not judge(refused, run(reference.right(refused), refused)).correct
+    down = make_like("like_worker_down", *readings)
+    [claim] = solve(down).root_causes
+    assert (claim.type, claim.confidence) == (WORKER_DOWN, "medium")
+    judged = judge(down, run(reference.right(down), down))
+    assert judged.correct and judged.excluded == (0, 1)  # nothing shows that the new like got to Kafka
+
+
 def test_a_report_about_another_path_is_wrong(make_like: Make) -> None:
     sample = make_like("like_stored")
     good = run(reference.right(sample), sample)
@@ -209,9 +222,14 @@ def test_only_what_lasts_is_a_fault(make_like: Make, replaced: list[Any], verdic
     assert report.recheck_at == (at(CUTOFF + 10) if verdict == "observing" else None)
 
 
-def test_a_like_that_may_be_stuck_elsewhere_makes_the_cause_less_sure(make_like: Make) -> None:
-    [claim] = solve(make_like("like_dispatch_pending", waiting(5))).root_causes
-    assert (claim.type, claim.confidence) == (DISPATCH, "medium")
+def test_the_likes_of_others_that_wait_say_nothing_about_this_one(make_like: Make) -> None:
+    others = waiting(5, own=False)
+    assert solve(make_like("like_dispatch_pending", others)).verdict == "observing"  # it may be on its way
+    [claim] = solve(make_like("like_worker_down", others)).root_causes
+    assert (claim.type, claim.confidence) == (WORKER_DOWN, "high")
+    for scenario in ("like_dispatch_pending", "like_worker_down"):
+        sample = make_like(scenario, others)
+        assert judge(sample, run(reference.right(sample), sample)).correct is (scenario == "like_worker_down")
 
 
 def test_both_faults_at_once_are_both_reported(make_like: Make) -> None:

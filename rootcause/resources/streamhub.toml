@@ -35,6 +35,11 @@ PRIMARY = ["user_id"]
 PRIMARY = ["follower_id", "followee_id"]
 idx_followers = ["followee_id", "follower_id"]
 
+[tables.user_event_outbox]
+PRIMARY = ["id"]
+idx_user_event_due = ["retry_at", "id"]
+idx_user_event_order = ["topic", "partition_key", "id"]
+
 [tables.interaction_like_record]
 PRIMARY = ["video_id", "user_id"]
 idx_like_refill = ["video_id", "shard", "status", "user_id"]

@@ -9,7 +9,7 @@ import json
 import threading
 import time
 from collections import Counter
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -37,10 +37,16 @@ MAX_WATCHED = 3
 WORKERS = 4  # few enough not to be a load of their own
 TIMEOUT = 5.0
 
+GROUP_TOOL = "kafka_group_describe"
+FOLLOW_GROUP = "streamhub-feed-follow"
+RELATION = {"viewer_id", "author_id"}
 SERIES_TOOL = "prom_query_range"  # asked again after a failure, and checked by its answers
 UNREACHABLE = (ErrorCode.SOURCE_UNAVAILABLE, ErrorCode.TIMEOUT)
 FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
 
+# Raised when the recorder asks something new. 2: where the event of the complaint is, and whether the like of
+# its user waits to be sent. 3: the set and the follow once more, after the queue.
+QUESTIONS = 3
 LIKE_SPAN = timedelta(seconds=10)  # what lasts longer than this is no restart
 LIKE_METRICS = (("service_up", "streamhub-worker"), ("group_lag", LIKE_GROUP), ("group_members", LIKE_GROUP))
 
@@ -65,7 +71,7 @@ def questions(subject: Subject, path: str = "feed") -> list[Call]:
         return [
             ("get_video_state", {"video_id": video}),
             ("get_like_consistency", {"video_id": video, "viewer_id": viewer}),
-            ("get_compensation_status", {"video_id": video}),
+            ("get_compensation_status", {"video_id": video, "viewer_id": viewer}),
         ]
     return [
         ("get_video_state", {"video_id": video}),
@@ -75,6 +81,24 @@ def questions(subject: Subject, path: str = "feed") -> list[Call]:
         ("check_outbox_membership", {"author_id": author, "video_id": video}),
         ("check_pull_follow", {"viewer_id": viewer, "author_id": author}),
     ]
+
+
+def event_questions(subject: Subject, readings: Iterable[SnapshotReading]) -> list[Call]:
+    """How far the worker is with the publication and with the follow. Both happened at a time that only the
+    earlier answers know."""
+    happened: dict[str, Any] = {}
+    for r in readings:
+        if r.data and r.tool == "get_video_state" and r.args["video_id"] == subject.video_id:
+            happened["published"] = r.data["published_at"]
+        elif r.data and r.tool == "check_follow_relation" and r.args == subject.model_dump(include=RELATION):
+            happened["followed"] = r.data["since"]
+    calls: list[Call] = []
+    if since := happened.get("published"):
+        calls.append((GROUP_TOOL, {"group": GROUP, "video_id": subject.video_id, "since": since}))
+    if since := happened.get("followed"):
+        about = {"viewer_id": subject.viewer_id, "author_id": subject.author_id, "since": since}
+        calls.append((GROUP_TOOL, {"group": FOLLOW_GROUP} | about))
+    return calls
 
 
 STANDING: list[Call] = [
@@ -153,6 +177,26 @@ class Recorder:
         jobs += [self._pool.submit(self._read_series, *series, metrics_until) for series in SERIES]
         for job in jobs:
             job.result()
+        # Where an event is can only be asked once the time of it is known, so with what was just read.
+        for job in [self._pool.submit(self._read, *call) for call in self._events()]:
+            job.result()
+        # That a follow has left the queue only means something for a set that was read afterwards, and the
+        # gap in the set only for a follow that holds after that.
+        for tool in ("check_pull_follow", "check_follow_relation"):
+            for job in [self._pool.submit(self._read, tool, pair) for pair in self._pairs()]:
+                job.result()
+
+    def _pairs(self) -> list[dict[str, Any]]:
+        if self._path == "likes":
+            return []
+        pairs = {(subject.viewer_id, subject.author_id) for subject in self.watched}
+        return [{"viewer_id": viewer, "author_id": author} for viewer, author in sorted(pairs)]
+
+    def _events(self) -> list[Call]:
+        if self._path == "likes":
+            return []
+        calls = [call for subject in self.watched for call in event_questions(subject, self.readings)]
+        return [call for i, call in enumerate(calls) if call not in calls[:i]]
 
     def _read(self, tool: str, args: dict[str, Any]) -> SnapshotReading:
         parsed = TOOLS[tool].args.model_validate(args)
@@ -236,9 +280,8 @@ class Recorder:
             video_ids={complaint.video_id},
         )
         # Whatever else was watched is nobody's business, and out of scope anyway.
-        own = questions(complaint, self._path)
-        personal = {tool for tool, _ in own}
-        kept = [r for r in self.readings if r.tool not in personal or (r.tool, r.args) in own]
+        ids = complaint.model_dump()
+        kept = [r for r in self.readings if all(r.args.get(name) in (None, own) for name, own in ids.items())]
         sampling = {
             tool: SamplingCost(
                 period_seconds=PERIODS.get(tool, TICK),
@@ -261,6 +304,19 @@ class Recorder:
 
 
 # ---- is the recording of any use? ----
+
+
+def arrived(recorded: snapshot.Snapshot) -> bool:
+    """Whether the recording itself ends with the video in the inbox, or the like in MySQL. The load generator
+    looks a little later than the recorder, so it may still call something missing that has just arrived."""
+    asked = recorded.incident.subject
+    ends = {"check_inbox_membership": "present", "get_like_consistency": "viewer_stored"}
+    last = {
+        r.tool: r.data[ends[r.tool]]
+        for r in sorted(recorded.readings, key=lambda r: r.observed_at)
+        if r.tool in ends and r.data and r.args["video_id"] == asked.video_id
+    }
+    return any(last.values())
 
 
 def series_calls(window: TimeWindow, series: Sequence[tuple[str, str]] = SERIES) -> list[Call]:
@@ -293,12 +349,20 @@ def gaps(recorded: snapshot.Snapshot, fan_out: bool = True, path: str = "feed") 
         ("mysql_table_indexes", {"table": "interaction_like_record" if path == "likes" else "user_follow"}),
         ("change_log", {}),
     ]
+    undated: list[str] = []
+    if path != "likes":
+        events = event_questions(recorded.incident.subject, recorded.readings)
+        if len(events) < 2:
+            undated = ["events: nobody knows when the video was published or the author followed"]
+        calls += events
     for window in (recorded.incident.baseline, recorded.incident.window):
         calls.append(("mysql_top_digests", {"limit": 20, "window": window.model_dump(mode="json")}))
         calls += series_calls(window, needed)
     replay = ReplayBackend(recorded)
     failed = [(call, answer) for call in calls if "error" in (answer := _answer(replay, call))]
-    missing = [f"{tool} {args.get('metric', '')}: {answer['error']}" for (tool, args), answer in failed]
+    missing = undated + [
+        f"{tool} {args.get('metric', '')}: {answer['error']}" for (tool, args), answer in failed
+    ]
     # A source that could not be reached at the cutoff was the lab's own trouble, not part of the incident.
     # Left in, it would tell the scenarios apart. Sources are only hidden on purpose, by the replay.
     last = {(r.tool, json.dumps(r.args, sort_keys=True)): r for r in recorded.readings}

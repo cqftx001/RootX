@@ -36,9 +36,11 @@ from lab.faults import (
 from lab.probe import GROUP, LIKE_GROUP, Probe
 from lab.recorder import (
     MAX_WATCHED,
+    QUESTIONS,
     RATE_LOOKBACK,
     Recorder,
     answers_all,
+    arrived,
     compare,
     gaps,
     metrics_end,
@@ -136,10 +138,12 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
             {
                 "mysql_table_indexes": "user_follow lacks idx_followers",
                 "mysql_explain": "the follower page does not use idx_followers",
+                "kafka_group_describe": "the video, published and sent, waits in the queue",
             },
             {
                 "mysql_table_indexes": "user_follow lacks idx_followers",
                 "mysql_top_digests": "the follower page examines at least ten times the rows of before",
+                "kafka_group_describe": "the video, published and sent, waits in the queue",
             },
         ],
         "refutes_alternatives": [
@@ -150,11 +154,7 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
     "worker_down": {
         "accepted": [
             {
-                "kafka_group_describe": "the fan-out group has no members",
-                "prom_query_range:service_up": "0 for streamhub-worker",
-            },
-            {
-                "prom_query_range:group_members": "0 for the fan-out group",
+                "kafka_group_describe": "the fan-out group has no members, and the video waits in the queue",
                 "prom_query_range:service_up": "0 for streamhub-worker",
             },
         ],
@@ -166,6 +166,7 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
                 "prom_query_range:produce_rate": "at least twice the rate of before",
                 "prom_query_range:consume_rate": "not below the rate of before",
                 "prom_query_range:group_lag": "grows",
+                "kafka_group_describe": "the video, published and sent, waits in the queue",
             }
         ],
         "refutes_alternatives": [
@@ -178,11 +179,12 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
         "accepted": [
             {
                 "get_fanout_mode": "PULL",
-                "check_follow_relation": "following",
-                "check_pull_follow": "absent",
+                "check_follow_relation": "following, and no event about it is unsent",
+                "check_pull_follow": "absent, also after the look at the queue",
                 "check_inbox_membership": "absent",
                 "get_video_state": "published",
                 "check_outbox_membership": "present",
+                "kafka_group_describe": "the follow does not wait in the queue",
             }
         ],
         "refutes_alternatives": [],
@@ -216,13 +218,15 @@ LIKE_EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
                 "prom_query_range:group_lag": "above 0 for the write-behind group at the end",
             },
         ],
-        "refutes_alternatives": [{"get_compensation_status": "no like of the video waits to be sent again"}],
+        "refutes_alternatives": [
+            {"get_compensation_status": "the user's like is not waiting to be sent again"}
+        ],
     },
     "like_dispatch_pending": {
         "accepted": [
             {
                 "get_like_consistency": "the user's like is in Redis and not in MySQL",
-                "get_compensation_status": "likes of the video wait to be sent again for ten seconds",
+                "get_compensation_status": "the user's like waits to be sent again for ten seconds",
             }
         ],
         "refutes_alternatives": [{"kafka_group_describe": "the write-behind group has a member and no lag"}],
@@ -496,10 +500,11 @@ class Run:
         as_of = self._cut(recorder, None, ObservationContext(refresh=True))
         asked = Subject(**self.recording["complaint"])  # a video has many likes, so the user matters, too
         publication = next(p for p in list(traffic.publications) if subject(p) == asked)
-        self.recording["unseen_at_cutoff"] = publication.seen_at is None or publication.seen_at > as_of
+        recorded = snapshot.load(snapshot_dir() / self.incident_id)
+        unseen = publication.seen_at is None or publication.seen_at > as_of
+        self.recording["unseen_at_cutoff"] = unseen and not arrived(recorded)
         if self.scenario == "like_window":
             stored = publication.delivered_at
-            recorded = snapshot.load(snapshot_dir() / self.incident_id)
             first = first_look(recorded, stored) if stored else None
             if stored is None or first is None:
                 self.recording = None
@@ -531,6 +536,7 @@ class Run:
         if missing:
             raise EnvironmentFailure(f"the recording lacks {'; '.join(missing)}")
         self.recording = {
+            "questions": QUESTIONS,
             "snapshot_id": recorded.manifest.snapshot_id,
             "as_of": iso(as_of.timestamp()),
             "complaint": complaint.model_dump(exclude_none=True),

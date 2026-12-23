@@ -20,7 +20,8 @@ def look(case: Casebook) -> None:
 
 
 def ask_waiting(case: Casebook) -> None:
-    case.ask("get_compensation_status", video_id=case.incident.subject.video_id)
+    s = case.incident.subject
+    case.ask("get_compensation_status", video_id=s.video_id, viewer_id=s.viewer_id)
 
 
 def ask_group(case: Casebook) -> None:
@@ -80,33 +81,48 @@ def agrees(case: Casebook) -> Fact:
     return Fact(own and d.cached == d.stored_in_loaded and d.stored == (d.counter or 0), _ids(likes))
 
 
-def _waiting(case: Casebook) -> Reading | None:
-    return case.look("get_compensation_status", video_id=case.incident.subject.video_id)
+def _waiting(case: Casebook) -> tuple[Reading | None, int, datetime | None]:
+    """How many likes wait, and since when: that of the user who complains, or without one, those of anybody.
+    Somebody else's say nothing about theirs."""
+    s = case.incident.subject
+    found, likes = (
+        case.look("get_compensation_status", video_id=s.video_id, viewer_id=s.viewer_id),
+        _likes(case),
+    )
+    if found is None:
+        return None, 0, None
+    d = found.data
+    if s.viewer_id is None:
+        return found, d.pending, d.oldest_at
+    stored = likes.data.viewer_stored_at if likes else None
+    if d.viewer_waits and stored and d.viewer_since and d.viewer_since <= stored:  # withdrawn since
+        return found, 0, None
+    return found, int(d.viewer_waits), d.viewer_since
 
 
 def none_waiting(case: Casebook) -> Fact:
-    waiting = _waiting(case)
-    return Fact(waiting.data.pending == 0, _ids(waiting)) if waiting else UNKNOWN
+    waiting, count, _ = _waiting(case)
+    return Fact(count == 0, _ids(waiting)) if waiting else UNKNOWN
 
 
 def waiting_too_long(case: Casebook) -> Fact:
     """Kafka did not take a like, and sending it again has not helped within the time a like may take."""
-    waiting = _waiting(case)
-    if waiting is None or (waiting.data.pending and waiting.data.oldest_at is None):
+    waiting, count, oldest = _waiting(case)
+    if waiting is None or (count and oldest is None):
         return UNKNOWN
-    if not waiting.data.pending:
+    if not count:
         return Fact(False, _ids(waiting))
-    return Fact(_seen_at(case, waiting) - waiting.data.oldest_at >= STORING_LIMIT, _ids(waiting))
+    return Fact(_seen_at(case, waiting) - oldest >= STORING_LIMIT, _ids(waiting))
 
 
 def waiting_explains_all(case: Casebook) -> Fact:
-    """The table does not say whose likes wait. With fewer than are missing, the user's may be stuck
-    elsewhere."""
-    likes, waiting = _likes(case), _waiting(case)
+    """The like of the user who complains, if there is one. Otherwise, with fewer waiting than are missing,
+    some are stuck elsewhere."""
+    likes, (waiting, count, _) = _likes(case), _waiting(case)
     if likes is None or waiting is None:
         return UNKNOWN
-    missing = likes.data.cached - likes.data.stored_in_loaded
-    return Fact(True, _ids(likes, waiting)) if waiting.data.pending >= missing else UNKNOWN
+    missing = 1 if case.incident.subject.viewer_id else likes.data.cached - likes.data.stored_in_loaded
+    return Fact(True, _ids(likes, waiting)) if count >= missing else UNKNOWN
 
 
 def _group(case: Casebook) -> Reading | None:
@@ -155,9 +171,11 @@ def queue_moves(case: Casebook) -> Fact:
 
 
 def none_waits_too(case: Casebook) -> Fact:
-    """Otherwise the like may never have reached the queue."""
-    none = none_waiting(case)
-    return none if none.holds else UNKNOWN
+    """Otherwise the like may never have reached the queue. An earlier one that was withdrawn since shows that
+    Kafka refused this user's changes, and says nothing about how the latest one fared."""
+    none, (waiting, *_) = none_waiting(case), _waiting(case)
+    withdrawn = waiting is not None and none.holds and waiting.data.viewer_waits
+    return none if none.holds and not withdrawn else UNKNOWN
 
 
 def seen_lately(case: Casebook) -> Fact:

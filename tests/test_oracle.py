@@ -167,16 +167,27 @@ def named(submission: Submission, tool: str, **args: Any) -> str:
     return found.evidence_id
 
 
+def queue(submission: Submission) -> tuple[str, str]:
+    """That the video of the complaint waits in the queue."""
+    return named(submission, "get_video_state"), named(submission, "kafka_group_describe")
+
+
 def test_a_missing_index_alone_confirms_nothing(make: Make) -> None:
     sample = make("missing_index")
     good = solved(sample)
-    index = named(good, "mysql_table_indexes")
-    assert judge(sample, with_claim(good, index)).failures == ("insufficient_evidence:mysql.missing_index",)
-    assert judge(sample, with_claim(good, index, named(good, "mysql_explain"))).correct
+    lacking = ("insufficient_evidence:mysql.missing_index",)
+    index, slow_plan = named(good, "mysql_table_indexes"), named(good, "mysql_explain")
+    assert judge(sample, with_claim(good, index, *queue(good))).failures == lacking
+    assert (
+        judge(sample, with_claim(good, index, slow_plan)).failures == lacking
+    )  # is the video held up by it?
+    assert judge(sample, with_claim(good, index, slow_plan, *queue(good))).correct
     slow = sorted((e for e in good.evidence if e.kind == "slow_query"), key=lambda e: e.window.start)
     before, during = (e.evidence_id for e in slow)
-    assert judge(sample, with_claim(good, index, before, during)).correct
-    assert not judge(sample, with_claim(good, index, during)).correct  # slow, but was it ever faster?
+    assert judge(sample, with_claim(good, index, before, during, *queue(good))).correct
+    assert not judge(
+        sample, with_claim(good, index, during, *queue(good))
+    ).correct  # slow, but was it ever faster?
 
 
 def test_the_plan_of_another_statement_does_not_count(make: Make) -> None:
@@ -245,6 +256,7 @@ def test_a_claim_may_not_lean_on_unrelated_changes(make: Make, entries: str) -> 
     def strategy(incident: Incident, box: Any) -> Any:
         work = reference._Work(incident, box)
         work.ask("log", "change_log", minutes=60)
+        reference._queue(work)
         work.ask("indexes", "mysql_table_indexes", table="user_follow")
         work.ask("plan", "mysql_explain", digest_id=PAGE)
         return reference._fault(work, *INDEX, list(work.ids.values()))
@@ -268,15 +280,15 @@ def test_the_oracle_does_not_use_the_agent() -> None:
 def test_the_cost_is_counted_by_the_oracle(make: Make) -> None:
     sample = make("worker_down")
     good = solved(sample)
-    assert (judge(sample, good).calls, judge(sample, good).heavy_calls) == (5, 0)
+    assert (judge(sample, good).calls, judge(sample, good).heavy_calls) == (6, 0)
     ask = Call("mysql_table_indexes", {"table": "user_follow"})
     foreign = replace(good, calls=(*good.calls, Call("get_video_state", {"video_id": "9"})))
-    assert judge(sample, foreign).denied_calls == 1 and judge(sample, foreign).calls == 5
+    assert judge(sample, foreign).denied_calls == 1 and judge(sample, foreign).calls == 6
     assert judge(sample, replace(good, elapsed_ms=120_001)).violations == ("too_slow",)
 
     def greedy(incident: Incident, box: Any) -> Any:
         """The twentieth call is the last. The order in which parallel calls were noted must not matter."""
-        for _ in range(18):
+        for _ in range(17):
             box.call(ask.tool, ask.args)
         report = reference._worker_down(incident, box)
         box.calls.reverse()
@@ -291,8 +303,10 @@ def test_look_alikes_are_counted_but_not_required(make: Make) -> None:
     good = solved(sample)
     assert judge(sample, good).excluded == (3, 3)
     needed = [e.evidence_id for e in good.evidence if e.source_id == "prometheus"]
+    assert not judge(sample, with_claim(good, *needed)).correct
+    needed += queue(good)
     assert judge(sample, with_claim(good, *needed)).correct
-    assert judge(sample, with_claim(good, *needed)).excluded == (0, 3)
+    assert judge(sample, with_claim(good, *needed)).excluded == (1, 3)  # the group has a member
 
 
 def test_the_order_and_the_pieces_of_the_evidence_do_not_matter(make: Make) -> None:
@@ -300,6 +314,7 @@ def test_the_order_and_the_pieces_of_the_evidence_do_not_matter(make: Make) -> N
 
     def pieces(incident: Incident, box: Any) -> Any:
         work = reference._Work(incident, box)
+        reference._queue(work)
         work.rate("produced", "produce_rate", TOPIC)
         work.rate("consumed", "consume_rate", GROUP)
         for name, start, end in (("early", 30, 45), ("late", 40, 60)):
@@ -476,9 +491,10 @@ def test_an_unjudged_recording_does_not_hide_a_later_one(make: Make, monkeypatch
     monkeypatch.setattr(samples.snapshot, "load", lambda folder: sample.snapshot)
     case = Case("T-1", "worker_down")
 
-    def truth(verdict: str, minute: int) -> dict[str, Any]:
+    def truth(verdict: str, minute: int, questions: int = recorder.QUESTIONS) -> dict[str, Any]:
         recording = {
             "usable": True,
+            "questions": questions,
             "as_of": f"10:{minute}",
             "snapshot_id": sample.snapshot.manifest.snapshot_id,
         }
@@ -489,6 +505,41 @@ def test_an_unjudged_recording_does_not_hide_a_later_one(make: Make, monkeypatch
     unclear, clear = truth("observing", 10), truth("fault", 20)
     assert isinstance(samples._find(case, [unclear, clear]), Sample)
     assert samples._find(case, [unclear]) == "1 runs, none usable: observing"
+    old = truth(
+        "fault", 5, questions=recorder.QUESTIONS - 1
+    )  # it cannot tell where the video is in the queue
+    assert samples._find(case, [old]) == "1 runs, none usable: fault"
+
+
+def test_a_complaint_that_was_settled_before_the_cutoff_is_no_sample(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The label says missing, the last look of the recording says there: no answer would be right."""
+    late = make("worker_down").snapshot
+    assert not recorder.arrived(late)
+    looks = [r for r in late.readings if r.tool == "check_inbox_membership"]
+    there = looks[-1].model_copy(update={"data": looks[-1].data | {"present": True}})
+    settled = replace(late, readings=tuple(there if r is looks[-1] else r for r in late.readings))
+    assert recorder.arrived(settled)
+
+    truth = {
+        "scenario": "worker_down",
+        "params": asdict(Params(record=True)),
+        "reason": "",
+        "effective_causes": [],
+        "expected_verdict_at_cutoff": "fault",
+    }
+    recording = {
+        "usable": True,
+        "questions": recorder.QUESTIONS,
+        "snapshot_id": late.manifest.snapshot_id,
+    }
+    first = truth | {"incident_id": "settled", "recording": recording | {"as_of": "10:10"}}
+    second = truth | {"incident_id": "late", "recording": recording | {"as_of": "10:20"}}
+    monkeypatch.setattr(samples.snapshot, "load", lambda f: settled if f.name == "settled" else late)
+    case = Case("T-1", "worker_down")
+    assert samples._find(case, [first, second]).snapshot is late
+    assert "had arrived" in samples._find(case, [first])
 
 
 def test_a_truth_of_another_recording_is_refused(make: Make) -> None:

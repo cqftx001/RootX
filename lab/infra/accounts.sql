@@ -3,7 +3,7 @@
 -- readable, and nothing is writable. Applied after Flyway created the tables. A line with two slashes separates statements.
 CREATE DATABASE IF NOT EXISTS rootcause
 //
--- Owner of the procedure below. Nobody can sign in with it.
+-- Owner of the procedures below. Nobody can sign in with it.
 CREATE USER IF NOT EXISTS 'rootcause_explain'@'localhost' ACCOUNT LOCK
 //
 GRANT SELECT ON streamhub.* TO 'rootcause_explain'@'localhost'
@@ -49,6 +49,28 @@ BEGIN
     END IF;
 END
 //
+DROP PROCEDURE IF EXISTS rootcause.latest_unsent_like
+//
+-- The latest like, or withdrawal of one, of this user that waits to be sent.
+CREATE DEFINER = 'rootcause_explain'@'localhost' PROCEDURE rootcause.latest_unsent_like(
+    IN video BIGINT, IN liker BIGINT)
+    READS SQL DATA SQL SECURITY DEFINER
+    SELECT delta, occurred_at FROM streamhub.interaction_like_compensation
+    WHERE video_id = video AND user_id = liker ORDER BY occurred_at DESC LIMIT 1
+//
+GRANT EXECUTE ON PROCEDURE rootcause.latest_unsent_like TO 'rootcause_explain'@'localhost'
+//
+DROP PROCEDURE IF EXISTS rootcause.count_unsent_follows
+//
+-- How many events about this one pair were not sent yet, without a way to list the others.
+CREATE DEFINER = 'rootcause_explain'@'localhost' PROCEDURE rootcause.count_unsent_follows(
+    IN follower VARCHAR(20), IN followee VARCHAR(20))
+    READS SQL DATA SQL SECURITY DEFINER
+    SELECT COUNT(*) AS events FROM streamhub.user_event_outbox
+    WHERE topic = 'user.follow' AND partition_key = follower AND payload->>'$.followeeId' = followee
+//
+GRANT EXECUTE ON PROCEDURE rootcause.count_unsent_follows TO 'rootcause_explain'@'localhost'
+//
 GRANT EXECUTE ON PROCEDURE rootcause.explain_digest TO 'rootcause_explain'@'localhost'
 //
 CREATE USER IF NOT EXISTS 'rootcause_ro'@'%' IDENTIFIED BY 'rootcause_ro' WITH MAX_USER_CONNECTIONS 8
@@ -71,6 +93,10 @@ GRANT SELECT (video_id, like_count, like_updated_at)
 //
 GRANT SELECT (video_id, occurred_at, next_attempt_at)
     ON streamhub.interaction_like_compensation TO 'rootcause_ro'@'%'
+//
+GRANT EXECUTE ON PROCEDURE rootcause.count_unsent_follows TO 'rootcause_ro'@'%'
+//
+GRANT EXECUTE ON PROCEDURE rootcause.latest_unsent_like TO 'rootcause_ro'@'%'
 //
 GRANT SELECT (schema_name, digest, digest_text, count_star, sum_timer_wait, max_timer_wait,
               sum_rows_examined, sum_rows_sent, first_seen)

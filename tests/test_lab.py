@@ -12,6 +12,7 @@ from typing import Any
 
 import pymysql
 import pytest
+from confluent_kafka import Consumer, TopicPartition
 from confluent_kafka.admin import AdminClient
 from redis import Redis
 from redis.backoff import NoBackoff
@@ -31,6 +32,7 @@ from rootcause.contracts.incident import Scope
 from rootcause.tools import snapshot
 from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.live import LiveBackend, promql
+from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Toolbox
 
@@ -106,6 +108,10 @@ def mysql() -> Iterator[pymysql.cursors.Cursor]:
         "SELECT query_sample_text FROM performance_schema.events_statements_summary_by_digest",
         "SELECT * FROM auth_account",
         "SELECT event_id FROM interaction_like_compensation",
+        "SELECT user_id FROM interaction_like_compensation",
+        "SELECT delta FROM interaction_like_compensation",
+        "SELECT payload FROM user_event_outbox",
+        "SELECT partition_key FROM user_event_outbox",
         "DELETE FROM interaction_like_record",
     ],
 )
@@ -165,7 +171,8 @@ def test_push_path(box: Toolbox) -> None:
     assert data(box.call("get_video_state", {"video_id": PUSH_VIDEO})).status == "PUBLISHED"
     assert not data(box.call("get_video_state", {"video_id": "999"})).exists
     relation = {"author_id": PUSH_AUTHOR}
-    assert data(box.call("check_follow_relation", {"viewer_id": VIEWER, **relation})).following
+    follows = data(box.call("check_follow_relation", {"viewer_id": VIEWER, **relation}))
+    assert follows.following and follows.events_unsent == 0
     assert not data(box.call("check_follow_relation", {"viewer_id": STRANGER, **relation})).following
     # PUSH is only cached for a while after a fan-out, so cause one. Its result is already there.
     published = data(box.call("get_video_state", {"video_id": PUSH_VIDEO})).published_at
@@ -207,6 +214,69 @@ def test_consumer_group_and_metrics(box: Toolbox) -> None:
     ]:
         args = {"metric": metric, "target": target, "window": window}
         assert data(box.call("prom_query_range", args)).samples, metric
+
+
+def test_only_the_unsent_events_of_the_pair_are_counted() -> None:
+    """Of people who do not exist, and not due for a day, so StreamHub leaves the row alone."""
+    fan, author = "999001", "999002"
+    try:
+        with seed.app_connection() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO user_event_outbox (topic, partition_key, event_type, payload, retry_at)"
+                " VALUES ('user.follow', %s, 'lab', JSON_OBJECT('followeeId', CAST(%s AS UNSIGNED)),"
+                " NOW(3) + INTERVAL 1 DAY)",
+                (fan, author),
+            )
+            connection.commit()
+        for followed, unsent in ((author, 1), ("999003", 0)):
+            pair = TOOLS["check_follow_relation"].args(viewer_id=fan, author_id=followed)
+            found = LiveBackend(settings()).run("check_follow_relation", pair, 5).data
+            assert not found.following and found.events_unsent == unsent
+    finally:
+        with seed.app_connection() as connection, connection.cursor() as cursor:
+            cursor.execute("DELETE FROM user_event_outbox WHERE partition_key = %s", (fan,))
+            connection.commit()
+
+
+def test_an_event_is_where_the_group_looks_for_it() -> None:
+    """The messages themselves, which the agent does not read, against the span that it works out."""
+    author = seed.PUSH_AUTHORS[0]
+    client = Client([author])
+    videos = [client.publish(author) for _ in range(12)]
+    client.close()
+    deadline = time.monotonic() + 20
+    seen = {}
+    for video in videos:
+        box = toolbox(settings(), video=video)
+        while (state := data(box.call("get_video_state", {"video_id": video}))).published_at is None:
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
+        about = {"group": GROUP, "video_id": video, "since": state.published_at.isoformat()}
+        while (group := data(box.call("kafka_group_describe", about))).event_waits is not False:
+            assert time.monotonic() < deadline
+            time.sleep(0.2)
+        seen[video] = group.event
+
+    found = {}
+    consumer = Consumer({"bootstrap.servers": KAFKA_BOOTSTRAP, "group.id": "rootx-test"})  # commits nothing
+    try:
+        for number in {event.partition for event in seen.values()}:
+            partition = TopicPartition("video.published", number)
+            end = consumer.get_watermark_offsets(partition, timeout=5)[1]
+            consumer.assign([TopicPartition("video.published", number, max(0, end - 200))])
+            offset = -1
+            while offset < end - 1:
+                message = consumer.poll(5)
+                assert message and not message.error()
+                offset = message.offset()
+                found[message.key().decode()] = (number, offset)
+    finally:
+        consumer.close()
+    assert len({event.partition for event in seen.values()}) > 1
+    for video, event in seen.items():
+        partition, offset = found[video]
+        assert partition == event.partition and event.first <= offset
+        assert offset < event.later
 
 
 def test_rates_match_the_traffic(box: Toolbox) -> None:
@@ -429,8 +499,8 @@ def test_a_like_that_kafka_refuses_waits_and_arrives_later() -> None:
     def likes(user: int) -> Any:
         return data(box.call("get_like_consistency", {"video_id": video, "viewer_id": str(user)}))
 
-    def waiting() -> Any:
-        return data(box.call("get_compensation_status", {"video_id": video}))
+    def waiting(user: int = late) -> Any:
+        return data(box.call("get_compensation_status", {"video_id": video, "viewer_id": str(user)}))
 
     def wait_until_stored(user: int, seconds: float) -> None:
         deadline = time.monotonic() + seconds
@@ -456,6 +526,8 @@ def test_a_like_that_kafka_refuses_waits_and_arrives_later() -> None:
         assert (seen.cached, seen.stored_in_loaded, seen.counter) == (2, 1, 1)
         assert seen.viewer_cached and not seen.viewer_stored
         assert pending.pending == 1 and pending.oldest_at <= datetime.now(UTC)
+        assert pending.viewer_waits and pending.viewer_since == pending.oldest_at
+        assert waiting(early).pending == 1 and waiting(early).viewer_waits is False
         group = data(box.call("kafka_group_describe", {"group": LIKE_GROUP}))
         assert group.members and group.lag == 0
     finally:

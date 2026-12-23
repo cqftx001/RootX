@@ -23,7 +23,7 @@ similar = 2.0           # below that, the page costs what it always did
 # Tried in this order. The first one that fits names the only cause that is examined.
 # A step without checks needs nothing but the state of the video, its author and the viewer.
 [[feed_missing.steps]]
-when = ["waits_in_outbox", "pull_entry_missing", "follow_settled"]
+when = ["waits_in_outbox", "pull_entry_missing", "follow_settled", "follow_not_held_up"]
 cause = "feed.pull_relation_gap"
 
 [[feed_missing.steps]]
@@ -50,29 +50,29 @@ cause = "mysql.missing_index"
 type = "mysql.missing_index"
 target = "user_follow.idx_followers"
 title = "查询粉丝的索引缺失，分发消费变慢"
-needs = ["undelivered", "index_missing", "page_degraded"]
+needs = ["undelivered", "still_queued", "index_missing", "page_degraded"]
 distinguishes = ["consumer_checked", "consumption_fell", "page_avoids_index"]
-refuted_by = ["not index_missing", "page_unchanged", "consumption_held", "waits_in_outbox"]
+refuted_by = ["not index_missing", "page_unchanged", "consumption_held", "waits_in_outbox", "not still_queued"]
 
 [[feed_missing.causes]]
 type = "kafka.consumer_down"
 target = "streamhub-worker"
 title = "分发消费组没有成员，worker 已停止"
-needs = ["undelivered", "consumer_gone", "worker_stopped", "work_queued"]
-refuted_by = ["not consumer_gone", "not work_queued", "waits_in_outbox"]
+needs = ["undelivered", "consumer_gone", "worker_stopped", "still_queued"]
+refuted_by = ["not consumer_gone", "not still_queued", "waits_in_outbox"]
 
 [[feed_missing.causes]]
 type = "traffic.surge"
 target = "video.published"
 title = "发布量突增，超过分发消费能力"
-needs = ["undelivered", "arrivals_surged", "consumption_held", "backlog_grew"]
-refuted_by = ["not arrivals_rose", "consumption_fell", "consumer_gone", "waits_in_outbox"]
+needs = ["undelivered", "still_queued", "arrivals_surged", "consumption_held", "backlog_grew"]
+refuted_by = ["not arrivals_rose", "consumption_fell", "consumer_gone", "waits_in_outbox", "not still_queued"]
 
 [[feed_missing.causes]]
 type = "feed.pull_relation_gap"
 target = "pull_follow"
 title = "粉丝仍关注 PULL 作者，但拉取集合里缺少这个作者"
-needs = ["entitled", "asked_for_newest", "author_pulls", "in_outbox", "pull_entry_missing", "not_in_inbox", "follow_settled"]
+needs = ["entitled", "asked_for_newest", "author_pulls", "in_outbox", "pull_entry_missing", "not_in_inbox", "follow_settled", "follow_not_held_up"]
 refuted_by = ["not author_pulls", "not pull_entry_missing", "not not_in_inbox"]
 
 # ---- a like is missing from the user's list ----

@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 from rootcause.resources import INVENTORY, Inventory
+from rootcause.tools.models import EVENT_KEYS
 
 HERE = Path(__file__).resolve().parent
 VECTORS = HERE.parent / "tests" / "fixtures" / "redis_keys.json"
@@ -97,6 +98,24 @@ def find_drift(root: Path, inventory: Inventory = INVENTORY) -> list[str]:
     return problems
 
 
+# Where a consumer group's topic takes the key of its messages from, by the id that the tools look for.
+KEYED_BY = {"video_id": ("VideoPublished", "videoId"), "viewer_id": ("FollowEvent", "followerId")}
+
+
+def wrong_keys(root: Path) -> list[str]:
+    """The key decides on the partition, so another one would mislead the search for an event."""
+    problems = []
+    for group, name in EVENT_KEYS.items():
+        event, field = KEYED_BY[name]
+        source = next(root.glob(f"streamhub-common/src/main/java/**/{event}.java")).read_text(
+            encoding="utf-8"
+        )
+        found = re.search(r"String partitionKey\(\) \{\s*return Long\.toString\((\w+)(?:\(\))?\);", source)
+        if found is None or found.group(1) != field:
+            problems.append(f"group {group}: {event} is no longer keyed by {field}")
+    return problems
+
+
 def read_java_vectors(root: Path) -> dict[str, object]:
     """Compiles StreamHub's RedisKeys and prints the keys and shards it really produces."""
     source = next(root.glob("streamhub-common/src/main/java/**/RedisKeys.java"))
@@ -116,7 +135,7 @@ def main() -> int:
     head = subprocess.run(
         ["git", "-C", str(root), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
-    problems = find_drift(root)
+    problems = find_drift(root) + wrong_keys(root)
     if read_java_vectors(root) != json.loads(VECTORS.read_text(encoding="utf-8")):
         problems.append(f"RedisKeys no longer produces {VECTORS.name}")
     if head != INVENTORY.commit:

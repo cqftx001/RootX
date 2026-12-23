@@ -31,6 +31,10 @@ def delivery(case: Casebook) -> None:
     # A video from before its author's upgrade to PULL was pushed, and the fan sees it all the same.
     if f.mode(case) != "PULL" or (pull.data and not pull.data.present):
         case.ask("check_inbox_membership", viewer_id=s.viewer_id, video_id=s.video_id)
+    if all(judge(case).holds for judge in (f.waits_in_outbox, f.pull_entry_missing, f.not_in_inbox)):
+        f.ask_follow(case)
+        case.renew("check_pull_follow", **pair)  # the follow may have come through just before
+        case.renew("check_follow_relation", **pair)  # or have been taken back
 
 
 def _rates(metric: str, target: str) -> Callable[[Casebook], object]:
@@ -61,10 +65,10 @@ CHECKS = {
     for check in (
         Check(
             "consumer_group",
-            "members and lag of the consumer group that delivers videos to inboxes",
+            "members and lag of the consumer group that fills the inboxes, and whether it got to this video",
             1,
             ("kafka_group_describe",),
-            lambda case: case.ask("kafka_group_describe", group=f.GROUP),
+            f.ask_group,
         ),
         Check("worker_up", "whether the worker process is up", 1, _PROM, _during("service_up", f.WORKER)),
         Check(

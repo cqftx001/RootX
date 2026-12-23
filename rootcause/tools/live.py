@@ -1,6 +1,7 @@
 """Answers tool calls from the running lab, through accounts that cannot write."""
 
 import json
+import math
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -24,6 +25,7 @@ from rootcause.resources import INVENTORY, redis_keys
 from rootcause.tools import models as m
 from rootcause.tools.errors import ToolFailure
 from rootcause.tools.history import StatementHistory
+from rootcause.tools.partitions import partition_of
 from rootcause.tools.toolbox import Observation
 
 SCHEMA = "streamhub"
@@ -197,11 +199,21 @@ class _Call:
         )
 
     def _follow_relation(self, args: m.RelationArgs) -> m.FollowRelation:
-        rows = self._query(
-            f"SELECT created_at FROM {SCHEMA}.user_follow WHERE follower_id = %s AND followee_id = %s",
-            (args.viewer_id, args.author_id),
+        rows, [unsent] = self._queries(
+            (
+                f"SELECT created_at FROM {SCHEMA}.user_follow WHERE follower_id = %s AND followee_id = %s",
+                (args.viewer_id, args.author_id),
+            ),
+            (
+                "CALL rootcause.count_unsent_follows(%s, %s)",
+                (args.viewer_id, args.author_id),
+            ),
         )
-        return m.FollowRelation(following=bool(rows), since=_utc(rows[0]["created_at"]) if rows else None)
+        return m.FollowRelation(
+            following=bool(rows),
+            since=_utc(rows[0]["created_at"]) if rows else None,
+            events_unsent=unsent["events"],
+        )
 
     def _fanout_mode(self, args: m.AuthorArgs) -> m.FanoutModeState:
         rows = self._query(
@@ -262,14 +274,26 @@ class _Call:
             viewer_stored_at=_utc(own[0]["event_at"]) if own else None,
         )
 
-    def _compensation(self, args: m.VideoArgs) -> m.CompensationStatus:
-        [row] = self._query(
-            "SELECT COUNT(*) AS pending, MIN(occurred_at) AS oldest, MIN(next_attempt_at) AS next"
-            f" FROM {SCHEMA}.interaction_like_compensation WHERE video_id = %s",
-            (args.video_id,),
+    def _compensation(self, args: m.CompensationArgs) -> m.CompensationStatus:
+        table = f"{SCHEMA}.interaction_like_compensation"
+        [row], own = self._queries(
+            (
+                "SELECT COUNT(*) AS pending, MIN(occurred_at) AS oldest, MIN(next_attempt_at) AS next"
+                f" FROM {table} WHERE video_id = %s",
+                (args.video_id,),
+            ),
+            (
+                "CALL rootcause.latest_unsent_like(%s, %s)",
+                (args.video_id, args.viewer_id),  # without a user no row matches
+            ),
         )
+        waits = bool(own and own[0]["delta"] > 0)
         return m.CompensationStatus(
-            pending=row["pending"], oldest_at=_utc(row["oldest"]), next_attempt_at=_utc(row["next"])
+            pending=row["pending"],
+            oldest_at=_utc(row["oldest"]),
+            next_attempt_at=_utc(row["next"]),
+            viewer_waits=waits if args.viewer_id else None,
+            viewer_since=_utc(own[0]["occurred_at"]) if waits else None,
         )
 
     def _top_digests(self, args: m.TopDigestsArgs) -> m.DigestList:
@@ -398,11 +422,26 @@ class _Call:
         options = {"request_timeout": self.left()}
         described = admin.describe_consumer_groups([args.group], **options)[args.group]
         committed = admin.list_consumer_group_offsets([GroupPartitions(args.group, partitions)], **options)
+        found = {}
+        if args.key and args.since:
+            own = TopicPartition(topic, partition_of(args.key, len(partitions)))
+            for name, at in (("first", args.since), ("later", args.since + m.EVENT_SPAN)):
+                spec = OffsetSpec.for_timestamp(math.ceil(at.timestamp() * 1000))
+                found[name] = admin.list_offsets({own: spec}, **options)[own]
         ends = admin.list_offsets({p: OffsetSpec.latest() for p in partitions}, **options)
         starts = admin.list_offsets({p: OffsetSpec.earliest() for p in partitions}, **options)
         group = described.result()
         offsets = committed_offsets(committed[args.group].result().topic_partitions, len(partitions))
+        event = None
+        if found:
+            # Negative: no message is that young.
+            at = {name: offset if (offset := f.result().offset) >= 0 else None for name, f in found.items()}
+            end = ends[own].result().offset
+            event = m.EventSpan(
+                partition=own.partition, **{name: end if at[name] is None else at[name] for name in at}
+            )
         return m.GroupState(
+            event=event,
             state=group.state.name,
             members=len(group.members),
             partitions=[

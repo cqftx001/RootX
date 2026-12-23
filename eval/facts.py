@@ -12,6 +12,7 @@ from rootcause.contracts.incident import Incident
 from rootcause.tools import models as m
 
 GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
+FOLLOW_GROUP = "streamhub-feed-follow"
 LIKE_GROUP = "streamhub-like-write-behind"
 LATE = timedelta(seconds=10)  # for a like, as the lab has it
 FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
@@ -40,8 +41,11 @@ class Facts:
 
     def of(self, tool: str, **args: object) -> list[Any]:
         """States, as seen during the incident. What was true before it does not explain it."""
+        return [data for data, _ in self.seen(tool, **args)]
+
+    def seen(self, tool: str, **args: object) -> list[tuple[Any, datetime]]:
         return [
-            f.data
+            (f.data, f.observed_at)
             for f in self._facts
             if f.tool == tool
             and f.observed_at >= self._incident.window.start
@@ -143,6 +147,14 @@ class Facts:
     def author_id(self) -> str:
         return self._incident.subject.author_id
 
+    @property
+    def video_id(self) -> str:
+        return self._incident.subject.video_id
+
+    @property
+    def viewer_id(self) -> str:
+        return self._incident.subject.viewer_id
+
     def about_complaint(self, tool: str) -> list[Any]:
         return [data for data, _ in self.complaint_seen(tool)]
 
@@ -190,12 +202,71 @@ def _page_avoids_index(f: Facts) -> bool:
     return bool(plans) and all(access.key != "idx_followers" for access in plans)
 
 
-def _group_is_empty(group: str) -> Check:
-    return lambda f: any(d.members == 0 for d in f.of("kafka_group_describe", group=group))
+def _group_has_members(f: Facts) -> bool:
+    return any(d.members for d in f.of("kafka_group_describe", group=GROUP))
 
 
-def _group_has_members(group: str) -> Check:
-    return lambda f: any(d.members for d in f.of("kafka_group_describe", group=group))
+def _video_waits(f: Facts) -> bool:
+    """A long queue alone does not show that this video is in it."""
+    states = _about_the_video(f)
+    return bool(states) and all(_in_queue(d) for d in states)
+
+
+def _video_waits_for_nobody(f: Facts) -> bool:
+    return _video_waits(f) and any(d.members == 0 for d in _about_the_video(f))
+
+
+def _about_the_video(f: Facts) -> list[Any]:
+    videos = f.about_complaint("get_video_state")
+    if any(video.dispatch_pending or not _is_visible(f, video) for video in videos):
+        return []
+    times = {video.published_at for video in videos if video.published_at}
+    return [
+        d for at in times for d in f.of("kafka_group_describe", group=GROUP, video_id=f.video_id, since=at)
+    ]
+
+
+def _follow_is_through(f: Facts) -> bool:
+    """It was sent, is not in the queue, the set still lacks the author after that, and the follow still holds
+    after that."""
+    follows = f.about_complaint("check_follow_relation")
+    if not follows or any(not d.following or d.events_unsent != 0 for d in follows):
+        return False
+    pair = {"viewer_id": f.viewer_id, "author_id": f.author_id}
+    states = [
+        seen
+        for follow in follows
+        for seen in f.seen("kafka_group_describe", group=FOLLOW_GROUP, since=follow.since, **pair)
+    ]
+    if not states or not all(_out_of_queue(d) for d, _ in states):
+        return False
+    sets = f.complaint_seen("check_pull_follow")
+    if not sets:
+        return False
+    last, read_at = max(sets, key=lambda seen: seen[1])
+    holds_at = max(at for _, at in f.complaint_seen("check_follow_relation"))
+    return not last.present and min(at for _, at in states) <= read_at <= holds_at
+
+
+def _where(d: Any) -> tuple[int, int, int, int] | None:
+    """The offset the group reads next, the span the event was sent in, and the end of the log. None: old
+    messages have expired, and the event may be one of them."""
+    p = next(p for p in d.partitions if p.partition == d.event.partition)
+    if p.start and p.start == d.event.first:
+        return None
+    return max(p.start, p.committed or 0), d.event.first, d.event.later, p.end
+
+
+def _in_queue(d: Any) -> bool:
+    where = _where(d)
+    return where is not None and where[0] <= where[1] < where[2]
+
+
+def _out_of_queue(d: Any) -> bool:
+    if (where := _where(d)) is None:
+        return False
+    reads, first, later, end = where
+    return reads >= end or first < later <= reads
 
 
 def _ends_at_zero(metric: str, target: str) -> Check:
@@ -231,10 +302,11 @@ def _mode_is_pull(f: Facts) -> bool:
 
 def _video_is_out(f: Facts) -> bool:
     """And the page asked for would show it. An outbox keeps the entry of a deleted video for a while."""
-    return f.asks_for_newest and any(
-        d.exists and d.status == "PUBLISHED" and d.deleted_at is None and d.author_id == f.author_id
-        for d in f.about_complaint("get_video_state")
-    )
+    return f.asks_for_newest and any(_is_visible(f, d) for d in f.about_complaint("get_video_state"))
+
+
+def _is_visible(f: Facts, d: Any) -> bool:
+    return d.exists and d.status == "PUBLISHED" and d.deleted_at is None and d.author_id == f.author_id
 
 
 def _shows(tool: str, field: str, value: bool = True) -> Check:
@@ -251,25 +323,23 @@ class Rules:
 
 
 _GROWTH = "mysql_top_digests"
+_WAITING_VIDEO: dict[str, Check] = {"kafka_group_describe": _video_waits}
 RULES: dict[str, Rules] = {
     "mysql.missing_index": Rules(
         accepted=(
-            {"mysql_table_indexes": _index_is_gone, "mysql_explain": _page_avoids_index},
-            {"mysql_table_indexes": _index_is_gone, _GROWTH: lambda f: _at_least(f.page_growth(), 10)},
+            {"mysql_table_indexes": _index_is_gone, "mysql_explain": _page_avoids_index} | _WAITING_VIDEO,
+            {"mysql_table_indexes": _index_is_gone, _GROWTH: lambda f: _at_least(f.page_growth(), 10)}
+            | _WAITING_VIDEO,
         ),
         excludes=(
-            {"kafka_group_describe": _group_has_members(GROUP)},
+            {"kafka_group_describe": _group_has_members},
             {"prom_query_range:consume_rate": _consumes_less},
         ),
     ),
     "kafka.consumer_down": Rules(
         accepted=(
             {
-                "kafka_group_describe": _group_is_empty(GROUP),
-                "prom_query_range:service_up": _ends_at_zero("service_up", WORKER),
-            },
-            {
-                "prom_query_range:group_members": _ends_at_zero("group_members", GROUP),
+                "kafka_group_describe": _video_waits_for_nobody,
                 "prom_query_range:service_up": _ends_at_zero("service_up", WORKER),
             },
         ),
@@ -281,12 +351,13 @@ RULES: dict[str, Rules] = {
                 "prom_query_range:produce_rate": lambda f: _at_least(f.ratio("produce_rate", TOPIC), 2),
                 "prom_query_range:consume_rate": lambda f: _at_least(f.ratio("consume_rate", GROUP), 1),
                 "prom_query_range:group_lag": _lag_grows,
-            },
+            }
+            | _WAITING_VIDEO,
         ),
         excludes=(
             {"mysql_table_indexes": _no_index_is_gone},
             {_GROWTH: lambda f: _below(f.page_growth(), 2)},
-            {"kafka_group_describe": _group_has_members(GROUP)},
+            {"kafka_group_describe": _group_has_members},
         ),
     ),
     # The author's video waits in the outbox, and the fan's set does not lead there.
@@ -299,6 +370,7 @@ RULES: dict[str, Rules] = {
                 "check_inbox_membership": _shows("check_inbox_membership", "present", False),
                 "get_video_state": _video_is_out,
                 "check_outbox_membership": _shows("check_outbox_membership", "present"),
+                "kafka_group_describe": _follow_is_through,
             },
         ),
     ),
@@ -336,7 +408,16 @@ def _likes_agree(f: Facts) -> bool:
 
 
 def _none_waits_to_be_sent(f: Facts) -> bool:
-    return any(d.pending == 0 for d in f.about_complaint("get_compensation_status"))
+    """An earlier like that was withdrawn since does not count as none: how the latest fared is not known."""
+    return any(d.viewer_waits is False for d in f.about_complaint("get_compensation_status"))
+
+
+def _waiting_since(f: Facts, d: Any) -> datetime | None:
+    """Unless MySQL knows of a later change by this user: then what waits was withdrawn in between."""
+    stored = [s.viewer_stored_at for s in f.about_complaint("get_like_consistency")]
+    if d.viewer_since and any(at and at >= d.viewer_since for at in stored):
+        return None
+    return d.viewer_since
 
 
 def _waits_to_be_sent(late: bool) -> Check:
@@ -344,8 +425,8 @@ def _waits_to_be_sent(late: bool) -> Check:
 
     def check(f: Facts) -> bool:
         seen = f.complaint_seen("get_compensation_status")
-        ages = [at - d.oldest_at if d.pending and d.oldest_at else timedelta(0) for d, at in seen]
-        return any((age >= LATE) is late for age in ages)
+        since = [(at, _waiting_since(f, d)) for d, at in seen if d.viewer_waits is not None]
+        return any((at - oldest >= LATE if oldest else False) is late for at, oldest in since)
 
     return check
 

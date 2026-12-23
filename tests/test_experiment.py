@@ -601,8 +601,12 @@ def test_a_like_is_looked_up_by_its_user_too(monkeypatch: pytest.MonkeyPatch) ->
         return now
 
     monkeypatch.setattr(run, "_cut", cut)
-    run._cut_traffic(None, SimpleNamespace(publications=[theirs, asked]))
-    assert run.recording["unseen_at_cutoff"]
+    monkeypatch.setattr(experiment.snapshot, "load", lambda folder: None)
+    # What the recording saw arrive has arrived, even if the load generator had not looked again by then.
+    for recorded in (False, True):
+        monkeypatch.setattr(experiment, "arrived", lambda _, recorded=recorded: recorded)
+        run._cut_traffic(None, SimpleNamespace(publications=[theirs, asked]))
+        assert run.recording["unseen_at_cutoff"] is not recorded
 
 
 def test_a_quarantined_lab_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

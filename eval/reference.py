@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
-from eval.facts import FOLLOWER_PAGE, GROUP, LIKE_GROUP, PATHS, TOPIC, WORKER
+from eval.facts import FOLLOW_GROUP, FOLLOWER_PAGE, GROUP, LIKE_GROUP, PATHS, TOPIC, WORKER
 from eval.oracle import Submission, cited, judge, supported
 from eval.runner import Strategy, run
 from eval.samples import Sample
@@ -94,7 +94,7 @@ def _fault(
 
 def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCauseReport:
     work = _Work(incident, box)
-    work.ask("group", "kafka_group_describe", group=GROUP)
+    _queue(work)
     work.rate("consumed", "consume_rate", GROUP)
     work.ask("indexes", "mysql_table_indexes", table="user_follow")
     for found in work.both("statements", "mysql_top_digests", limit=20):
@@ -106,7 +106,7 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
         work,
         "mysql.missing_index",
         "user_follow.idx_followers",
-        work.cite("indexes", "statements", "plan"),
+        work.cite("published", "group", "indexes", "statements", "plan"),
         sample.case.top_confidence,
         ruled_out=rejected,
         unknowns=[f"{source} is not available" for source in sample.case.hidden],
@@ -146,14 +146,16 @@ def _undecidable(incident: Incident, box: Toolbox, sample: Sample) -> RootCauseR
 
 def _index_and_worker(incident: Incident, box: Toolbox) -> RootCauseReport:
     work = _Work(incident, box)
-    work.ask("group", "kafka_group_describe", group=GROUP)
+    _queue(work)
     during = {"window": _json(incident.window), "step_seconds": METRIC_GRID}
     work.ask("up", "prom_query_range", metric="service_up", target=WORKER, **during)
     work.ask("indexes", "mysql_table_indexes", table="user_follow")
     work.both("statements", "mysql_top_digests", limit=20)
     parts = {
-        ("kafka.consumer_down", WORKER): work.cite("group", "up"),
-        ("mysql.missing_index", "user_follow.idx_followers"): work.cite("indexes", "statements"),
+        ("kafka.consumer_down", WORKER): work.cite("published", "group", "up"),
+        ("mysql.missing_index", "user_follow.idx_followers"): work.cite(
+            "published", "group", "indexes", "statements"
+        ),
     }
     claims = [
         {"type": kind, "target": target, "confidence": "high", "explanation": "reference"}
@@ -163,9 +165,16 @@ def _index_and_worker(incident: Incident, box: Toolbox) -> RootCauseReport:
     return _report(work, list(work.ids.values()), verdict="fault", root_causes=claims)
 
 
+def _queue(work: _Work) -> None:
+    """The group, and where the video of the complaint is in its queue."""
+    video = work.incident.subject.video_id
+    published = work.ask("published", "get_video_state", video_id=video).published_at
+    work.ask("group", "kafka_group_describe", group=GROUP, video_id=video, since=published.isoformat())
+
+
 def _worker_down(incident: Incident, box: Toolbox) -> RootCauseReport:
     work = _Work(incident, box)
-    work.ask("group", "kafka_group_describe", group=GROUP)
+    _queue(work)
     work.rate("up", "service_up", WORKER)
     work.rate("produced", "produce_rate", TOPIC)
     return _fault(work, "kafka.consumer_down", WORKER, list(work.ids.values()))
@@ -176,7 +185,7 @@ def _surge(incident: Incident, box: Toolbox) -> RootCauseReport:
     work.rate("produced", "produce_rate", TOPIC)
     work.rate("consumed", "consume_rate", GROUP)
     work.rate("lag", "group_lag", GROUP)
-    work.ask("group", "kafka_group_describe", group=GROUP)
+    _queue(work)
     work.ask("indexes", "mysql_table_indexes", table="user_follow")
     work.both("statements", "mysql_top_digests", limit=20)
     return _fault(work, "traffic.surge", TOPIC, list(work.ids.values()))
@@ -199,8 +208,20 @@ def _normal(incident: Incident, box: Toolbox) -> RootCauseReport:
 
 def _relation_gap(incident: Incident, box: Toolbox) -> RootCauseReport:
     work = _pull_path(incident, box)
+    _follow_seen(work)
     _seen_by_nobody(work)
     return _fault(work, "feed.pull_relation_gap", "pull_follow", list(work.ids.values()))
+
+
+def _follow_seen(work: _Work) -> None:
+    subject = work.incident.subject
+    follow = work.ask(
+        "follows", "check_follow_relation", viewer_id=subject.viewer_id, author_id=subject.author_id
+    )
+    if follow and follow.since:
+        about = {"viewer_id": subject.viewer_id, "author_id": subject.author_id}
+        about |= {"since": follow.since.isoformat()}
+        work.ask("followed", "kafka_group_describe", group=FOLLOW_GROUP, **about)
 
 
 def _about_likes(incident: Incident) -> bool:
@@ -210,7 +231,7 @@ def _about_likes(incident: Incident) -> bool:
 def _like_path(incident: Incident, box: Toolbox) -> _Work:
     work, subject = _Work(incident, box), incident.subject
     work.ask("likes", "get_like_consistency", video_id=subject.video_id, viewer_id=subject.viewer_id)
-    work.ask("waiting", "get_compensation_status", video_id=subject.video_id)
+    work.ask("waiting", "get_compensation_status", video_id=subject.video_id, viewer_id=subject.viewer_id)
     work.ask("group", "kafka_group_describe", group=LIKE_GROUP)
     work.ask("video", "get_video_state", video_id=subject.video_id)
     during = {"window": _json(incident.window), "step_seconds": METRIC_GRID}
@@ -249,11 +270,12 @@ def look_at_everything(incident: Incident, box: Toolbox) -> RootCauseReport:
         )
     work = _pull_path(incident, box)
     _seen_by_nobody(work)
+    _follow_seen(work)
     work.rate("produced", "produce_rate", TOPIC)
     work.rate("up", "service_up", WORKER)
     for metric in ("consume_rate", "group_lag", "group_members"):
         work.rate(metric, metric, GROUP)
-    work.ask("group", "kafka_group_describe", group=GROUP)
+    _queue(work)
     work.ask("indexes", "mysql_table_indexes", table="user_follow")
     page = None
     for found in work.both("statements", "mysql_top_digests", limit=20):

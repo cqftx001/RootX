@@ -8,12 +8,17 @@ from typing import Any
 
 from eval.cases import CASES, Case
 from lab.experiment import Params, truth_dir
-from lab.recorder import metrics_end, snapshot_dir
+from lab.recorder import QUESTIONS, arrived, metrics_end, snapshot_dir
 from rootcause.contracts.base import TimeWindow
 from rootcause.tools import snapshot
 from rootcause.tools.snapshot import Snapshot
 
 JUDGED = ("fault", "normal")  # the verdicts the oracle has rules for
+
+
+# What the recorder asks since T1.1 makes no difference here: nobody needs Kafka to see that a PULL video is
+# where it belongs, and without MySQL nobody knows what to ask Kafka for.
+ANSWERED = ("N01", "S8b")
 
 
 class TooEarly(Exception):
@@ -51,14 +56,20 @@ def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
         and truth["expected_verdict_at_cutoff"] in JUDGED
         # Older recordings of it name an early moment at which the like was already stored.
         and (case.scenario != "like_window" or "stored_by" in truth["recording"]["first_look"])
+        and (case.kind in ANSWERED or truth["recording"].get("questions", 1) >= QUESTIONS)
     ]
     if not usable:
         return f"{len(runs)} runs, none usable: {', '.join(t['reason'] for t in runs)}" if runs else "not run"
-    first = min(usable, key=lambda truth: truth["recording"]["as_of"])  # never the best one
-    try:
-        return pair(case, first, snapshot.load(snapshot_dir() / first["incident_id"]))
-    except TooEarly as error:
-        return str(error)
+    for truth in sorted(usable, key=lambda truth: truth["recording"]["as_of"]):  # the first, never the best
+        recorded = snapshot.load(snapshot_dir() / truth["incident_id"])
+        # Older truths call a complaint justified although it was settled just before the recording ended.
+        if truth["expected_verdict_at_cutoff"] == "fault" and arrived(recorded):
+            continue
+        try:
+            return pair(case, truth, recorded)
+        except TooEarly as error:
+            return str(error)
+    return f"{len(runs)} runs, none usable: what was missing had arrived by the cutoff"
 
 
 def pair(case: Case, truth: dict[str, Any], recorded: Snapshot) -> Sample:
