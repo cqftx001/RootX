@@ -210,7 +210,7 @@ def test_only_what_lasts_is_a_fault(make_like: Make, replaced: list[Any], verdic
 
 
 def test_the_likes_of_others_that_wait_say_nothing_about_this_one(make_like: Make) -> None:
-    others = waiting(5, own=0)
+    others = waiting(5, own=False)
     assert solve(make_like("like_dispatch_pending", others)).verdict == "observing"  # it may be on its way
     [claim] = solve(make_like("like_worker_down", others)).root_causes
     assert (claim.type, claim.confidence) == (WORKER_DOWN, "high")

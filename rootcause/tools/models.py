@@ -68,7 +68,9 @@ class CompensationArgs(ContractModel):
 
 # What StreamHub keys the events of a topic by, for the consumer groups where one event can be looked for.
 EVENT_KEYS = {"streamhub-feed-fanout": "video_id", "streamhub-feed-follow": "viewer_id"}
-EVENT_SPAN = timedelta(seconds=20)  # an event is sent within this time after what it tells about
+# An event is in Kafka within this time after what it tells about. If the first attempt fails, StreamHub looks
+# for unsent publications every 30 seconds and waits 15 for an answer.
+EVENT_SPAN = timedelta(seconds=60)
 
 
 class GroupArgs(ContractModel):
@@ -167,7 +169,7 @@ class FollowRelation(ContractModel):
 
     following: bool
     since: UtcDatetime | None = None
-    # Follows and unfollows of this viewer, of any author, that StreamHub has not sent to Kafka yet.
+    # Follows and unfollows of this pair that StreamHub has not sent to Kafka yet.
     events_unsent: int | None = None
 
 
@@ -216,9 +218,10 @@ class CompensationStatus(ContractModel):
     pending: int
     oldest_at: UtcDatetime | None = None  # when the oldest of them was given
     next_attempt_at: UtcDatetime | None = None
-    # Likes, not withdrawals, of the user asked about. None: nobody asked.
-    viewer_pending: int | None = None
-    viewer_oldest_at: UtcDatetime | None = None
+    # Of the user asked about: whether the latest of their changes in the table is a like, and when they gave
+    # it. An earlier one was withdrawn since. None: nobody asked.
+    viewer_waits: bool | None = None
+    viewer_since: UtcDatetime | None = None
 
 
 class PartitionOffset(ContractModel):
@@ -253,15 +256,18 @@ class GroupState(ContractModel):
 
     @property
     def event_waits(self) -> bool | None:
-        """Whether the group still has the event before it. False: it is past it, whatever came of it. None:
-        nobody asked, or it cannot be told. The group commits after each batch, so it may be further."""
+        """Whether the group still has the event before it. False: nothing that could be the event is left in
+        the queue, whatever came of it. None: nobody asked, or it cannot be told. The group commits after each
+        batch, so it may be further than it says."""
         if self.event is None:
             return None
         [partition] = [p for p in self.partitions if p.partition == self.event.partition]
-        sent = self.event.first < self.event.later  # otherwise not in the usual time, or it has expired
-        if sent and partition.position <= self.event.first:
+        first, later = self.event.first, self.event.later
+        if 0 < partition.start == first:  # what was older has expired, and that may include the event
+            return None
+        if first < later and partition.position <= first:
             return True
-        if partition.lag == 0 or (sent and partition.position >= self.event.later):
+        if partition.lag == 0 or (first < later and partition.position >= later):
             return False
         return None
 

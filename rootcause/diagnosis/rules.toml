@@ -23,7 +23,7 @@ similar = 2.0           # below that, the page costs what it always did
 # Tried in this order. The first one that fits names the only cause that is examined.
 # A step without checks needs nothing but the state of the video, its author and the viewer.
 [[feed_missing.steps]]
-when = ["waits_in_outbox", "pull_entry_missing", "follow_settled", "follow_consumed"]
+when = ["waits_in_outbox", "pull_entry_missing", "follow_settled", "follow_not_held_up"]
 cause = "feed.pull_relation_gap"
 
 [[feed_missing.steps]]
@@ -73,7 +73,7 @@ refuted_by = ["not arrivals_rose", "consumption_fell", "consumer_gone", "waits_i
 type = "feed.pull_relation_gap"
 target = "pull_follow"
 title = "粉丝仍关注 PULL 作者，但拉取集合里缺少这个作者"
-needs = ["entitled", "asked_for_newest", "author_pulls", "in_outbox", "pull_entry_missing", "not_in_inbox", "follow_settled", "follow_consumed"]
+needs = ["entitled", "asked_for_newest", "author_pulls", "in_outbox", "pull_entry_missing", "not_in_inbox", "follow_settled", "follow_not_held_up"]
 refuted_by = ["not author_pulls", "not pull_entry_missing", "not not_in_inbox"]
 
 # ---- a like is missing from the user's list ----

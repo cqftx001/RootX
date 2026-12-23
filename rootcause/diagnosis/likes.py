@@ -82,15 +82,22 @@ def agrees(case: Casebook) -> Fact:
 
 
 def _waiting(case: Casebook) -> tuple[Reading | None, int, datetime | None]:
-    """How many likes wait, and since when: those of the user who complains, or without one, of anybody.
+    """How many likes wait, and since when: that of the user who complains, or without one, those of anybody.
     Somebody else's say nothing about theirs."""
     s = case.incident.subject
-    found = case.look("get_compensation_status", video_id=s.video_id, viewer_id=s.viewer_id)
+    found, likes = (
+        case.look("get_compensation_status", video_id=s.video_id, viewer_id=s.viewer_id),
+        _likes(case),
+    )
     if found is None:
         return None, 0, None
     d = found.data
-    own = s.viewer_id is not None
-    return (found, d.viewer_pending, d.viewer_oldest_at) if own else (found, d.pending, d.oldest_at)
+    if s.viewer_id is None:
+        return found, d.pending, d.oldest_at
+    stored = likes.data.viewer_stored_at if likes else None
+    if d.viewer_waits and stored and d.viewer_since and d.viewer_since <= stored:  # withdrawn since
+        return found, 0, None
+    return found, int(d.viewer_waits), d.viewer_since
 
 
 def none_waiting(case: Casebook) -> Fact:

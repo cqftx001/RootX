@@ -325,7 +325,7 @@ def test_without_the_database_the_true_cause_stays_a_candidate(make: Make) -> No
     assert judge(sample, result).passed and result.report.verdict == "unknown"
 
 
-@pytest.mark.parametrize("budget", [None, Budget(calls=7, heavy_calls=0, tokens=0, wall_ms=9000)])
+@pytest.mark.parametrize("budget", [None, Budget(calls=8, heavy_calls=0, tokens=0, wall_ms=9000)])
 def test_a_lost_pull_relation_needs_no_look_at_the_fan_out(make: Make, budget: Budget | None) -> None:
     sample = make("pull_relation_gap", **({"budget": budget} if budget else {}))
     result = run(lambda incident, box: diagnose(incident, box), sample)

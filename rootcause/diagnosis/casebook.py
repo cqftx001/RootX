@@ -48,6 +48,14 @@ class Casebook:
             self.down[source] = reading
         return reading
 
+    def renew(self, tool: str, **args: object) -> Reading:
+        """Asks once more, because something else had to be known before the answer means anything."""
+        parsed = _parse(tool, args)
+        old = self._find(tool, parsed) if parsed else None
+        if old:
+            self.readings.remove(old)
+        return self.ask(tool, **args)
+
     def look(self, tool: str, **args: object) -> Reading | None:
         """An answer that is already there. Costs nothing."""
         parsed = _parse(tool, args)

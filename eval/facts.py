@@ -199,38 +199,59 @@ def _page_avoids_index(f: Facts) -> bool:
     return bool(plans) and all(access.key != "idx_followers" for access in plans)
 
 
-def _video_waits_for(members: bool) -> Check:
-    """For a group with members, or without any. A long queue alone does not show that this video is in it."""
-
-    def check(f: Facts) -> bool:
-        groups = f.of("kafka_group_describe", group=GROUP, video_id=f.video_id)
-        return any(bool(d.members) is members and _before(d) for d in groups)
-
-    return check
+def _group_has_members(f: Facts) -> bool:
+    return any(d.members for d in f.of("kafka_group_describe", group=GROUP))
 
 
-def _follow_is_consumed(f: Facts) -> bool:
-    groups = f.of("kafka_group_describe", group=FOLLOW_GROUP, viewer_id=f.viewer_id)
-    return any(_after(d) for d in groups)
+def _video_waits(f: Facts) -> bool:
+    """A long queue alone does not show that this video is in it."""
+    states = _about_the_video(f)
+    return bool(states) and all(_in_queue(d) for d in states)
+
+
+def _video_waits_for_nobody(f: Facts) -> bool:
+    return _video_waits(f) and any(d.members == 0 for d in _about_the_video(f))
+
+
+def _about_the_video(f: Facts) -> list[Any]:
+    times = {video.published_at for video in f.about_complaint("get_video_state")}
+    return [
+        d
+        for at in times
+        if at
+        for d in f.of("kafka_group_describe", group=GROUP, video_id=f.video_id, since=at)
+    ]
+
+
+def _follow_is_through(f: Facts) -> bool:
+    """It was sent, and is not in the queue."""
+    follows = f.about_complaint("check_follow_relation")
+    if not follows or any(not d.following or d.events_unsent != 0 for d in follows):
+        return False
+    states = [
+        d
+        for follow in follows
+        for d in f.of("kafka_group_describe", group=FOLLOW_GROUP, viewer_id=f.viewer_id, since=follow.since)
+    ]
+    return bool(states) and all(_out_of_queue(d) for d in states)
 
 
 def _where(d: Any) -> tuple[int, int, int, int] | None:
-    """The offset the group reads next, the span the event was sent in, and the end of the log."""
-    if d.event is None:
-        return None
+    """The offset the group reads next, the span the event was sent in, and the end of the log. None: old
+    messages have expired, and the event may be one of them."""
     p = next(p for p in d.partitions if p.partition == d.event.partition)
+    if p.start and p.start == d.event.first:
+        return None
     return max(p.start, p.committed or 0), d.event.first, d.event.later, p.end
 
 
-def _before(d: Any) -> bool:
-    if not (where := _where(d)):
-        return False
-    reads, first, later, _ = where
-    return reads <= first < later
+def _in_queue(d: Any) -> bool:
+    where = _where(d)
+    return where is not None and where[0] <= where[1] < where[2]
 
 
-def _after(d: Any) -> bool:
-    if not (where := _where(d)):
+def _out_of_queue(d: Any) -> bool:
+    if (where := _where(d)) is None:
         return False
     reads, first, later, end = where
     return reads >= end or first < later <= reads
@@ -289,21 +310,23 @@ class Rules:
 
 
 _GROWTH = "mysql_top_digests"
+_WAITING_VIDEO: dict[str, Check] = {"kafka_group_describe": _video_waits}
 RULES: dict[str, Rules] = {
     "mysql.missing_index": Rules(
         accepted=(
-            {"mysql_table_indexes": _index_is_gone, "mysql_explain": _page_avoids_index},
-            {"mysql_table_indexes": _index_is_gone, _GROWTH: lambda f: _at_least(f.page_growth(), 10)},
+            {"mysql_table_indexes": _index_is_gone, "mysql_explain": _page_avoids_index} | _WAITING_VIDEO,
+            {"mysql_table_indexes": _index_is_gone, _GROWTH: lambda f: _at_least(f.page_growth(), 10)}
+            | _WAITING_VIDEO,
         ),
         excludes=(
-            {"kafka_group_describe": _video_waits_for(members=True)},
+            {"kafka_group_describe": _group_has_members},
             {"prom_query_range:consume_rate": _consumes_less},
         ),
     ),
     "kafka.consumer_down": Rules(
         accepted=(
             {
-                "kafka_group_describe": _video_waits_for(members=False),
+                "kafka_group_describe": _video_waits_for_nobody,
                 "prom_query_range:service_up": _ends_at_zero("service_up", WORKER),
             },
         ),
@@ -315,12 +338,13 @@ RULES: dict[str, Rules] = {
                 "prom_query_range:produce_rate": lambda f: _at_least(f.ratio("produce_rate", TOPIC), 2),
                 "prom_query_range:consume_rate": lambda f: _at_least(f.ratio("consume_rate", GROUP), 1),
                 "prom_query_range:group_lag": _lag_grows,
-            },
+            }
+            | _WAITING_VIDEO,
         ),
         excludes=(
             {"mysql_table_indexes": _no_index_is_gone},
             {_GROWTH: lambda f: _below(f.page_growth(), 2)},
-            {"kafka_group_describe": _video_waits_for(members=True)},
+            {"kafka_group_describe": _group_has_members},
         ),
     ),
     # The author's video waits in the outbox, and the fan's set does not lead there.
@@ -333,7 +357,7 @@ RULES: dict[str, Rules] = {
                 "check_inbox_membership": _shows("check_inbox_membership", "present", False),
                 "get_video_state": _video_is_out,
                 "check_outbox_membership": _shows("check_outbox_membership", "present"),
-                "kafka_group_describe": _follow_is_consumed,
+                "kafka_group_describe": _follow_is_through,
             },
         ),
     ),
@@ -371,7 +395,7 @@ def _likes_agree(f: Facts) -> bool:
 
 
 def _none_waits_to_be_sent(f: Facts) -> bool:
-    return any(d.viewer_pending == 0 for d in f.about_complaint("get_compensation_status"))
+    return any(d.viewer_waits is False for d in f.about_complaint("get_compensation_status"))
 
 
 def _waits_to_be_sent(late: bool) -> Check:
@@ -379,7 +403,7 @@ def _waits_to_be_sent(late: bool) -> Check:
 
     def check(f: Facts) -> bool:
         seen = f.complaint_seen("get_compensation_status")
-        since = [(at, d.viewer_oldest_at) for d, at in seen if d.viewer_pending is not None]
+        since = [(at, d.viewer_since) for d, at in seen if d.viewer_waits is not None]
         return any((at - oldest >= LATE if oldest else False) is late for at, oldest in since)
 
     return check

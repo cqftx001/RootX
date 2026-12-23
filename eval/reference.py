@@ -106,7 +106,7 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
         work,
         "mysql.missing_index",
         "user_follow.idx_followers",
-        work.cite("indexes", "statements", "plan"),
+        work.cite("published", "group", "indexes", "statements", "plan"),
         sample.case.top_confidence,
         ruled_out=rejected,
         unknowns=[f"{source} is not available" for source in sample.case.hidden],
@@ -152,8 +152,10 @@ def _index_and_worker(incident: Incident, box: Toolbox) -> RootCauseReport:
     work.ask("indexes", "mysql_table_indexes", table="user_follow")
     work.both("statements", "mysql_top_digests", limit=20)
     parts = {
-        ("kafka.consumer_down", WORKER): work.cite("group", "up"),
-        ("mysql.missing_index", "user_follow.idx_followers"): work.cite("indexes", "statements"),
+        ("kafka.consumer_down", WORKER): work.cite("published", "group", "up"),
+        ("mysql.missing_index", "user_follow.idx_followers"): work.cite(
+            "published", "group", "indexes", "statements"
+        ),
     }
     claims = [
         {"type": kind, "target": target, "confidence": "high", "explanation": "reference"}

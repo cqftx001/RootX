@@ -171,15 +171,20 @@ class Recorder:
             else:
                 calls = [call for call in calls if call[0] != tool]
         for subject in self.watched:
-            calls += [call for call in self._about(subject) if call not in calls]
+            calls += [call for call in questions(subject, self._path) if call not in calls]
         jobs = [self._pool.submit(self._read, *call) for call in calls]
         jobs += [self._pool.submit(self._read_series, *series, metrics_until) for series in SERIES]
         for job in jobs:
             job.result()
+        # Where an event is can only be asked once the time of it is known, so with what was just read.
+        for job in [self._pool.submit(self._read, *call) for call in self._events()]:
+            job.result()
 
-    def _about(self, subject: Subject) -> list[Call]:
-        own = questions(subject, self._path)
-        return own if self._path == "likes" else own + event_questions(subject, list(self.readings))
+    def _events(self) -> list[Call]:
+        if self._path == "likes":
+            return []
+        calls = [call for subject in self.watched for call in event_questions(subject, self.readings)]
+        return [call for i, call in enumerate(calls) if call not in calls[:i]]
 
     def _read(self, tool: str, args: dict[str, Any]) -> SnapshotReading:
         parsed = TOOLS[tool].args.model_validate(args)
@@ -263,14 +268,8 @@ class Recorder:
             video_ids={complaint.video_id},
         )
         # Whatever else was watched is nobody's business, and out of scope anyway.
-        own = [(tool, _dumped(tool, args)) for tool, args in self._about(complaint)]
-        personal = {tool for tool, _ in questions(complaint, self._path)}
-
-        def foreign(r: SnapshotReading) -> bool:
-            about_one = r.tool in personal or bool(r.args.get("since"))
-            return about_one and (r.tool, r.args) not in own
-
-        kept = [r for r in self.readings if not foreign(r)]
+        ids = complaint.model_dump()
+        kept = [r for r in self.readings if all(r.args.get(name) in (None, own) for name, own in ids.items())]
         sampling = {
             tool: SamplingCost(
                 period_seconds=PERIODS.get(tool, TICK),
@@ -290,10 +289,6 @@ class Recorder:
             streamhub_commit=INVENTORY.commit,
             sampling=sampling,
         )
-
-
-def _dumped(tool: str, args: dict[str, Any]) -> dict[str, Any]:
-    return TOOLS[tool].args.model_validate(args).model_dump(mode="json")
 
 
 # ---- is the recording of any use? ----

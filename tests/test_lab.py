@@ -107,6 +107,7 @@ def mysql() -> Iterator[pymysql.cursors.Cursor]:
         "SELECT query_sample_text FROM performance_schema.events_statements_summary_by_digest",
         "SELECT * FROM auth_account",
         "SELECT event_id FROM interaction_like_compensation",
+        "SELECT payload FROM user_event_outbox",
         "DELETE FROM interaction_like_record",
     ],
 )
@@ -499,8 +500,8 @@ def test_a_like_that_kafka_refuses_waits_and_arrives_later() -> None:
         assert (seen.cached, seen.stored_in_loaded, seen.counter) == (2, 1, 1)
         assert seen.viewer_cached and not seen.viewer_stored
         assert pending.pending == 1 and pending.oldest_at <= datetime.now(UTC)
-        assert pending.viewer_pending == 1 and pending.viewer_oldest_at == pending.oldest_at
-        assert waiting(early).pending == 1 and waiting(early).viewer_pending == 0
+        assert pending.viewer_waits and pending.viewer_since == pending.oldest_at
+        assert waiting(early).pending == 1 and waiting(early).viewer_waits is False
         group = data(box.call("kafka_group_describe", {"group": LIKE_GROUP}))
         assert group.members and group.lag == 0
     finally:

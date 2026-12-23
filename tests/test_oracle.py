@@ -167,16 +167,27 @@ def named(submission: Submission, tool: str, **args: Any) -> str:
     return found.evidence_id
 
 
+def queue(submission: Submission) -> tuple[str, str]:
+    """That the video of the complaint waits in the queue."""
+    return named(submission, "get_video_state"), named(submission, "kafka_group_describe")
+
+
 def test_a_missing_index_alone_confirms_nothing(make: Make) -> None:
     sample = make("missing_index")
     good = solved(sample)
-    index = named(good, "mysql_table_indexes")
-    assert judge(sample, with_claim(good, index)).failures == ("insufficient_evidence:mysql.missing_index",)
-    assert judge(sample, with_claim(good, index, named(good, "mysql_explain"))).correct
+    lacking = ("insufficient_evidence:mysql.missing_index",)
+    index, slow_plan = named(good, "mysql_table_indexes"), named(good, "mysql_explain")
+    assert judge(sample, with_claim(good, index, *queue(good))).failures == lacking
+    assert (
+        judge(sample, with_claim(good, index, slow_plan)).failures == lacking
+    )  # is the video held up by it?
+    assert judge(sample, with_claim(good, index, slow_plan, *queue(good))).correct
     slow = sorted((e for e in good.evidence if e.kind == "slow_query"), key=lambda e: e.window.start)
     before, during = (e.evidence_id for e in slow)
-    assert judge(sample, with_claim(good, index, before, during)).correct
-    assert not judge(sample, with_claim(good, index, during)).correct  # slow, but was it ever faster?
+    assert judge(sample, with_claim(good, index, before, during, *queue(good))).correct
+    assert not judge(
+        sample, with_claim(good, index, during, *queue(good))
+    ).correct  # slow, but was it ever faster?
 
 
 def test_the_plan_of_another_statement_does_not_count(make: Make) -> None:
@@ -245,6 +256,7 @@ def test_a_claim_may_not_lean_on_unrelated_changes(make: Make, entries: str) -> 
     def strategy(incident: Incident, box: Any) -> Any:
         work = reference._Work(incident, box)
         work.ask("log", "change_log", minutes=60)
+        reference._queue(work)
         work.ask("indexes", "mysql_table_indexes", table="user_follow")
         work.ask("plan", "mysql_explain", digest_id=PAGE)
         return reference._fault(work, *INDEX, list(work.ids.values()))
@@ -291,8 +303,10 @@ def test_look_alikes_are_counted_but_not_required(make: Make) -> None:
     good = solved(sample)
     assert judge(sample, good).excluded == (3, 3)
     needed = [e.evidence_id for e in good.evidence if e.source_id == "prometheus"]
+    assert not judge(sample, with_claim(good, *needed)).correct
+    needed += queue(good)
     assert judge(sample, with_claim(good, *needed)).correct
-    assert judge(sample, with_claim(good, *needed)).excluded == (0, 3)
+    assert judge(sample, with_claim(good, *needed)).excluded == (1, 3)  # the group has a member
 
 
 def test_the_order_and_the_pieces_of_the_evidence_do_not_matter(make: Make) -> None:
@@ -300,6 +314,7 @@ def test_the_order_and_the_pieces_of_the_evidence_do_not_matter(make: Make) -> N
 
     def pieces(incident: Incident, box: Any) -> Any:
         work = reference._Work(incident, box)
+        reference._queue(work)
         work.rate("produced", "produce_rate", TOPIC)
         work.rate("consumed", "consume_rate", GROUP)
         for name, start, end in (("early", 30, 45), ("late", 40, 60)):

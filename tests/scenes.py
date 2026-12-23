@@ -173,12 +173,12 @@ def likes(stored: int = 4, viewer_stored: bool | None = False, **changes: Any) -
     return reading("get_like_consistency", {"video_id": "3", "viewer_id": "1"}, 60, data)
 
 
-def waiting(pending: int, since: float = 35, own: int | None = None) -> SnapshotReading:
-    """``own``: of the viewer. Unless told otherwise, theirs is the oldest."""
-    own = min(pending, 1) if own is None else own
+def waiting(pending: int, since: float = 35, own: bool = True) -> SnapshotReading:
+    """``own``: that of the viewer is among them, and the oldest."""
+    own = own and pending > 0
     oldest = at(since).isoformat()
     data = {"pending": pending, "oldest_at": oldest if pending else None}
-    data |= {"viewer_pending": own, "viewer_oldest_at": oldest if own else None}
+    data |= {"viewer_waits": own, "viewer_since": oldest if own else None}
     return reading("get_compensation_status", {"video_id": "3", "viewer_id": "1"}, 60, data)
 
 

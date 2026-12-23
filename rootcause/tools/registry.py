@@ -92,8 +92,8 @@ def _likes(a: m.LikeArgs, d: m.LikeConsistency) -> Finding:
 
 def _compensation(a: m.CompensationArgs, d: m.CompensationStatus) -> Finding:
     text = f"video {a.video_id}: {d.pending} likes wait to be sent again"
-    if d.viewer_pending is not None:
-        text += f", {d.viewer_pending} of them by user {a.viewer_id}"
+    if d.viewer_waits is not None:
+        text += f"; that of user {a.viewer_id} {'does' if d.viewer_waits else 'does not'}"
     return Finding(f"like_compensation:{a.video_id}", text, _known(**dict(d)))
 
 
@@ -103,8 +103,8 @@ def _group(a: m.GroupArgs, d: m.GroupState) -> Finding:
         about = f"video {a.video_id}" if a.video_id else f"the follow by {a.viewer_id}"
         state = {
             True: "is still in the queue",
-            False: "has been consumed",
-            None: "may or may not be consumed",
+            False: "is not in the queue",
+            None: "may be in the queue or not",
         }
         text += f"; the event of {about} {state[d.event_waits]}"
     return Finding(

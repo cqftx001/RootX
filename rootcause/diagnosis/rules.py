@@ -12,7 +12,7 @@ from rootcause.diagnosis.verify import judge_named, verify
 STEPS = [(step, [judge_named(name, f) for name in step.when]) for step in RULES.feed_missing.steps]
 
 
-CONSUMED = "作品的分发消息已经被消费，收件箱里却没有它，原因不在分发的快慢，可能是处理失败进了死信队列"
+CONSUMED = "作品的分发消息已经不在队列里，收件箱里却没有它，原因不在分发的快慢，可能是处理失败进了死信队列"
 
 
 def _longest() -> Budget:

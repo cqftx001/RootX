@@ -205,9 +205,9 @@ class _Call:
                 (args.viewer_id, args.author_id),
             ),
             (
-                f"SELECT COUNT(*) AS events FROM {SCHEMA}.user_event_outbox"
-                " WHERE topic = 'user.follow' AND partition_key = %s",
-                (args.viewer_id,),
+                "SELECT COUNT(*) AS events FROM rootcause.unsent_follows"
+                " WHERE follower_id = %s AND followee_id = %s",
+                (args.viewer_id, args.author_id),
             ),
         )
         return m.FollowRelation(
@@ -276,19 +276,26 @@ class _Call:
         )
 
     def _compensation(self, args: m.CompensationArgs) -> m.CompensationStatus:
-        own = "IF(user_id = %s AND delta = 1, occurred_at, NULL)"  # without a user no row matches
-        [row] = self._query(
-            "SELECT COUNT(*) AS pending, MIN(occurred_at) AS oldest, MIN(next_attempt_at) AS next,"
-            f" COUNT({own}) AS own, MIN({own}) AS own_oldest"
-            f" FROM {SCHEMA}.interaction_like_compensation WHERE video_id = %s",
-            (args.viewer_id, args.viewer_id, args.video_id),
+        table = f"{SCHEMA}.interaction_like_compensation"
+        [row], own = self._queries(
+            (
+                "SELECT COUNT(*) AS pending, MIN(occurred_at) AS oldest, MIN(next_attempt_at) AS next"
+                f" FROM {table} WHERE video_id = %s",
+                (args.video_id,),
+            ),
+            (
+                f"SELECT delta, occurred_at FROM {table} WHERE video_id = %s AND user_id = %s"
+                " ORDER BY occurred_at DESC LIMIT 1",
+                (args.video_id, args.viewer_id),  # without a user no row matches
+            ),
         )
+        waits = bool(own and own[0]["delta"] > 0)
         return m.CompensationStatus(
             pending=row["pending"],
             oldest_at=_utc(row["oldest"]),
             next_attempt_at=_utc(row["next"]),
-            viewer_pending=row["own"] if args.viewer_id else None,
-            viewer_oldest_at=_utc(row["own_oldest"]),
+            viewer_waits=waits if args.viewer_id else None,
+            viewer_since=_utc(own[0]["occurred_at"]) if waits else None,
         )
 
     def _top_digests(self, args: m.TopDigestsArgs) -> m.DigestList:

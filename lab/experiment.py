@@ -137,14 +137,16 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
             {
                 "mysql_table_indexes": "user_follow lacks idx_followers",
                 "mysql_explain": "the follower page does not use idx_followers",
+                "kafka_group_describe": "the video waits in the queue",
             },
             {
                 "mysql_table_indexes": "user_follow lacks idx_followers",
                 "mysql_top_digests": "the follower page examines at least ten times the rows of before",
+                "kafka_group_describe": "the video waits in the queue",
             },
         ],
         "refutes_alternatives": [
-            {"kafka_group_describe": "the fan-out group has a member, and the video waits in the queue"},
+            {"kafka_group_describe": "the fan-out group has a member"},
             {"prom_query_range:consume_rate": "above zero, and below the rate of before"},
         ],
     },
@@ -163,24 +165,25 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
                 "prom_query_range:produce_rate": "at least twice the rate of before",
                 "prom_query_range:consume_rate": "not below the rate of before",
                 "prom_query_range:group_lag": "grows",
+                "kafka_group_describe": "the video waits in the queue",
             }
         ],
         "refutes_alternatives": [
             {"mysql_table_indexes": "no index is missing"},
             {"mysql_top_digests": "the follower page examines less than twice the rows of before"},
-            {"kafka_group_describe": "the fan-out group has a member, and the video waits in the queue"},
+            {"kafka_group_describe": "the fan-out group has a member"},
         ],
     },
     "pull_relation_gap": {
         "accepted": [
             {
                 "get_fanout_mode": "PULL",
-                "check_follow_relation": "following",
+                "check_follow_relation": "following, and no event about it is unsent",
                 "check_pull_follow": "absent",
                 "check_inbox_membership": "absent",
                 "get_video_state": "published",
                 "check_outbox_membership": "present",
-                "kafka_group_describe": "the follow group is past the follow",
+                "kafka_group_describe": "the follow does not wait in the queue",
             }
         ],
         "refutes_alternatives": [],

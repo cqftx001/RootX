@@ -3,7 +3,7 @@
 -- readable, and nothing is writable. Applied after Flyway created the tables. A line with two slashes separates statements.
 CREATE DATABASE IF NOT EXISTS rootcause
 //
--- Owner of the procedure below. Nobody can sign in with it.
+-- Owner of the procedure and the view below. Nobody can sign in with it.
 CREATE USER IF NOT EXISTS 'rootcause_explain'@'localhost' ACCOUNT LOCK
 //
 GRANT SELECT ON streamhub.* TO 'rootcause_explain'@'localhost'
@@ -49,6 +49,11 @@ BEGIN
     END IF;
 END
 //
+-- Who the unsent follow events are about, without the rest of the events.
+CREATE OR REPLACE DEFINER = 'rootcause_explain'@'localhost' SQL SECURITY DEFINER VIEW rootcause.unsent_follows AS
+    SELECT partition_key AS follower_id, payload->>'$.followeeId' AS followee_id
+    FROM streamhub.user_event_outbox WHERE topic = 'user.follow'
+//
 GRANT EXECUTE ON PROCEDURE rootcause.explain_digest TO 'rootcause_explain'@'localhost'
 //
 CREATE USER IF NOT EXISTS 'rootcause_ro'@'%' IDENTIFIED BY 'rootcause_ro' WITH MAX_USER_CONNECTIONS 8
@@ -72,7 +77,7 @@ GRANT SELECT (video_id, like_count, like_updated_at)
 GRANT SELECT (video_id, user_id, delta, occurred_at, next_attempt_at)
     ON streamhub.interaction_like_compensation TO 'rootcause_ro'@'%'
 //
-GRANT SELECT (topic, partition_key) ON streamhub.user_event_outbox TO 'rootcause_ro'@'%'
+GRANT SELECT ON rootcause.unsent_follows TO 'rootcause_ro'@'%'
 //
 GRANT SELECT (schema_name, digest, digest_text, count_star, sum_timer_wait, max_timer_wait,
               sum_rows_examined, sum_rows_sent, first_seen)

@@ -28,11 +28,12 @@ def delivery(case: Casebook) -> None:
     if f.mode(case) == "PULL":
         pull = case.ask("check_pull_follow", **pair)
         case.ask("check_outbox_membership", author_id=s.author_id, video_id=s.video_id)
-        if pull.data and not pull.data.present:
-            f.ask_follow(case)
     # A video from before its author's upgrade to PULL was pushed, and the fan sees it all the same.
     if f.mode(case) != "PULL" or (pull.data and not pull.data.present):
         case.ask("check_inbox_membership", viewer_id=s.viewer_id, video_id=s.video_id)
+    if all(judge(case).holds for judge in (f.waits_in_outbox, f.pull_entry_missing, f.not_in_inbox)):
+        f.ask_follow(case)
+        case.renew("check_pull_follow", **pair)  # the follow may have come through just before
 
 
 def _rates(metric: str, target: str) -> Callable[[Casebook], object]:

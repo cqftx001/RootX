@@ -174,8 +174,9 @@ def _follow_args(case: Casebook) -> dict[str, object] | None:
     }
 
 
-def follow_consumed(case: Casebook) -> Fact:
-    """Otherwise the set lacks the author because the follow never got through, which is another fault."""
+def follow_not_held_up(case: Casebook) -> Fact:
+    """Neither unsent nor in the queue. Otherwise the set lacks the author because the follow has not come
+    through yet, which is another fault."""
     relation, args = _subject(case)[1], _follow_args(case)
     group = case.look("kafka_group_describe", **args) if args else None
     if relation is None or relation.data.events_unsent is None:
@@ -227,10 +228,10 @@ def consumer_gone(case: Casebook) -> Fact:
 def still_queued(case: Casebook) -> Fact:
     """The fan-out has not got to the video of the complaint. If it has, neither its pace nor its absence is
     what keeps the video back, however long the queue is by now."""
-    group = _group(case)
-    if group is None or group.data.event_waits is None:
+    video, group = _subject(case)[0], _group(case)
+    if video is None or group is None or group.data.event_waits is None:
         return UNKNOWN
-    return Fact(group.data.event_waits, ids_of(group))
+    return Fact(group.data.event_waits, ids_of(video, group))
 
 
 def consumer_checked(case: Casebook) -> Fact:
