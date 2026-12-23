@@ -2,9 +2,10 @@
 never changes one: causes are confirmed in ``verify``, and none of them rests on the change log."""
 
 from collections.abc import Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from statistics import fmean
+from typing import Literal
 
 from rootcause.contracts.diagnosis import TimelineEvent
 from rootcause.diagnosis import facts as f
@@ -14,6 +15,7 @@ from rootcause.tools import models as m
 
 LASTING = f.OUTAGE_LIMIT // timedelta(seconds=m.METRIC_GRID) + 1  # samples; what is shorter may be a restart
 MAX_CHANGES = 10  # the newest ones
+EXTRA_MS = 5000  # for all that only the timeline needs
 type Abnormal = Callable[[float], bool]
 
 
@@ -31,15 +33,19 @@ class Onset:
 
 def gather(case: Casebook) -> None:
     """Asks what only the timeline needs, once the conclusion stands: the log of changes, and enough to know
-    the start of the first anomaly within ten seconds. A rate only shows it within forty."""
-    _ask(case, "change_log", minutes=60)
-    group = likes.GROUP if case.incident.symptom == "like_gap" else f.GROUP
-    start = first(onsets(case))
-    if start and start.metric in m.RATES:
-        _ask(case, "prom_query_range", **f.series_args("group_lag", group, case.incident.window))
-    start = first(onsets(case))
-    if start and start.after is None:  # it was there when the window opened, so when did it begin?
-        _ask(case, "prom_query_range", **f.series_args(start.metric, start.subject, case.incident.baseline))
+    the start of the first anomaly within ten seconds. A rate only shows it within forty. The report must not
+    be late for it, so it gets little time."""
+    left = case.tools.budget.left().wall_ms
+    with case.tools.budget.at_most(min(EXTRA_MS, left // 2)):
+        _ask(case, "change_log", minutes=60)
+        group = likes.GROUP if case.incident.symptom == "like_gap" else f.GROUP
+        found = onsets(case)
+        if found and all(onset.metric in m.RATES for onset in found):
+            _ask(case, "prom_query_range", **f.series_args("group_lag", group, case.incident.window))
+        for onset in onsets(case):
+            if onset.after is None:  # it was there when the window opened, so when did it begin?
+                args = f.series_args(onset.metric, onset.subject, case.incident.baseline)
+                _ask(case, "prom_query_range", **args)
 
 
 def _ask(case: Casebook, tool: str, **args: object) -> None:
@@ -85,31 +91,27 @@ def _onset(case: Casebook, metric: str, target: str, text: str, abnormal: Abnorm
     values = {sample.at: sample.value for reading in asked for sample in reading.data.samples}
     # The last normal value is that of an earlier scrape, and a rate looks back further still.
     blur = timedelta(seconds=m.SCRAPE_SECONDS + (m.RATE_SECONDS if metric in m.RATES else 0))
-    began, after = None, None
-    lasting = 0
-    for at in sorted((at for reading in asked for at in reading.args.instants), reverse=True):
-        if at not in values:  # nobody knows what was there
-            break
-        if not abnormal(values[at]):
-            after = at - blur
-            break
-        began, lasting = at, lasting + 1
-    if began is None or lasting < LASTING:
+    at, step, lasting = during.args.instants[-1], timedelta(seconds=m.METRIC_GRID), 0
+    while at in values and abnormal(values[at]):  # not across a gap: nobody knows what was there
+        at, lasting = at - step, lasting + 1
+    if lasting < LASTING:
         return None
-    return Onset(metric, target, text, began, after, f.ids_of(*asked))
+    # Wherever the last normal value is, what lasts until now began later than that.
+    normal = max((t for t, value in values.items() if t <= at and not abnormal(value)), default=None)
+    return Onset(metric, target, text, at + step, normal and normal - blur, f.ids_of(*asked))
 
 
-def relation(at: datetime, first: Onset | None) -> str | None:
+def relation(at: datetime, found: list[Onset]) -> Literal["before", "after", "unclear"]:
     """Of a change to the first anomaly. What came after it did not cause it. What came before it may have
-    nothing to do with it either."""
-    if first is None:
-        return None
-    if at > first.at:
+    nothing to do with it either. The signals show one trouble or several, so all of them have to agree."""
+    if found and at > min(onset.at for onset in found):
         return "after"
-    return "before" if first.after and at <= first.after else "unclear"
+    early = bool(found) and all(onset.after and at <= onset.after for onset in found)
+    return "before" if early else "unclear"
 
 
-def events(case: Casebook) -> list[TimelineEvent]:
+def events(case: Casebook, normal: bool = False) -> list[TimelineEvent]:
+    """``normal``: nothing is wrong, so there is nothing for a change to come before or after."""
     found = onsets(case)
     anomalies = [
         TimelineEvent(
@@ -123,25 +125,8 @@ def events(case: Casebook) -> list[TimelineEvent]:
         )
         for onset in found
     ]
-    all_events = [*_business(case), *_changes(case, first(found)), *anomalies]
+    all_events = [*_business(case), *_changes(case, None if normal and not found else found), *anomalies]
     return sorted(all_events, key=lambda e: (e.at, e.kind, e.subject, e.description))
-
-
-def first(found: list[Onset]) -> Onset | None:
-    """A rate shows the same trouble as the other signals, only blurred. So it only counts if there is nothing
-    else, or if it changed for certain before the others did."""
-    sharp = [onset for onset in found if onset.metric not in m.RATES]
-    blurred = [onset for onset in found if onset.metric in m.RATES]
-    if not sharp:
-        pool = blurred
-    else:
-        begun = [onset.after for onset in sharp]
-        pool = [o for o in blurred if None not in begun and all(o.at <= b for b in begun if b)] or sharp
-    if not pool:
-        return None
-    bounds = [onset.after for onset in pool if onset.after]
-    start = min(pool, key=lambda onset: onset.at)
-    return replace(start, after=min(bounds) if len(bounds) == len(pool) else None)
 
 
 def _business(case: Casebook) -> Iterator[TimelineEvent]:
@@ -175,7 +160,7 @@ def _business(case: Casebook) -> Iterator[TimelineEvent]:
         yield event(f.seen_at(case, pull), f"pull_follow:{s.viewer_id}", "拉取集合里没有这个作者", pull)
 
 
-def _changes(case: Casebook, anomaly: Onset | None) -> Iterator[TimelineEvent]:
+def _changes(case: Casebook, anomalies: list[Onset] | None) -> Iterator[TimelineEvent]:
     log = case.look("change_log", minutes=60)
     for change in log.data.changes[:MAX_CHANGES] if log else []:
         yield TimelineEvent(
@@ -183,7 +168,7 @@ def _changes(case: Casebook, anomaly: Onset | None) -> Iterator[TimelineEvent]:
             at=change.at,
             subject=change.service,
             description=f"{change.kind}：{change.summary}",
-            relation=relation(change.at, anomaly),
+            relation=None if anomalies is None else relation(change.at, anomalies),
             evidence_ids=list(log.evidence_ids),
         )
 

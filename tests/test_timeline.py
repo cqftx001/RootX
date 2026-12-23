@@ -1,7 +1,6 @@
 """The timeline shows when things happened, as exactly as the evidence allows, and never decides anything."""
 
 from collections.abc import Callable
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,15 +11,16 @@ from eval.facts import GROUP, LIKE_GROUP, TOPIC, WORKER
 from eval.oracle import judge
 from eval.runner import run
 from eval.samples import Sample
-from rootcause.contracts.base import Budget
+from rootcause.contracts.base import Budget, ErrorCode, TimeWindow
 from rootcause.contracts.snapshot import SnapshotReading
 from rootcause.diagnosis import timeline
-from rootcause.diagnosis.casebook import Casebook
+from rootcause.diagnosis.casebook import Casebook, Reading
 from rootcause.diagnosis.engine import STRATEGIES
 from rootcause.diagnosis.verify import HYPOTHESES, LIKE_HYPOTHESES, verify
 from rootcause.render import as_text
 from rootcause.tools import models as m
 from rootcause.tools.budget import BudgetMeter
+from rootcause.tools.errors import ToolFailure
 from rootcause.tools.live import promql
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Toolbox
@@ -92,11 +92,45 @@ def test_what_is_over_or_short_is_no_anomaly(make: Make, value: Callable[[int], 
     assert onset_of(sample, "service_up", WORKER) is None
 
 
-def test_nothing_is_said_about_a_gap(make: Make) -> None:
-    """It may have been down since 35, or come back in between."""
+def test_nothing_is_guessed_about_a_gap(make: Make) -> None:
+    """It may have been down since 35, or come back in between. It was up at 30."""
     holes = samples("service_up", WORKER, lambda t: None if t == 40 else float(t < 35))
     onset = onset_of(make("worker_down", with_series("worker_down", holes)), "service_up", WORKER)
-    assert onset and onset.after is None and onset.at == at(45)
+    assert onset and (onset.after, onset.at) == (at(30 - m.SCRAPE_SECONDS), at(45))
+
+
+def windows_apart(sample: Sample, before: list[tuple[int, float]], during: list[tuple[int, float]]) -> Any:
+    """The onset for two windows with these samples, in seconds."""
+
+    def read(points: list[tuple[int, float]]) -> Any:
+        window = TimeWindow(start=at(points[0][0]), end=at(points[-1][0]))
+        args = m.RangeArgs(metric="service_up", target=WORKER, window=window, step_seconds=5)
+        shown = [m.Sample(at=at(t), value=v) for t, v in points]
+        return Reading(
+            "prom_query_range",
+            args,
+            m.Series(metric="service_up", target=WORKER, samples=shown),
+            ("e",),
+        )
+
+    case = casebook(sample)
+    pair = (read(before), read(during))
+    return case, pair
+
+
+def test_two_windows_are_one_series(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+    sample = make("worker_down")
+
+    def onset(before: list[tuple[int, float]], during: list[tuple[int, float]]) -> timeline.Onset | None:
+        case, pair = windows_apart(sample, before, during)
+        monkeypatch.setattr(timeline.f, "series", lambda *args: pair)
+        return timeline._onset(case, "service_up", WORKER, "down", lambda v: v == 0)
+
+    # The time between them is a gap like any other.
+    apart = onset([(0, 1), (5, 0), (10, 0)], [(30, 0), (35, 0), (40, 0)])
+    assert apart and (apart.after, apart.at) == (at(0 - m.SCRAPE_SECONDS), at(30))
+    # A sample that is in both counts once.
+    assert onset([(0, 1), (5, 1), (10, 0)], [(10, 0), (15, 0)]) is None
 
 
 def test_a_rate_looks_back(make: Make) -> None:
@@ -111,24 +145,18 @@ def onset(metric: str, after: float | None, by: float) -> timeline.Onset:
     return timeline.Onset(metric, metric, metric, at(by), None if after is None else at(after), ("e",))
 
 
-def test_a_blurred_onset_counts_only_if_it_came_first() -> None:
-    lag, rate = onset("group_lag", 40, 45), onset("consume_rate", 5, 50)
-    assert timeline.first([lag, rate]) == lag
-    early = onset("consume_rate", -10, 20)
-    assert timeline.first([early, lag]) == early
-    assert timeline.first([rate]) == rate and timeline.first([]) is None
-    always = onset("service_up", None, 30)
-    assert timeline.first([always, lag]).after is None
+@pytest.mark.parametrize(
+    ("changed_at", "relation"), [(4, "before"), (30, "unclear"), (43, "unclear"), (46, "after")]
+)
+def test_a_change_is_placed_by_all_signals(changed_at: float, relation: str) -> None:
+    """A rate is blurred. What lies in its interval may have come after the anomaly began."""
+    found = [onset("group_lag", 40, 45), onset("consume_rate", 5, 50)]
+    assert timeline.relation(at(changed_at), found) == relation
 
 
-@pytest.mark.parametrize(("changed_at", "relation"), [(39, "before"), (43, "unclear"), (46, "after")])
-def test_a_change_is_placed_by_its_time(changed_at: float, relation: str) -> None:
-    assert timeline.relation(at(changed_at), onset("group_lag", 40, 45)) == relation
-
-
-def test_a_change_without_an_anomaly_has_no_relation() -> None:
-    assert timeline.relation(at(1), None) is None
-    assert timeline.relation(at(1), onset("service_up", None, 30)) == "unclear"
+def test_without_a_known_start_the_order_is_open() -> None:
+    assert timeline.relation(at(1), []) == "unclear"
+    assert timeline.relation(at(1), [onset("service_up", None, 30), onset("group_lag", 40, 45)]) == "unclear"
 
 
 # ---- it explains, and never decides ----
@@ -142,7 +170,7 @@ def test_the_timeline_changes_no_conclusion(
     sample = make(scenario, [*(r for r in scene(scenario) if r.tool != "change_log"), changed(-600, 50)])
     told = run(STRATEGIES[strategy], sample).report
     monkeypatch.setattr(timeline, "gather", lambda case: None)
-    monkeypatch.setattr(timeline, "events", lambda case: [])
+    monkeypatch.setattr(timeline, "events", lambda *args: [])
     silent = run(STRATEGIES[strategy], sample).report
     parts = {"verdict", "finding", "root_causes", "candidates", "ruled_out", "route"}
     cited = {"root_causes": {"__all__": {"evidence_ids"}}, "ruled_out": {"__all__": {"evidence_ids"}}}
@@ -227,25 +255,96 @@ def test_the_same_fact_twice_counts_once(make: Make) -> None:
 # ---- the oracle looks for itself ----
 
 
+def retold(sample: Sample, good: Any, kind: str, **parts: Any) -> tuple[str, ...]:
+    """What the oracle says if the last event of this kind is told differently."""
+    events = [e.model_dump() for e in good.report.timeline]
+    next(e for e in reversed(events) if e["kind"] == kind).update(parts)
+    events.sort(key=lambda e: e["at"])
+    return judge(sample, reference._with(good, timeline=events)).violations
+
+
 def test_a_misdated_event_is_caught(make: Make) -> None:
     sample = make(
         "worker_down", [*(r for r in scene("worker_down") if r.tool != "change_log"), changed(-600, 50)]
     )
     good = run(STRATEGIES["search"], sample)
     assert judge(sample, good).passed
+    assert retold(sample, good, "change", at=at(51)) == ("unfounded_event:change",)
+    assert retold(sample, good, "business", at=at(51)) == ("unfounded_event:business",)
+    assert retold(sample, good, "change", relation="before") == ("wrong_order",)
+    assert retold(sample, good, "change", relation="unclear") == ()
+    assert retold(sample, good, "change", relation=None) == ("no_order",)
 
-    def broken(kind: str, **parts: Any) -> tuple[str, ...]:
-        events = [e.model_dump() for e in good.report.timeline]
-        wrong = next(e for e in reversed(events) if e["kind"] == kind)
-        wrong |= parts
-        events.sort(key=lambda e: e["at"])
-        return judge(sample, reference._with(good, timeline=events)).violations
 
-    moved: dict[str, datetime] = {"at": at(51)}
-    assert broken("change", **moved) == ("unfounded_event:change",)
-    assert broken("business", **moved) == ("unfounded_event:business",)
-    assert "unfounded_event:anomaly" in broken("anomaly", **moved)
-    assert broken("change", relation="before") == ("wrong_order",)
+def test_an_interval_may_not_be_told_too_exactly(make: Make) -> None:
+    down = samples("service_up", WORKER, lambda t: float(t < 35))
+    kept = [r for r in with_series("worker_down", down) if r.tool != "change_log"]
+    sample = make("worker_down", [*kept, changed(33)])
+    good = run(STRATEGIES["search"], sample)
+    assert judge(sample, good).passed
+    [change] = [e for e in good.report.timeline if e.kind == "change"]
+    assert change.relation == "unclear"
+    assert retold(sample, good, "change", relation="before") == ("wrong_order",)
+    events = [e.model_dump() for e in good.report.timeline if e.subject != WORKER]
+    stop = next(e for e in good.report.timeline if e.subject == WORKER).model_dump()
+
+    def told(**parts: Any) -> tuple[str, ...]:
+        order = sorted([*events, stop | parts], key=lambda e: e["at"])
+        return judge(sample, reference._with(good, timeline=order)).violations
+
+    assert told() == told(after=at(10)) == told(after=None, open_start=True) == ()
+    wrong = ("unfounded_event:anomaly",)
+    assert told(at=at(45), after=at(44)) == told(after=at(33)) == told(subject=GROUP) == wrong
+
+
+# ---- what it may cost ----
+
+
+def test_a_slow_change_log_does_not_make_the_report_late(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+    now = [0.0]
+    answer = ReplayBackend.run
+
+    def slow(self: ReplayBackend, tool: str, args: Any, timeout: float) -> Any:
+        if tool == "change_log":
+            now[0] += timeout
+            raise ToolFailure(ErrorCode.TIMEOUT, "too slow")
+        now[0] += 1
+        return answer(self, tool, args, timeout)
+
+    monkeypatch.setattr(ReplayBackend, "run", slow)
+    sample = make("worker_down")
+    for wall in (60_000, 15_000):
+        now[0] = 0.0
+        recorded = sample.snapshot
+        budget = Budget(calls=20, heavy_calls=2, tokens=0, wall_ms=wall)
+        box = Toolbox(
+            run_id="t",
+            scope=recorded.scope,
+            window=recorded.incident.window,
+            baseline=recorded.incident.baseline,
+            budget=BudgetMeter(budget, clock=lambda: now[0]),
+            backend=ReplayBackend(recorded),
+        )
+        report = STRATEGIES["search"](recorded.incident, box)
+        assert report.verdict == "fault" and report.cost.elapsed_ms < wall
+        assert any("变更记录" in text for text in report.unknowns)
+
+
+def test_every_report_looks_back(make: Make, tmp_path: Path) -> None:
+    """Also one that says that nothing is wrong. Then a change comes before nothing."""
+    for sample in (make("delivered"), record_like(tmp_path, "like_stored")):
+        report = run(STRATEGIES["search"], sample).report
+        assert report.verdict == "normal"
+        assert any(e.kind == "change" for e in report.timeline) or any(
+            "变更记录" in t for t in report.unknowns
+        )
+        assert all(e.relation is None for e in report.timeline)
+
+
+def test_without_metrics_no_order_is_claimed(make: Make) -> None:
+    sample = make("missing_index", hidden=("prometheus",))
+    changes = [e for e in run(STRATEGIES["search"], sample).report.timeline if e.kind == "change"]
+    assert changes and {e.relation for e in changes} == {"unclear"}
 
 
 def test_likes_have_a_timeline_too(tmp_path: Path) -> None:

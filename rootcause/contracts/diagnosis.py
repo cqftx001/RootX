@@ -124,7 +124,8 @@ class TimelineEvent(ContractModel):
     open_start: bool = False
     subject: Text
     description: Text
-    # Only of a change, to the first anomaly. "after" cannot be the cause, "before" is no proof of one.
+    # Only of a change, to the first anomaly. "after" cannot be the cause, "before" is no proof of one. None
+    # if nothing was wrong.
     relation: Literal["before", "after", "unclear"] | None = None
     evidence_ids: list[Text] = Field(min_length=1)
 

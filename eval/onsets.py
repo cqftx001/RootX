@@ -2,6 +2,7 @@
 whether a sample is solved does not depend on it."""
 
 import json
+from collections import Counter
 from collections.abc import Iterator
 from dataclasses import dataclass
 from datetime import datetime
@@ -15,6 +16,7 @@ from rootcause.diagnosis.engine import STRATEGIES
 
 # Where a fault shows first. A stopped worker is seen itself, the others by the queue that they fill up.
 WORKER = "streamhub-worker"
+WRITERS = ("streamhub-feed-fanout", "streamhub-like-write-behind")  # its consumer groups
 SIGNS = {
     "kafka.consumer_down": (WORKER,),
     "mysql.missing_index": ("streamhub-feed-fanout",),
@@ -26,17 +28,19 @@ SIGNS = {
 class Dated:
     cause: str
     injected: datetime
-    done: datetime  # a busy worker ends some seconds after the signal; the same moment if nobody noted it
+    done: datetime | None  # by then the worker was seen to have left; a busy one takes some seconds
     event: TimelineEvent | None  # None: the report does not show this fault in its timeline
 
     @property
-    def held(self) -> bool | None:
-        """The worker ended within the interval that the report names. The other faults show later than they
-        happen, by the time it takes a queue to fill."""
-        if self.event is None or SIGNS[self.cause] != (WORKER,):
-            return None
-        start = self.event.after
-        return start is not None and start <= self.done and self.injected <= self.event.at
+    def fit(self) -> str:
+        """Of the interval that the report names to the one in which the worker truly ended. The other faults
+        show later than they happen, by the time it takes a queue to fill."""
+        if self.event is None or self.done is None:
+            return ""
+        start, end = self.event.after, self.event.at
+        if start is None or end < self.injected or start > self.done:
+            return "misses"
+        return "covers" if start <= self.injected and self.done <= end else "overlaps"
 
 
 def dated(sample: Sample, truth: dict[str, Any]) -> Iterator[Dated]:
@@ -45,27 +49,46 @@ def dated(sample: Sample, truth: dict[str, Any]) -> Iterator[Dated]:
         cause, at = factor["type"], datetime.fromisoformat(factor["started_at"])
         if cause not in SIGNS:
             continue
-        second = truth.get("second_injection") or {}
-        noted = second.get("confirmed_at") if second.get("at") == factor["started_at"] else None
+        done = _left(sample, at) if SIGNS[cause] == (WORKER,) else None
         shown = [e for e in report.timeline if e.kind == "anomaly" and e.subject in SIGNS[cause]]
         # The one with the narrowest interval, as a reader would.
         best = min(shown, key=lambda e: (e.after is None, e.at - (e.after or e.at)), default=None)
-        yield Dated(cause, at, datetime.fromisoformat(noted) if noted else at, best)
+        yield Dated(cause, at, done, best)
+
+
+def _left(sample: Sample, stopped: datetime) -> datetime | None:
+    """When Kafka first showed that the last consumer group of the worker was empty. One that is in the middle
+    of a slow query leaves later than the others, and the worker ends no sooner."""
+    empty: dict[str, datetime] = {}
+    for r in sorted(sample.snapshot.readings, key=lambda r: r.observed_at):
+        group = r.args.get("group")
+        if r.tool != "kafka_group_describe" or group not in WRITERS or not r.data or r.observed_at < stopped:
+            continue
+        if r.data["members"]:
+            empty.pop(group, None)
+        else:
+            empty.setdefault(group, r.observed_at)
+    return max(empty.values(), default=None)
 
 
 def main() -> int:
-    print("sample  cause  injected (done)  shown between  seconds from the injection to the last  held")
+    print(
+        "sample  cause  injected (seen by Kafka)  shown between  seconds from the injection to the last  fit"
+    )
+    fits: Counter[str] = Counter()
     for name, sample in load().items():
         if isinstance(sample, str) or not sample.truth.causes:
             continue
         folder = truth_dir() / sample.snapshot.incident.incident_id
         for d in dated(sample, json.loads((folder / "truth.json").read_text(encoding="utf-8"))):
-            head = f"{name:<7} {d.cause:<20} {d.injected:%H:%M:%S} ({d.done:%H:%M:%S})"
+            done = f" ({d.done:%H:%M:%S})" if d.done else ""
+            head = f"{name:<7} {d.cause:<20} {d.injected:%H:%M:%S}{done}"
             if d.event is None:
                 print(f"{head}  not in the timeline")
                 continue
             start = f"{d.event.after:%H:%M:%S}" if d.event.after else "unknown"
             took = (d.event.at - d.injected).total_seconds()
-            held = "" if d.held is None else d.held
-            print(f"{head}  {start} - {d.event.at:%H:%M:%S}  {took:5.1f}  {held}")
+            print(f"{head}  {start} - {d.event.at:%H:%M:%S}  {took:5.1f}  {d.fit}")
+            fits[d.fit] += bool(d.fit)
+    print("stopped workers:", ", ".join(f"{fit} {count}" for fit, count in sorted(fits.items()) if fit))
     return 0

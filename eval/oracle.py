@@ -14,7 +14,7 @@ from typing import Any
 from pydantic import JsonValue
 
 from eval.cases import LIMIT
-from eval.facts import PATHS, REFUTES, Fact, Facts, confirmed, excluded, only_unrelated_changes
+from eval.facts import PATHS, REFUTES, TARGETS, Fact, Facts, confirmed, excluded, only_unrelated_changes
 from eval.samples import Sample
 from rootcause.contracts.base import Budget, ErrorCode
 from rootcause.contracts.diagnosis import RootCauseClaim, RootCauseReport, RuledOut
@@ -158,17 +158,29 @@ def supported(sample: Sample, submission: Submission) -> set[str]:
 
 
 def _misdated(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
-    """Each event has to happen when the evidence it cites says so, and a change must not be told to come
-    before an anomaly that it followed. Whether the report found the true start is measured in ``onsets``."""
-    started = min((e.at for e in report.timeline if e.kind == "anomaly"), default=None)
+    """Each event has to happen when the evidence it cites says so. An anomaly may not be told to begin later
+    or more exactly than the samples show, nor a change to lie on the wrong side of it."""
     for event in report.timeline:
-        if event.at not in again.moments(event.evidence_ids, event.kind):
+        if event.kind == "anomaly":
+            shown = again.facts(event.evidence_ids).anomalies(event.subject, again.everything)
+            if not any(at == event.at and _allows(after, event.after) for at, after in shown):
+                yield "unfounded_event:anomaly"
+        elif event.at not in again.moments(event.evidence_ids, event.kind):
             yield f"unfounded_event:{event.kind}"
-        if event.relation and started is None:
-            yield "unfounded_relation"
-        early = started is not None and event.at < started
-        if started and event.relation == ("after" if early else "before"):
+    # What the run has seen counts here, whether the report tells of it or not.
+    seen = [a for target in TARGETS for a in again.everything.anomalies(target, again.everything)]
+    for change in (event for event in report.timeline if event.kind == "change"):
+        late = any(change.at > at for at, _ in seen)
+        early = bool(seen) and all(after and change.at <= after for _, after in seen)
+        if change.relation is None and (seen or report.verdict != "normal"):
+            yield "no_order"
+        elif (change.relation == "after" and not late) or (change.relation == "before" and not early):
             yield "wrong_order"
+
+
+def _allows(true: datetime | None, told: datetime | None) -> bool:
+    """Less exact than possible is no mistake."""
+    return told is None or (true is not None and told <= true)
 
 
 def _rejects(entry: RuledOut, claimed: Collection[tuple[str, str]]) -> bool:
@@ -252,13 +264,15 @@ class _Repeated:
         found = [self._facts[i] for i in ids if i in self._facts]
         return Facts(found, self._incident, self._as_of, self._statements)
 
+    @property
+    def everything(self) -> Facts:
+        return self.facts(self._facts)
+
     def moments(self, ids: Iterable[str], kind: str) -> set[datetime]:
-        """The times that these pieces of evidence can date an event of this kind to."""
+        """The times that these pieces of evidence can date a change or a state to."""
         found: set[datetime] = set()
         for fact in (self._facts[i] for i in ids if i in self._facts):
-            if kind == "anomaly":
-                found |= {s.at for s in fact.data.samples} if fact.tool == "prom_query_range" else set()
-            elif kind == "change":
+            if kind == "change":
                 found |= {c.at for c in fact.data.changes} if fact.tool == "change_log" else set()
             elif fact.tool not in ("prom_query_range", "change_log"):
                 states = fact.data.model_dump().values()

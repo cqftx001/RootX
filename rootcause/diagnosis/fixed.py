@@ -8,7 +8,7 @@ from rootcause.diagnosis.casebook import Casebook
 from rootcause.diagnosis.checks import CHECKS, available
 from rootcause.diagnosis.verify import HYPOTHESES, verify
 
-ORDER = [name for name in CHECKS if name != "changes"]  # no cause rests on the change log
+ORDER = list(CHECKS)
 
 
 def diagnose(case: Casebook, limit: Budget) -> RootCauseReport:

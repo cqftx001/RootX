@@ -30,11 +30,20 @@ def write(
     evidence_ids: Iterable[str],
     **parts: Any,
 ) -> RootCauseReport:
+    unknowns = [*parts.pop("unknowns", []), *_look_back(case)]
     return RootCauseReport.model_validate(
-        _common(case, limit, None, 0, "rules")
+        _common(case, limit, None, 0, "rules", verdict == "normal")
         | {"verdict": verdict, "finding": finding, "finding_evidence_ids": list(evidence_ids)}
+        | {"unknowns": unknowns}
         | parts
     )
+
+
+def _look_back(case: Casebook) -> list[str]:
+    """The conclusion stands. What is asked from here on only shows how it came about."""
+    timeline.gather(case)
+    known = case.look("change_log", minutes=60)
+    return [] if known else ["没有查到变更记录，不知道故障前后改过什么"]
 
 
 def conclude(
@@ -71,11 +80,8 @@ def conclude(
         else f"{kind} 待确认：{', '.join(verdicts[kind].unknown) or '证据不足'}"
         for kind in still
     ]
-    # The conclusion stands. What is asked from here on only shows how it came about.
     without = lost(case)
-    timeline.gather(case)
-    if case.look("change_log", minutes=60) is None:
-        gaps.append("没有查到变更记录，不知道故障前后改过什么")
+    gaps += _look_back(case)
     common = _common(case, limit, reason, tokens, route) | {"ruled_out": rejected}
     if not confirmed:
         unnamed = [kind for kind in still if verdicts[kind].status == "confirmed"]
@@ -138,7 +144,12 @@ def lost(case: Casebook) -> list[str]:
 
 
 def _common(
-    case: Casebook, limit: Budget, reason: EscalationReason | None, tokens: int, route: str
+    case: Casebook,
+    limit: Budget,
+    reason: EscalationReason | None,
+    tokens: int,
+    route: str,
+    normal: bool = False,
 ) -> dict[str, Any]:
     left = case.tools.budget.left()
     path, impact = PATHS[case.incident.symptom]
@@ -150,7 +161,7 @@ def _common(
         "escalation_reasons": [reason] if reason else [],
         "business_path": path,
         "impact": {"summary": impact},
-        "timeline": timeline.events(case),
+        "timeline": timeline.events(case, normal),
         "cost": {
             "calls": limit.calls - left.calls,
             "heavy_calls": limit.heavy_calls - left.heavy_calls,

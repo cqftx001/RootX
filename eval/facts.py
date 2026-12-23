@@ -14,6 +14,7 @@ from rootcause.tools import models as m
 GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
 FOLLOW_GROUP = "streamhub-feed-follow"
 LIKE_GROUP = "streamhub-like-write-behind"
+TARGETS = (WORKER, GROUP, TOPIC, LIKE_GROUP)  # whose metrics can show an anomaly
 LATE = timedelta(seconds=10)  # for a like, as the lab has it
 FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
 
@@ -84,6 +85,55 @@ class Facts:
         wanted = [end - step * i for i in range(LATE // step + 1)]
         there = window.end - end < step and all(at in samples and at >= window.start for at in wanted)
         return [samples[at] for at in wanted] if there else []
+
+    def anomalies(self, target: str, known: "Facts") -> list[tuple[datetime, datetime | None]]:
+        """For each metric of the target that is abnormal until the end of the window, for ten seconds at
+        least: the first sample of that, and a time at which it had not begun. What is normal is taken from
+        ``known``, all that the run has seen."""
+        metrics = {
+            f.args.metric
+            for f in self._facts
+            if f.tool == "prom_query_range" and f.args.target == target and f.data.samples
+        }
+        shown = [self._lasting(metric, target, known) for metric in sorted(metrics)]
+        return [found for found in shown if found]
+
+    def _lasting(self, metric: str, target: str, known: "Facts") -> tuple[datetime, datetime | None] | None:
+        usual = known.before(metric, target)
+        arrivals = known.before("produce_rate", TOPIC)
+        limits = {
+            "service_up": lambda v: v == 0,
+            "group_members": lambda v: v == 0,
+            "produce_rate": lambda v: bool(usual) and v >= 1.3 * fmean(usual) > 0,
+            "consume_rate": lambda v: bool(usual) and v < 0.8 * fmean(usual),
+            "group_lag": (lambda v: v > 0)
+            if target == LIKE_GROUP
+            else (lambda v: bool(arrivals) and v >= 5 * fmean(arrivals) > 0),
+        }
+        wrong = limits[metric]
+        samples = {
+            sample.at: sample.value
+            for f in self._facts
+            if f.tool == "prom_query_range" and (f.args.metric, f.args.target) == (metric, target)
+            for sample in f.data.samples
+            if sample.at <= self._incident.window.end
+        }
+        run: list[datetime] = []
+        fine: datetime | None = None
+        for at in sorted(samples):
+            if not wrong(samples[at]):
+                run, fine = [], at
+            elif run and at - run[-1] > timedelta(seconds=m.METRIC_GRID):
+                run = [at]  # what happened in the gap is not known
+            else:
+                run.append(at)
+        if not run or run[-1] - run[0] < LATE:
+            return None
+        if self._incident.window.end - run[-1] >= timedelta(seconds=m.METRIC_GRID):
+            return None  # nobody has seen the end
+        # A scrape is up to five seconds old, and a rate is the average of thirty more.
+        blur = 35 if metric.endswith("_rate") else 5
+        return run[0], fine and fine - timedelta(seconds=blur)
 
     @property
     def looked_lately(self) -> bool:

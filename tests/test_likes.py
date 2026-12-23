@@ -349,7 +349,7 @@ def test_a_series_that_ends_early_shows_no_outage(make_like: Make) -> None:
 
 
 def test_with_few_queries_the_rules_do_not_even_start(make_like: Make) -> None:
-    for calls, asked, verdict in ((6, 2, "unknown"), (7, 7, "fault")):  # two about the group without Kafka
+    for calls, asked, verdict in ((6, 3, "unknown"), (7, 7, "fault")):  # the third asks for the changes
         budget = Budget(calls=calls, heavy_calls=0, tokens=0, wall_ms=120_000)
         sample = make_like("like_worker_down", budget=budget, hidden=("kafka",))
         result = run(lambda incident, box: diagnose(incident, box), sample)
