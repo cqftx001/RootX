@@ -34,6 +34,7 @@ from lab.config import (
     STREAMHUB,
 )
 from rootcause.resources import INVENTORY
+from rootcause.tools.live import promql
 
 
 def docker(*args: str) -> str:
@@ -158,17 +159,23 @@ def run_experiment(scenario: str = "", *arguments: str) -> None:
 
 
 def wait_for_metrics(timeout: float = 60) -> None:
-    """A rate needs two scrapes. Before that a healthy lab would look like a monitoring gap."""
-    ready = (
-        'sum(delta(kafka_consumergroup_current_offset{consumergroup="streamhub-feed-fanout"}[30s]))'
-        ' and sum(delta(kafka_topic_partition_current_offset{topic="video.published"}[30s]))'
-    )
+    """A rate needs two scrapes. Before that a healthy lab would look like a monitoring gap.
+
+    Asks for the agent's own expressions, as of one default step ago: a range query ends up to that much
+    before the end of its window.
+    """
+    missing = [("produce_rate", probe.TOPIC), ("consume_rate", probe.GROUP), ("group_lag", probe.GROUP)]
+    url = f"{AGENT_ENV['ROOTCAUSE_PROMETHEUS_URL']}/api/v1/query"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        response = httpx.get(f"{AGENT_ENV['ROOTCAUSE_PROMETHEUS_URL']}/api/v1/query", params={"query": ready})
-        if response.json()["data"]["result"]:
-            return
-        time.sleep(1)
+        metric, target = missing[0]
+        params = {"query": promql(metric, target), "time": time.time() - 15}
+        if httpx.get(url, params=params).json()["data"]["result"]:
+            missing.pop(0)
+            if not missing:
+                return
+        else:
+            time.sleep(1)
     raise SystemExit("Prometheus did not collect the consumer metrics in time")
 
 

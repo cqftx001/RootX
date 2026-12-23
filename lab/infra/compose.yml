@@ -35,6 +35,7 @@ services:
     image: apache/kafka:4.1.0
     environment:
       KAFKA_NODE_ID: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data  # the default is in /tmp, outside the volume
       # Asking for a missing topic must not create it. StreamHub declares its own topics.
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
       KAFKA_PROCESS_ROLES: broker,controller
