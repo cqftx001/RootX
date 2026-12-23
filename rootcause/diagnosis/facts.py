@@ -18,6 +18,8 @@ GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-wo
 FOLLOWERS, FOLLOWERS_INDEX = "user_follow", "idx_followers"
 
 DELIVERY_LIMIT = timedelta(seconds=5)  # healthy deliveries took 1.9 seconds at most
+INBOX_SIZE = 1000  # StreamHub keeps the newest entries of an inbox, and never expires them
+COVERED = 0.8  # of the samples of a window have to be there for an average
 RISEN = 1.3  # worth suspecting a surge
 SURGED = 2.0  # enough to explain a backlog
 SLOWED = 0.8  # of the rate before
@@ -96,11 +98,15 @@ def _awaited(case: Casebook) -> tuple[Fact, datetime | None]:
     if mode(case) == "PULL" or inbox.data.present:
         return Fact(False, ids), None
     published = video.data.published_at
-    trimmed = inbox.data.oldest_at and published and published < inbox.data.oldest_at
+    full = inbox.data.size >= INBOX_SIZE
+    trimmed = full and inbox.data.oldest_at and published and published < inbox.data.oldest_at
     # Never sent to the fan-out, or published before the viewer followed: other paths, other faults.
     since = relation.data.since
     elsewhere = video.data.dispatch_pending or (since and published and since > published)
     if published is None or trimmed or elsewhere:
+        return UNKNOWN, None
+    # Due before anything was wrong: what is broken now is not what kept it back then.
+    if published + DELIVERY_LIMIT < case.incident.window.start:
         return UNKNOWN, None
     # The age at the time of the look, not of the complaint: those are different moments.
     looked = case.tools.evidence[inbox.evidence_ids[0]].observed_at
@@ -146,11 +152,15 @@ def _series(case: Casebook, metric: str, target: str) -> tuple[Reading | None, R
 
 def _change(case: Casebook, metric: str, target: str) -> tuple[float | None, tuple[str, ...]]:
     before, during = _series(case, metric, target)
-    if before is None or during is None:
+    if before is None or during is None or not (_covered(before) and _covered(during)):
         return None, ()
     normal = fmean(s.value for s in before.data.samples)
     now = fmean(s.value for s in during.data.samples)
     return (now / normal if normal else None), _ids(before, during)
+
+
+def _covered(series: Reading) -> bool:
+    return len(series.data.samples) >= COVERED * len(series.args.instants)
 
 
 def _compared(metric: str, target: str, test: Callable[[float], bool]) -> Judge:
@@ -170,7 +180,7 @@ consumption_held = _compared("consume_rate", GROUP, lambda ratio: ratio >= 1)
 def backlog_grew(case: Casebook) -> Fact:
     """By five seconds of normal traffic at least."""
     lag, normal = _series(case, "group_lag", GROUP)[1], _series(case, "produce_rate", TOPIC)[0]
-    if lag is None or normal is None:
+    if lag is None or normal is None or not (_covered(lag) and _covered(normal)):
         return UNKNOWN
     grown = lag.data.samples[-1].value - lag.data.samples[0].value
     usual = fmean(s.value for s in normal.data.samples)

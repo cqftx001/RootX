@@ -149,6 +149,36 @@ def test_a_video_that_never_took_this_path_blames_nobody_on_it(
         assert solve(sample, escalate).verdict == "unknown"
 
 
+def test_a_short_inbox_has_lost_nothing(make: Make) -> None:
+    """Only a full inbox drops old entries. Here a newer video simply arrived first."""
+    short = {"present": False, "size": 1, "oldest_at": at(50).isoformat()}
+    readings = [
+        *without("worker_down", "check_inbox_membership"),
+        reading("check_inbox_membership", {"viewer_id": "1", "video_id": "3"}, 60, short),
+    ]
+    assert solve(make("worker_down", readings)).verdict == "fault"
+
+
+@pytest.mark.parametrize("scenario", CAUSES)
+def test_a_fault_of_today_does_not_explain_a_video_lost_before_it(make: Make, scenario: str) -> None:
+    [usual] = [r for r in scene(scenario) if r.tool == "get_video_state"]
+    old = usual.data | {"published_at": at(10).isoformat()}
+    readings = [*without(scenario, "get_video_state"), reading("get_video_state", {"video_id": "3"}, 60, old)]
+    for escalate in (None, search):
+        assert solve(make(scenario, readings), escalate).verdict == "unknown"
+
+
+@pytest.mark.parametrize(("lost", "verdict"), [(1, "fault"), (3, "unknown")])
+def test_an_average_needs_most_of_its_samples(make: Make, lost: int, verdict: str) -> None:
+    usual = series("produce_rate", TOPIC, 5, 50)
+    kept = [s for i, s in enumerate(usual.data["samples"]) if not 7 <= i < 7 + lost]
+    gappy = usual.model_copy(update={"data": usual.data | {"samples": kept}})
+    report = solve(make("publish_surge", [*without("publish_surge", "produce_rate"), gappy]), search)
+    assert report.verdict == verdict
+    if verdict == "unknown":
+        assert [r.kind for r in report.escalation_reasons] == ["missing_data"]
+
+
 def test_a_question_without_an_answer_is_missing_data(make: Make) -> None:
     usual = series("produce_rate", TOPIC, 5, 5)
     late = [s for s in usual.data["samples"] if s["at"] >= at(30).isoformat()]
