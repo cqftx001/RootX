@@ -2,6 +2,7 @@
 
 import time
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from typing import Any, ClassVar
 
 from lab import probe, seed, services
@@ -27,9 +28,10 @@ class Fault(ABC):
     @abstractmethod
     def inject(self, traffic: Traffic) -> None: ...
 
-    def add(self, source: Probe) -> dict[str, Any] | None:
-        """The second part of a fault that has one, called during the symptom stage."""
-        return None
+    def add(self, source: Probe, begins: Callable[[], None]) -> dict[str, Any]:
+        """The second part of a fault that has one, called during the symptom stage. ``begins`` is told right
+        before anything is changed."""
+        return {}
 
     @abstractmethod
     def verify_injected(self) -> dict[str, Any]:
@@ -190,9 +192,10 @@ class IndexThenWorker(MissingIndex):
         self._first = Probe().reading()
         return super().verify_injected()
 
-    def add(self, source: Probe) -> dict[str, Any]:
+    def add(self, source: Probe, begins: Callable[[], None]) -> dict[str, Any]:
         last = source.reading()
         self._slow_rate = (last.consumed - self._first.consumed) / (last.at - self._first.at)
+        begins()
         services.stop("worker")
         return self._worker.verify_injected() | {"consume_rate_until_then": round(self._slow_rate, 2)}
 

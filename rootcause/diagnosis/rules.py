@@ -42,7 +42,7 @@ def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReaso
                 evidence_ids=late.evidence_ids,
                 recheck_at=recheck,
             )
-        if f.mode(case) == "PUSH":
+        if f.not_in_inbox(case).holds is False:
             return report.write(
                 case,
                 limit,

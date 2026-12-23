@@ -7,17 +7,18 @@ from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
-from eval.cases import LIMIT
 from eval.facts import FOLLOWER_PAGE, GROUP, TOPIC, WORKER
 from eval.oracle import Submission, cited, judge, supported
 from eval.runner import Strategy, run
 from eval.samples import Sample
-from rootcause.contracts.base import TimeWindow
+from rootcause.contracts.base import Budget, TimeWindow
 from rootcause.contracts.diagnosis import RootCauseReport
 from rootcause.contracts.evidence import Evidence
 from rootcause.contracts.incident import Incident
 from rootcause.tools.models import METRIC_GRID
 from rootcause.tools.toolbox import Toolbox
+
+ROOMY = Budget(calls=30, heavy_calls=2, tokens=0, wall_ms=120_000)  # to look at everything
 
 
 class _Work:
@@ -196,11 +197,19 @@ def _normal(incident: Incident, box: Toolbox) -> RootCauseReport:
 
 def _relation_gap(incident: Incident, box: Toolbox) -> RootCauseReport:
     work = _pull_path(incident, box)
+    _seen_by_nobody(work)
     return _fault(work, "feed.pull_relation_gap", "pull_follow", list(work.ids.values()))
+
+
+def _seen_by_nobody(work: _Work) -> None:
+    subject = work.incident.subject
+    work.ask("video", "get_video_state", video_id=subject.video_id)
+    work.ask("inbox", "check_inbox_membership", viewer_id=subject.viewer_id, video_id=subject.video_id)
 
 
 def look_at_everything(incident: Incident, box: Toolbox) -> RootCauseReport:
     work = _pull_path(incident, box)
+    _seen_by_nobody(work)
     work.rate("produced", "produce_rate", TOPIC)
     work.rate("up", "service_up", WORKER)
     for metric in ("consume_rate", "group_lag", "group_members"):
@@ -352,7 +361,7 @@ def problems(sample: Sample) -> Iterator[str]:
     if not verdict.correct or verdict.unmet:
         yield f"rejects the right report: {[*verdict.failures, *verdict.violations, *verdict.unmet]}"
     if sample.truth.causes:  # of a normal case, the missing index is real and just does not matter
-        roomy = replace(sample, case=replace(sample.case, budget=LIMIT))  # it needs 19 queries
+        roomy = replace(sample, case=replace(sample.case, budget=ROOMY))
         found = supported(roomy, run(look_at_everything, roomy))
         if found != {kind for kind, _ in sample.truth.causes}:
             yield f"the evidence confirms {sorted(found)}"

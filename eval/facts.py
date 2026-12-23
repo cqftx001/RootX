@@ -108,6 +108,10 @@ class Facts:
             if access.table == "user_follow"
         ]
 
+    @property
+    def author_id(self) -> str:
+        return self._incident.subject.author_id
+
     def about_complaint(self, tool: str) -> list[Any]:
         subject = self._incident.subject
         names = {"viewer_id", "author_id", "video_id"}
@@ -190,6 +194,14 @@ def _mode_is_pull(f: Facts) -> bool:
     )
 
 
+def _video_is_out(f: Facts) -> bool:
+    """And is still to be seen. An outbox keeps the entry of a deleted video for a while."""
+    return any(
+        d.exists and d.status == "PUBLISHED" and d.deleted_at is None and d.author_id == f.author_id
+        for d in f.about_complaint("get_video_state")
+    )
+
+
 def _shows(tool: str, field: str, value: bool = True) -> Check:
     return lambda f: any(getattr(d, field) is value for d in f.about_complaint(tool))
 
@@ -249,6 +261,8 @@ RULES: dict[str, Rules] = {
                 "get_fanout_mode": _mode_is_pull,
                 "check_follow_relation": _shows("check_follow_relation", "following"),
                 "check_pull_follow": _shows("check_pull_follow", "present", False),
+                "check_inbox_membership": _shows("check_inbox_membership", "present", False),
+                "get_video_state": _video_is_out,
                 "check_outbox_membership": _shows("check_outbox_membership", "present"),
             },
         ),

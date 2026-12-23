@@ -137,6 +137,11 @@ def pull_entry_missing(case: Casebook) -> Fact:
     return Fact(not pull.data.present, _ids(pull)) if pull else UNKNOWN
 
 
+def not_in_inbox(case: Casebook) -> Fact:
+    inbox = _subject(case)[3]
+    return Fact(not inbox.data.present, _ids(inbox)) if inbox else UNKNOWN
+
+
 def waits_in_outbox(case: Casebook) -> Fact:
     """The fan-out has done its part for a PULL author, so nothing in it can be the reason."""
     pulls, there = author_pulls(case), in_outbox(case)
@@ -207,7 +212,8 @@ consumption_held = _compared("consume_rate", GROUP, lambda ratio: ratio >= 1)
 
 
 def usual_arrivals_known(case: Casebook) -> bool:
-    return _series(case, "produce_rate", TOPIC)[0] is not None
+    usual = _series(case, "produce_rate", TOPIC)[0]
+    return usual is not None and _covered(usual)
 
 
 def backlog_grew(case: Casebook) -> Fact:

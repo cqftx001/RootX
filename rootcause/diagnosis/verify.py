@@ -90,11 +90,13 @@ HYPOTHESES = {
                 ("author_pulls", f.author_pulls),
                 ("in_outbox", f.in_outbox),
                 ("pull_entry_missing", f.pull_entry_missing),
+                ("not_in_inbox", f.not_in_inbox),
             ),
             distinguishes=(),
             refuted_by=(
                 ("author_pushes", lambda case: _negated(f.author_pulls(case))),
                 ("pull_entry_present", lambda case: _negated(f.pull_entry_missing(case))),
+                ("in_inbox", lambda case: _negated(f.not_in_inbox(case))),
             ),
         ),
     )

@@ -385,7 +385,7 @@ def test_two_faults_are_undone_together() -> None:
         fault.inject(None)
         fault.verify_injected()
         time.sleep(3)
-        fault.add(probe.Probe())
+        fault.add(probe.Probe(), lambda: None)
     finally:
         with experiment.uninterrupted():
             fault.recover()

@@ -35,6 +35,8 @@ from lab import recorder
 from lab.experiment import EVIDENCE, SCENARIOS, Params, evidence_of
 from rootcause.contracts.incident import Incident
 from rootcause.contracts.snapshot import SnapshotReading
+from rootcause.diagnosis.engine import diagnose
+from rootcause.diagnosis.search import search
 
 
 @pytest.mark.parametrize("scenario", [*CAUSES, "pull_author"])
@@ -84,6 +86,27 @@ def test_two_modes_at_once_prove_no_lost_relation(make: Make) -> None:
     split = author_mode("PULL") | {"cached_mode": "PUSH"}
     sample = make("pull_relation_gap", [*readings, reading("get_fanout_mode", {"author_id": "2"}, 60, split)])
     assert "insufficient_evidence:feed.pull_relation_gap" in judge(sample, solved(sample)).failures
+
+
+@pytest.mark.parametrize(
+    ("tool", "change"),
+    [
+        ("get_video_state", {"deleted_at": at(50).isoformat()}),
+        ("get_video_state", {"author_id": "4"}),
+        ("check_inbox_membership", {"present": True}),
+    ],
+)
+def test_a_lost_relation_explains_only_a_video_that_should_be_seen(
+    make: Make, tool: str, change: dict[str, Any]
+) -> None:
+    readings = [
+        r.model_copy(update={"data": r.data | change}) if r.tool == tool else r
+        for r in scene("pull_relation_gap")
+    ]
+    sample = make("pull_relation_gap", readings)
+    assert "insufficient_evidence:feed.pull_relation_gap" in judge(sample, solved(sample)).failures
+    found = run(lambda incident, box: diagnose(incident, box, search), sample).report
+    assert not found.root_causes
 
 
 def test_an_open_cause_has_to_be_named(make: Make) -> None:

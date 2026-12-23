@@ -149,6 +149,8 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
                 "get_fanout_mode": "PULL",
                 "check_follow_relation": "following",
                 "check_pull_follow": "absent",
+                "check_inbox_membership": "absent",
+                "get_video_state": "published",
                 "check_outbox_membership": "present",
             }
         ],
@@ -523,9 +525,13 @@ class Run:
     def _add_second(self, source: Probe, elapsed: float) -> None:
         if self.scenario == "index_then_worker" and not self.added and elapsed >= self.params.second_at:
             self.guard()
-            self.added = {"at": iso(now())}  # known even if what follows is interrupted
-            seen = self._fault.add(source) or {}
-            self.added |= seen | {"confirmed_at": iso(now())}
+
+            def begins() -> None:
+                self.added = {"at": iso(now())}  # known even if what follows is interrupted
+
+            seen = self._fault.add(source, begins)
+            if self.added:
+                self.added |= seen | {"confirmed_at": iso(now())}
 
     def _wait(self, traffic: Traffic) -> None:
         time.sleep(1)
