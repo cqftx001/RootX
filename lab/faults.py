@@ -1,0 +1,181 @@
+"""The injected faults. Each one is confirmed and undone with accounts the agent does not have."""
+
+import time
+from abc import ABC, abstractmethod
+from typing import Any, ClassVar
+
+from lab import probe, seed, services
+from lab.probe import Probe
+from lab.stages import Stage
+from lab.traffic import Traffic
+from rootcause.resources import INVENTORY
+
+
+class NotConfirmed(Exception):
+    """The lab is not in the state the injection or the recovery should have produced."""
+
+
+class Fault(ABC):
+    type: ClassVar[str]
+    target: ClassVar[str]
+    recovery: ClassVar[str]  # what recover() does, for the record
+
+    @abstractmethod
+    def inject(self, traffic: Traffic) -> None: ...
+
+    @abstractmethod
+    def verify_injected(self) -> dict[str, Any]:
+        """Raw values that prove the change, or NotConfirmed."""
+
+    @abstractmethod
+    def recover(self) -> None:
+        """Safe to repeat, and works from a new process: an interrupted run is recovered by the next one."""
+
+    @abstractmethod
+    def verify_recovered(self) -> dict[str, Any]: ...
+
+    @abstractmethod
+    def signature(self, baseline: Stage, symptom: Stage) -> dict[str, bool]:
+        """Observations that tell this fault from the others with the same symptom."""
+
+
+def slow_follower_query(baseline: Stage, symptom: Stage) -> bool:
+    return bool(
+        baseline.rows_per_query
+        and symptom.rows_per_query
+        and symptom.rows_per_query >= 10 * baseline.rows_per_query
+    )
+
+
+class MissingIndex(Fault):
+    type = "mysql.missing_index"
+    target = "user_follow.idx_followers"
+    recovery = "ALTER TABLE user_follow ADD INDEX idx_followers (followee_id, follower_id)"
+    table, index = target.split(".")
+
+    def inject(self, traffic: Traffic) -> None:
+        with probe.root_connection() as connection, connection.cursor() as cursor:
+            cursor.execute(f"ALTER TABLE {self.table} DROP INDEX {self.index}")
+
+    def verify_injected(self) -> dict[str, Any]:
+        return self._expect([self.index])
+
+    def recover(self) -> None:
+        if self.index not in probe.missing_indexes(self.table):
+            return
+        columns = ", ".join(INVENTORY.tables[self.table][self.index])
+        with probe.root_connection() as connection, connection.cursor() as cursor:
+            cursor.execute(f"ALTER TABLE {self.table} ADD INDEX {self.index} ({columns})")
+
+    def verify_recovered(self) -> dict[str, Any]:
+        return self._expect([])
+
+    def _expect(self, wanted: list[str]) -> dict[str, Any]:
+        missing = probe.missing_indexes(self.table)
+        if missing != wanted:
+            raise NotConfirmed(f"missing indexes are {missing}, expected {wanted}")
+        return {"missing_indexes": missing, "follower_plan": probe.follower_plan(seed.PUSH_AUTHORS[0])}
+
+    def signature(self, baseline: Stage, symptom: Stage) -> dict[str, bool]:
+        return {
+            "follower_query_examines_10x_rows": slow_follower_query(baseline, symptom),
+            "consumer_is_alive": symptom.min_members > 0 and symptom.consume_rate > 0,
+            # Not just slower than the arrivals: a harmless peak on top would look like that, too.
+            "consumer_is_slower_than_before": symptom.consume_rate < 0.8 * baseline.consume_rate,
+        }
+
+
+class WorkerDown(Fault):
+    type = "kafka.consumer_down"
+    target = "streamhub-worker"
+    recovery = "stop the worker if it still runs, then start it"
+
+    def inject(self, traffic: Traffic) -> None:
+        services.stop("worker")
+
+    def verify_injected(self) -> dict[str, Any]:
+        members = wait_for_members(0)
+        if services.owned_pid("worker") or services.healthy("worker"):
+            raise NotConfirmed("the worker still runs")
+        return {"worker_healthy": False, "members": members}
+
+    def recover(self) -> None:
+        # An interrupted injection may have signalled a worker that still answers and is about to exit.
+        services.stop("worker")
+        services.start("worker")
+
+    def verify_recovered(self) -> dict[str, Any]:
+        members = wait_for_members(1)
+        if not services.healthy("worker"):
+            raise NotConfirmed("the worker is not healthy")
+        return {"worker_healthy": True, "members": members}
+
+    def signature(self, baseline: Stage, symptom: Stage) -> dict[str, bool]:
+        return {
+            "group_has_no_members": symptom.max_members == 0,
+            "nothing_is_consumed": symptom.consume_rate == 0,
+            "arrivals_did_not_rise": symptom.produce_rate < 1.5 * baseline.produce_rate,
+        }
+
+
+class PublishSurge(Fault):
+    type = "traffic.surge"
+    target = "video.published"
+    recovery = "authors publish at the normal rate again"
+
+    def __init__(self, rate: float) -> None:
+        self.rate = rate
+        self._traffic: Traffic | None = None
+        self._normal = 0.0
+
+    def inject(self, traffic: Traffic) -> None:
+        self._traffic, self._normal = traffic, traffic.publish_rate
+        traffic.publish_rate = self.rate
+
+    def verify_injected(self) -> dict[str, Any]:
+        measured = produce_rate(seconds=5)
+        if measured < 2 * self._normal:
+            raise NotConfirmed(f"{measured:.1f} events/s arrive, normal is {self._normal}")
+        return {"measured_produce_rate": round(measured, 2)}
+
+    def recover(self) -> None:
+        if self._traffic:  # otherwise the process that made the surge is gone, and the surge with it
+            self._traffic.publish_rate = self._normal
+
+    def verify_recovered(self) -> dict[str, Any]:
+        # Accepted uploads still pass the transcoder for a moment after the authors have stopped.
+        limit = max(1.5 * self._normal, 1)
+        deadline = time.monotonic() + 60
+        while (measured := produce_rate(seconds=5)) > limit:
+            if time.monotonic() > deadline:
+                raise NotConfirmed(f"{measured:.1f} events/s still arrive")
+        return {"measured_produce_rate": round(measured, 2)}
+
+    def signature(self, baseline: Stage, symptom: Stage) -> dict[str, bool]:
+        return {
+            "arrivals_doubled": symptom.produce_rate >= 2 * baseline.produce_rate,
+            # At least five seconds of normal traffic; without it the delay arose somewhere else.
+            "events_are_waiting": symptom.max_lag - baseline.max_lag >= 5 * baseline.produce_rate,
+            "consumer_is_not_slower_than_before": symptom.consume_rate >= baseline.consume_rate,
+            "follower_query_is_unchanged": symptom.rows_per_query is not None
+            and baseline.rows_per_query is not None
+            and symptom.rows_per_query < 2 * baseline.rows_per_query,
+        }
+
+
+def wait_for_members(wanted: int, timeout: float = 60) -> int:
+    source = Probe()
+    deadline = time.monotonic() + timeout
+    while (members := source.reading().members) != wanted:
+        if time.monotonic() > deadline:
+            raise NotConfirmed(f"the fan-out group has {members} members, expected {wanted}")
+        time.sleep(0.5)
+    return members
+
+
+def produce_rate(seconds: float) -> float:
+    source = Probe()
+    first = source.reading()
+    time.sleep(seconds)
+    last = source.reading()
+    return (last.produced - first.produced) / (last.at - first.at)

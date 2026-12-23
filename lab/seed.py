@@ -1,4 +1,7 @@
-"""A small fixed data set for the following feed. The worker itself builds the timelines from Kafka events."""
+"""Fixed data for the following feed: a few named users, and enough followers for a missing index to hurt.
+
+The worker itself builds the timelines from Kafka events.
+"""
 
 import json
 import time
@@ -18,8 +21,34 @@ PULL_AUTHOR = 203
 PUSH_VIDEO = 303
 PULL_VIDEO = 304
 UNFINISHED_VIDEO = 305  # still transcoding
-FANS = range(1000, 1200)  # more followers, so that a follower page is worth an index
-MD5 = "0" * 32
+FANS = range(1000, 1200)
+
+# The load. Every fan follows 20 of the PUSH and 2 of the PULL authors, and 80 authors who never publish.
+# Those rows make the table large (2 million), which is what the index is for.
+LOAD_FANS = range(100_000, 120_000)
+LOAD_FANS_PER_AUTHOR = 2_000
+PUSH_AUTHORS = range(2_000, 2_200)
+PULL_AUTHORS = range(2_200, 2_220)
+QUIET_AUTHORS = range(10_000, 10_080)
+READERS = LOAD_FANS[-10:]  # the fan-out goes by id, so each of these is the last one some authors reach
+
+MEDIA_MD5 = "0" * 32  # known media, so that an upload publishes at once and needs no object storage
+MEDIA_SIZE = 1
+PASSWORD = "Lab-pass-123"  # of the lab's own accounts
+PASSWORD_HASH = "$2b$04$hxmqwFNeffWuc1bAJa6aVuCpZx5xbps5T1Fwj8dBUtGe2PPVtoLlG"
+
+TABLES = ("user_follow", "user_stat", "video_info", "video_media_file", "auth_account", "auth_session")
+# Not FLUSHALL: the api creates its Bloom filter once, at startup, and fails without it.
+FEED_KEYS = ("inbox:*", "outbox:*", "pull_follow:*", "fanout_mode:*", "feed:deleted:*", "pool:new")
+
+
+def fans_of(author: int) -> list[int]:
+    size = len(LOAD_FANS)
+    return [LOAD_FANS[(i * 10 + author * 7) % size] for i in range(LOAD_FANS_PER_AUTHOR)]
+
+
+def email(user: int) -> str:
+    return f"lab{user}@streamhub.test"
 
 
 def app_connection() -> pymysql.Connection:
@@ -51,8 +80,8 @@ def seed(timeout: float = 60) -> None:
         (UNFINISHED_VIDEO, PUSH_AUTHOR, "TRANSCODING", None),
     ]
     with app_connection() as connection, connection.cursor() as cursor:
-        for table in ("user_follow", "user_stat", "video_info"):
-            cursor.execute(f"DELETE FROM {table}")
+        for table in TABLES:
+            cursor.execute(f"TRUNCATE TABLE {table}")
         cursor.executemany(
             "INSERT INTO user_stat (user_id, follower_count, fanout_mode) VALUES (%s, %s, %s)",
             [
@@ -68,15 +97,23 @@ def seed(timeout: float = 60) -> None:
         cursor.executemany(
             "INSERT INTO video_info (id, author_id, title, md5, size_bytes, object_key, status, published_at,"
             " event_id) VALUES (%s, %s, 'lab', %s, 1, 'lab', %s, %s, %s)",
-            [(vid, author, MD5, status, at, str(uuid.uuid4())) for vid, author, status, at in videos],
+            [(vid, author, MEDIA_MD5, status, at, str(uuid.uuid4())) for vid, author, status, at in videos],
         )
+        seed_load(cursor)
         connection.commit()
+        cursor.execute("ANALYZE TABLE user_follow")
 
     redis = app_redis()
-    redis.flushall(target_nodes=RedisCluster.PRIMARIES)
+    for pattern in FEED_KEYS:
+        delete_keys(redis, pattern)
     # What the worker does when someone follows a PULL author.
     for user in (VIEWER, *FANS):
         redis.sadd(f"pull_follow:{user}", PULL_AUTHOR)
+    pipeline = redis.pipeline()
+    for author in PULL_AUTHORS:
+        for fan in fans_of(author):
+            pipeline.sadd(f"pull_follow:{fan}", author)
+    pipeline.execute()
 
     for video, author in ((PUSH_VIDEO, PUSH_AUTHOR), (PULL_VIDEO, PULL_AUTHOR)):
         publish(video, author, published.replace(tzinfo=UTC))
@@ -87,6 +124,42 @@ def seed(timeout: float = 60) -> None:
             return
         time.sleep(0.2)
     raise SystemExit("the worker did not build the timelines in time")
+
+
+def seed_load(cursor: pymysql.cursors.Cursor) -> None:
+    cursor.execute(
+        "INSERT INTO video_media_file"
+        " (md5, size_bytes, object_key, playback_key, cover_key, duration_seconds)"
+        " VALUES (%s, %s, 'lab', 'lab.mp4', 'lab.jpg', 1)",
+        (MEDIA_MD5, MEDIA_SIZE),
+    )
+    cursor.executemany(
+        "INSERT INTO user_stat (user_id, follower_count, fanout_mode) VALUES (%s, %s, %s)",
+        [(author, LOAD_FANS_PER_AUTHOR, "PUSH") for author in PUSH_AUTHORS]
+        + [(author, LOAD_FANS_PER_AUTHOR, "PULL") for author in PULL_AUTHORS],
+    )
+    cursor.executemany(
+        "INSERT INTO auth_account (id, email, password_hash, created_at, updated_at)"
+        " VALUES (%s, %s, %s, NOW(3), NOW(3))",
+        [(user, email(user), PASSWORD_HASH) for user in (*PUSH_AUTHORS, *PULL_AUTHORS, *READERS)],
+    )
+    cursor.execute(f"SET SESSION cte_max_recursion_depth = {len(LOAD_FANS)}")
+    cursor.execute(
+        "INSERT INTO user_follow (follower_id, followee_id) WITH RECURSIVE"
+        " fans (id) AS (SELECT %s UNION ALL SELECT id + 1 FROM fans WHERE id < %s),"
+        " authors (id) AS (SELECT %s UNION ALL SELECT id + 1 FROM authors WHERE id < %s)"
+        " SELECT fans.id, authors.id FROM fans, authors ORDER BY 1, 2",
+        (LOAD_FANS[0], LOAD_FANS[-1], QUIET_AUTHORS[0], QUIET_AUTHORS[-1]),
+    )
+    rows = sorted((fan, author) for author in (*PUSH_AUTHORS, *PULL_AUTHORS) for fan in fans_of(author))
+    cursor.executemany("INSERT INTO user_follow (follower_id, followee_id) VALUES (%s, %s)", rows)
+
+
+def delete_keys(redis: RedisCluster, pattern: str) -> None:
+    pipeline = redis.pipeline()
+    for key in redis.scan_iter(match=pattern, count=1000):
+        pipeline.delete(key)
+    pipeline.execute()
 
 
 def publish(video: int, author: int, at: datetime) -> None:

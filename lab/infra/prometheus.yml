@@ -9,6 +9,8 @@ scrape_configs:
         labels: { service: streamhub-api }
       - targets: ["host.docker.internal:18081"]
         labels: { service: streamhub-worker }
+      - targets: ["host.docker.internal:18082"]
+        labels: { service: streamhub-transcoder }
   - job_name: kafka
     static_configs:
       - targets: ["kafka-exporter:9308"]

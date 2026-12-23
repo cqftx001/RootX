@@ -68,3 +68,15 @@ GRANT SELECT (schema_name, digest, digest_text, count_star, sum_timer_wait, max_
     ON performance_schema.events_statements_summary_by_digest TO 'rootcause_ro'@'%'
 //
 GRANT EXECUTE ON PROCEDURE rootcause.explain_digest TO 'rootcause_ro'@'%'
+//
+-- What an operator would see of deployments and configuration changes. Only the lab writes it.
+CREATE TABLE IF NOT EXISTS rootcause.change_log (
+    id BIGINT AUTO_INCREMENT PRIMARY KEY,
+    changed_at DATETIME(3) NOT NULL,
+    service VARCHAR(64) NOT NULL,
+    kind VARCHAR(32) NOT NULL,
+    summary VARCHAR(255) NOT NULL,
+    INDEX idx_changed_at (changed_at)
+)
+//
+GRANT SELECT ON rootcause.change_log TO 'rootcause_ro'@'%'

@@ -1,9 +1,12 @@
-"""python -m lab up | seed | status | env | down | destroy
+"""python -m lab up | seed | status | env | experiment | runs | down | destroy
 
 up       start the infrastructure and StreamHub, create the read-only accounts, load the seed data
 seed     reload the seed data
 status   show what is running
 env      print the read-only connection settings for the agent
+experiment <scenario> [name=value ...]
+         missing_index, worker_down, publish_surge, no_fault or pull_author; see lab/experiment.py
+runs     count all experiments by outcome
 down     stop everything, keep the data
 destroy  stop everything and delete the lab's own volumes
 """
@@ -13,11 +16,12 @@ import os
 import subprocess
 import sys
 import time
+from functools import partial
 
 import httpx
 import pymysql
 
-from lab import seed, services
+from lab import experiment, probe, seed, services
 from lab.config import (
     AGENT_ENV,
     COMPOSE_FILE,
@@ -30,6 +34,7 @@ from lab.config import (
     STREAMHUB,
 )
 from rootcause.resources import INVENTORY
+from rootcause.tools.live import promql
 
 
 def docker(*args: str) -> str:
@@ -64,10 +69,16 @@ def check_running() -> None:
         "--filter",
         f"label=com.docker.compose.project={PROJECT}",
         "--format",
-        '{{.Label "com.docker.compose.service"}}',
+        '{{.Label "com.docker.compose.service"}} {{.ID}}',
     )
-    if missing := {"mysql", "redis-cluster", "kafka"} - set(listing.split()):
+    containers = dict(line.split() for line in listing.splitlines())
+    if missing := {"mysql", "redis-cluster", "kafka"} - set(containers):
         raise SystemExit(f"the lab is not running: {', '.join(sorted(missing))}")
+    # The Docker CLI may point at another machine. What answers on our port has to be that container.
+    with probe.root_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT @@hostname")
+        if (host := cursor.fetchone()[0]) != containers["mysql"]:
+            raise SystemExit(f"port {MYSQL_PORT} is served by {host}, not by the lab's MySQL")
 
 
 def build_streamhub() -> None:
@@ -83,7 +94,16 @@ def build_streamhub() -> None:
         raise SystemExit(f"{STREAMHUB} is at {head}, the lab needs {INVENTORY.commit}")
     if not all(services.jar(name).exists() for name in SERVICE_PORTS):
         subprocess.run(
-            ["mvn", "-B", "-q", "-DskipTests", "-pl", "streamhub-api,streamhub-worker", "-am", "package"],
+            [
+                "mvn",
+                "-B",
+                "-q",
+                "-DskipTests",
+                "-pl",
+                "streamhub-api,streamhub-worker,streamhub-transcoder",
+                "-am",
+                "package",
+            ],
             cwd=STREAMHUB,
             env=os.environ | {"JAVA_HOME": services.java_home()},
             check=True,
@@ -101,31 +121,61 @@ def create_accounts() -> None:
 def up() -> None:
     build_streamhub()
     compose("up", "-d", "--wait")
-    services.start("api")  # first: it runs Flyway and declares the Kafka topics
-    services.start("worker")
+    guard()  # the first write is the schema, by the api
+    for name in SERVICE_PORTS:  # the api first: it runs Flyway and declares the Kafka topics
+        services.start(name)
     create_accounts()
-    load_seed()
+    experiment.recover_leftover(guard)
+    seed.seed()
     wait_for_metrics()
     status()
 
 
-def load_seed() -> None:
+def guard() -> None:
+    """Before anything is changed: these are this checkout's volumes, behind this lab's ports."""
+    check_owner()
     check_running()
+
+
+def load_seed() -> None:
+    guard()
+    experiment.recover_leftover(guard)
     seed.seed()
 
 
+def run_experiment(scenario: str = "", *arguments: str) -> None:
+    if scenario not in experiment.SCENARIOS:
+        raise SystemExit(f"choose one of {', '.join(experiment.SCENARIOS)}")
+    try:
+        run = experiment.Run(scenario, experiment.Params.parse(list(arguments)), guard)
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    guard()
+    experiment.recover_leftover(guard)
+    truth = run.execute()
+    experiment.show(truth)
+    if truth["validity"] == "environment_failure":
+        raise SystemExit(1)
+
+
 def wait_for_metrics(timeout: float = 60) -> None:
-    """A rate needs two scrapes. Before that a healthy lab would look like a monitoring gap."""
-    ready = (
-        'sum(delta(kafka_consumergroup_current_offset{consumergroup="streamhub-feed-fanout"}[30s]))'
-        ' and sum(delta(kafka_topic_partition_current_offset{topic="video.published"}[30s]))'
-    )
+    """A rate needs two scrapes. Before that a healthy lab would look like a monitoring gap.
+
+    Asks for the agent's own expressions, as of one default step ago: a range query ends up to that much
+    before the end of its window.
+    """
+    missing = [("produce_rate", probe.TOPIC), ("consume_rate", probe.GROUP), ("group_lag", probe.GROUP)]
+    url = f"{AGENT_ENV['ROOTCAUSE_PROMETHEUS_URL']}/api/v1/query"
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        response = httpx.get(f"{AGENT_ENV['ROOTCAUSE_PROMETHEUS_URL']}/api/v1/query", params={"query": ready})
-        if response.json()["data"]["result"]:
-            return
-        time.sleep(1)
+        metric, target = missing[0]
+        params = {"query": promql(metric, target), "time": time.time() - 15}
+        if httpx.get(url, params=params).json()["data"]["result"]:
+            missing.pop(0)
+            if not missing:
+                return
+        else:
+            time.sleep(1)
     raise SystemExit("Prometheus did not collect the consumer metrics in time")
 
 
@@ -136,17 +186,19 @@ def status() -> None:
 
 
 def env() -> None:
+    """During an experiment this is how an agent gets to the fault. Afterwards there must be none left."""
+    if experiment.quarantine_file().exists():
+        raise SystemExit("the lab is quarantined; run destroy and up")
+    if experiment.active_file().exists() and not experiment.observable():
+        raise SystemExit("an experiment left its fault behind, or is undoing it; if none runs, use seed")
     for key, value in AGENT_ENV.items():
         print(f"export {key}={value}")
 
 
 def down(*args: str) -> None:
     failures = []
-    for step in (
-        lambda: services.stop("worker"),
-        lambda: services.stop("api"),
-        lambda: compose("down", *args),
-    ):
+    stops = [partial(services.stop, name) for name in reversed(SERVICE_PORTS)]
+    for step in (*stops, partial(compose, "down", *args)):
         try:
             step()
         except (SystemExit, subprocess.CalledProcessError) as error:  # still clean up the rest
@@ -155,20 +207,28 @@ def down(*args: str) -> None:
         raise SystemExit("\n".join(failures))
 
 
+def destroy() -> None:
+    down("--volumes")
+    for file in (experiment.active_file(), experiment.quarantine_file()):  # the faulty data is gone
+        file.unlink(missing_ok=True)
+
+
 COMMANDS = {
     "up": up,
     "seed": load_seed,
     "status": status,
     "env": env,
     "down": down,
-    "destroy": lambda: down("--volumes"),
+    "destroy": destroy,
+    "experiment": run_experiment,
+    "runs": experiment.report,
 }
 
-READ_ONLY = {"status", "env"}
+READ_ONLY = {"status", "env", "runs"}
 
 
 def main(argv: list[str]) -> None:
-    if len(argv) != 1 or argv[0] not in COMMANDS:
+    if not argv or argv[0] not in COMMANDS or (len(argv) > 1 and argv[0] != "experiment"):
         raise SystemExit(__doc__)
     if argv[0] in READ_ONLY:
         return COMMANDS[argv[0]]()
@@ -179,7 +239,7 @@ def main(argv: list[str]) -> None:
         except BlockingIOError:
             raise SystemExit("another lab command is running") from None
         check_owner()
-        COMMANDS[argv[0]]()
+        COMMANDS[argv[0]](*argv[1:])
 
 
 if __name__ == "__main__":

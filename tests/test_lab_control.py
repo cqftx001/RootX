@@ -37,6 +37,14 @@ def test_a_reused_pid_is_never_signalled(state: Path, monkeypatch: pytest.Monkey
     assert not (state / "api.json").exists()
 
 
+def test_the_identity_of_a_process_does_not_depend_on_the_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = set()
+    for zone in ("UTC", "America/Los_Angeles"):
+        monkeypatch.setenv("TZ", zone)
+        names.add(services.process_identity(os.getpid()))
+    assert len(names) == 1 and names != {""}
+
+
 def test_a_process_that_is_already_gone_counts_as_stopped(
     state: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -68,7 +76,26 @@ def test_a_foreign_process_on_the_port_stops_the_start(state: Path, monkeypatch:
         services.start("api")
 
 
-@pytest.mark.parametrize("command", ["up", "seed", "down", "destroy"])
+def test_services_ignore_the_settings_of_the_shell(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started: dict[str, Any] = {}
+
+    class Process:
+        pid = os.getpid()
+
+        def __init__(self, _: list[str], env: dict[str, str], **__: Any) -> None:
+            started.update(env)
+
+    monkeypatch.setenv("SPRING_DATASOURCE_URL", "jdbc:mysql://shared/streamhub")
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-Dspring.datasource.url=jdbc:mysql://shared/streamhub")
+    monkeypatch.setattr(services, "java_home", lambda: "/java")
+    monkeypatch.setattr(services, "process_identity", lambda _: "java")
+    monkeypatch.setattr(services.subprocess, "Popen", Process)
+    services._launch("api")
+    assert "shared" not in " ".join(started.values())
+    assert (started["MYSQL_HOST"], started["MYSQL_PORT"]) == ("127.0.0.1", str(services.MYSQL_PORT))
+
+
+@pytest.mark.parametrize("command", ["up", "seed", "experiment", "down", "destroy"])
 @pytest.mark.parametrize("owner", ["/somewhere/else", ""])
 def test_volumes_of_another_checkout_are_left_alone(
     state: Path, monkeypatch: pytest.MonkeyPatch, command: str, owner: str
@@ -84,11 +111,42 @@ def test_own_volumes_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     control.check_owner()
 
 
-def test_seeding_needs_the_labs_own_containers(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(control, "docker", lambda *_: "kafka\nredis-cluster")
+def test_changes_need_the_labs_own_containers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        control, "docker", lambda what, *_: "" if what == "volume" else "kafka 1\nredis-cluster 2"
+    )
     monkeypatch.setattr(control.seed, "seed", lambda: pytest.fail("wrote to an unknown database"))
-    with pytest.raises(SystemExit, match="not running: mysql"):
-        control.load_seed()
+    monkeypatch.setattr(
+        control.experiment.Run, "execute", lambda _: pytest.fail("injected into an unknown lab")
+    )
+    for command in (control.load_seed, lambda: control.run_experiment("worker_down")):
+        with pytest.raises(SystemExit, match="not running: mysql"):
+            command()
+
+
+def test_another_mysql_on_the_labs_port_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Elsewhere:
+        """Connection and cursor of a server that is not the container Docker listed."""
+
+        def __enter__(self) -> "Elsewhere":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def cursor(self) -> "Elsewhere":
+            return self
+
+        def execute(self, _: str) -> None:
+            pass
+
+        def fetchone(self) -> tuple[str]:
+            return ("another-host",)
+
+    monkeypatch.setattr(control, "docker", lambda *_: "mysql abc\nkafka 1\nredis-cluster 2")
+    monkeypatch.setattr(control.probe, "root_connection", Elsewhere)
+    with pytest.raises(SystemExit, match="served by another-host"):
+        control.check_running()
 
 
 def test_one_failed_step_does_not_stop_the_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -107,7 +165,7 @@ def test_one_failed_step_does_not_stop_the_cleanup(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(control, "compose", compose)
     with pytest.raises(SystemExit, match=r"worker did not stop\n.*docker"):
         control.down("--volumes")
-    assert done == ["worker", "api", ("down", "--volumes")]
+    assert done == ["transcoder", "worker", "api", ("down", "--volumes")]
 
 
 def test_commands_do_not_overlap(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:

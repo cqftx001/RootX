@@ -28,6 +28,7 @@ uv run lint-imports
 uv run pytest
 uv run python -m lab up        # 启动隔离的实验环境，down 停止，destroy 连同数据卷删除
 uv run pytest -m lab           # 需要实验环境的测试
+uv run python -m lab experiment <场景>   # 注入、测量、恢复一次；runs 统计所有实验
 uv run python scripts/verify_streamhub.py <StreamHub 源码目录>
 uv run python -m rootcause.contracts.schemas   # 契约变化后重新生成 docs/schemas
 ```
