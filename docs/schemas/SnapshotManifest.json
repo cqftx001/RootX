@@ -1,0 +1,89 @@
+{
+  "$defs": {
+    "SamplingCost": {
+      "additionalProperties": false,
+      "description": "What the recording itself asked of the sources.",
+      "properties": {
+        "period_seconds": {
+          "exclusiveMinimum": 0,
+          "title": "Period Seconds",
+          "type": "number"
+        },
+        "readings": {
+          "minimum": 0,
+          "title": "Readings",
+          "type": "integer"
+        },
+        "failed": {
+          "minimum": 0,
+          "title": "Failed",
+          "type": "integer"
+        },
+        "total_ms": {
+          "minimum": 0,
+          "title": "Total Ms",
+          "type": "integer"
+        },
+        "max_ms": {
+          "minimum": 0,
+          "title": "Max Ms",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "period_seconds",
+        "readings",
+        "failed",
+        "total_ms",
+        "max_ms"
+      ],
+      "title": "SamplingCost",
+      "type": "object"
+    }
+  },
+  "additionalProperties": false,
+  "properties": {
+    "format_version": {
+      "const": "1",
+      "default": "1",
+      "title": "Format Version",
+      "type": "string"
+    },
+    "snapshot_id": {
+      "minLength": 1,
+      "title": "Snapshot Id",
+      "type": "string"
+    },
+    "as_of": {
+      "format": "date-time",
+      "title": "As Of",
+      "type": "string"
+    },
+    "streamhub_commit": {
+      "minLength": 1,
+      "title": "Streamhub Commit",
+      "type": "string"
+    },
+    "readings_sha256": {
+      "minLength": 1,
+      "title": "Readings Sha256",
+      "type": "string"
+    },
+    "sampling": {
+      "additionalProperties": {
+        "$ref": "#/$defs/SamplingCost"
+      },
+      "title": "Sampling",
+      "type": "object"
+    }
+  },
+  "required": [
+    "snapshot_id",
+    "as_of",
+    "streamhub_commit",
+    "readings_sha256",
+    "sampling"
+  ],
+  "title": "SnapshotManifest",
+  "type": "object"
+}

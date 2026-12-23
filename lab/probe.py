@@ -38,12 +38,13 @@ class QueryCost:
 
 
 def root_connection() -> pymysql.Connection:
+    """Without a default schema, like the agent: otherwise the experimenter's own statements would turn up
+    among StreamHub's in the statement statistics, and give the experiment away."""
     return pymysql.connect(
         host="127.0.0.1",
         port=MYSQL_PORT,
         user="root",
         password="root",
-        database="streamhub",
         init_command="SET time_zone = '+00:00'",
         autocommit=True,
     )
@@ -117,7 +118,7 @@ def follower_page() -> QueryCost | None:
 def follower_plan(author: int) -> dict[str, object]:
     with root_connection() as connection, connection.cursor() as cursor:
         cursor.execute(
-            "EXPLAIN FORMAT=JSON SELECT follower_id FROM user_follow"
+            "EXPLAIN FORMAT=JSON SELECT follower_id FROM streamhub.user_follow"
             " WHERE followee_id = %s AND follower_id > 0 ORDER BY follower_id LIMIT 501",
             (author,),
         )

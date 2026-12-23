@@ -45,6 +45,7 @@ ignore = ["RUF001", "RUF002", "RUF003", "RUF012"]
 
 [tool.importlinter]
 root_packages = ["rootcause", "lab", "eval"]
+include_external_packages = true
 
 # docs/design.md 5: the agent must not reach the fault injector, the ground truth or the oracle.
 [[tool.importlinter.contracts]]
@@ -52,6 +53,13 @@ name = "The agent never imports the lab or the evaluator"
 type = "forbidden"
 source_modules = ["rootcause"]
 forbidden_modules = ["lab", "eval"]
+
+# A replay must not be able to ask the running system, not even through something it imports.
+[[tool.importlinter.contracts]]
+name = "The replay never imports a live source"
+type = "forbidden"
+source_modules = ["rootcause.tools.replay", "rootcause.tools.snapshot"]
+forbidden_modules = ["rootcause.tools.live", "confluent_kafka", "httpx", "pymysql", "redis"]
 
 [[tool.importlinter.contracts]]
 name = "The resource inventory never imports the contracts"

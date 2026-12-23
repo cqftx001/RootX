@@ -9,6 +9,7 @@ from rootcause.contracts.base import ToolError, ToolResult
 from rootcause.contracts.diagnosis import EscalationReason, Hypothesis, RootCauseReport
 from rootcause.contracts.evidence import Evidence
 from rootcause.contracts.incident import Incident, IncidentRequest
+from rootcause.contracts.snapshot import SnapshotIncident, SnapshotManifest, SnapshotReading
 
 EXPORTED: dict[str, type[BaseModel]] = {
     "IncidentRequest": IncidentRequest,
@@ -17,6 +18,9 @@ EXPORTED: dict[str, type[BaseModel]] = {
     "Hypothesis": Hypothesis,
     "EscalationReason": EscalationReason,
     "RootCauseReport": RootCauseReport,
+    "SnapshotIncident": SnapshotIncident,
+    "SnapshotManifest": SnapshotManifest,
+    "SnapshotReading": SnapshotReading,
     "ToolError": ToolError,
     "ToolResult": ToolResult[JsonValue],  # the envelope; each tool adds its own data type
 }

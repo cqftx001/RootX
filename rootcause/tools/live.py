@@ -27,6 +27,7 @@ from rootcause.tools.toolbox import Observation
 
 SCHEMA = "streamhub"
 _CLOCK_SKEW = timedelta(seconds=5)
+_MAX_CHANGES = 50
 
 # Offsets are gauges that can go back (an offset reset, a recreated topic). rate() would read that as traffic
 # and delta() as negative traffic, so a window with a step back has no rate at all: a gap, not a number.
@@ -68,6 +69,9 @@ class LiveBackend:
     def __init__(self, settings: ReadOnlySettings) -> None:
         self._settings = settings
 
+    def now(self) -> datetime:
+        return datetime.now(UTC)
+
     def run(self, tool: str, args: Any, timeout: float) -> Observation:
         observed_at = datetime.now(UTC)
         call = _Call(self._settings, min(timeout, self._settings.timeout_seconds))
@@ -95,6 +99,8 @@ class LiveBackend:
             observed_at = data.samples[-1].at
             steps = (args.window.end - args.window.start).total_seconds() // args.step_seconds
             complete = len(data.samples) > steps
+        elif isinstance(data, m.ChangeLog):
+            complete = len(data.changes) < _MAX_CHANGES
         available_at = max(observed_at, datetime.now(UTC))
         return Observation(data, observed_at=observed_at, available_at=available_at, complete=complete)
 
@@ -118,6 +124,7 @@ class _Call:
             "mysql_top_digests": self._top_digests,
             "mysql_explain": self._explain,
             "mysql_table_indexes": self._table_indexes,
+            "change_log": self._change_log,
             "prom_query_range": self._range,
         }
         return tools[tool](args)
@@ -192,6 +199,10 @@ class _Call:
         )
 
     def _top_digests(self, args: m.TopDigestsArgs) -> m.DigestList:
+        if args.window:  # MySQL only has the totals of this moment
+            raise ToolFailure(
+                ErrorCode.SOURCE_UNAVAILABLE, "mysql keeps no earlier statement statistics", no_data=True
+            )
         rows = self._query(
             "SELECT digest, digest_text, count_star, sum_timer_wait, max_timer_wait, sum_rows_examined,"
             " sum_rows_sent, first_seen FROM performance_schema.events_statements_summary_by_digest"
@@ -240,6 +251,25 @@ class _Call:
             indexes.setdefault(row["name"], []).append(row["col"])
         missing = [name for name in INVENTORY.tables[args.table] if name not in indexes]
         return m.TableIndexes(table=args.table, indexes=indexes, missing=missing)
+
+    def _change_log(self, args: m.ChangeLogArgs) -> m.ChangeLog:
+        rows = self._query(
+            "SELECT changed_at, service, kind, summary FROM rootcause.change_log"
+            " WHERE changed_at BETWEEN UTC_TIMESTAMP(3) - INTERVAL %s MINUTE AND UTC_TIMESTAMP(3)"
+            " ORDER BY changed_at DESC, id DESC LIMIT %s",
+            (args.minutes, _MAX_CHANGES),
+        )
+        return m.ChangeLog(
+            changes=[
+                m.Change(
+                    at=_utc(row["changed_at"]),
+                    service=row["service"],
+                    kind=row["kind"],
+                    summary=row["summary"],
+                )
+                for row in rows
+            ]
+        )
 
     # ---- Redis ----
 

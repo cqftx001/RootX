@@ -43,6 +43,9 @@ class ScriptedBackend:
         self.answers = list(answers)
         self.calls: list[tuple[str, Any]] = []
 
+    def now(self) -> datetime:
+        return NOW
+
     def run(self, tool: str, args: Any, timeout: float) -> Observation:
         self.calls.append((tool, timeout))
         answer = self.answers.pop(0)

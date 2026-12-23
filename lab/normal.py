@@ -3,7 +3,7 @@
 import time
 from typing import Any
 
-from lab import seed
+from lab import probe, seed
 from lab.traffic import Client
 
 PAGE = 10
@@ -35,18 +35,19 @@ def pull_author() -> dict[str, Any]:
         video = publish(author)
         first_page, _ = page()
         older_page, _ = page(old_cursor)
-        with seed.app_connection() as connection, connection.cursor() as cursor:
+        with probe.root_connection() as connection, connection.cursor() as cursor:
             cursor.execute(
-                "SELECT COUNT(*) FROM user_follow WHERE follower_id = %s AND followee_id = %s",
+                "SELECT COUNT(*) FROM streamhub.user_follow WHERE follower_id = %s AND followee_id = %s",
                 (viewer, author),
             )
             following = cursor.fetchone()[0] == 1
-            cursor.execute("SELECT fanout_mode FROM user_stat WHERE user_id = %s", (author,))
+            cursor.execute("SELECT fanout_mode FROM streamhub.user_stat WHERE user_id = %s", (author,))
             mode = cursor.fetchone()[0]
         result = {
             "viewer_id": str(viewer),
             "author_id": str(author),
             "video_id": video,
+            "old_cursor": old_cursor,
             "mode": mode,
             "following": following,
             "in_pull_follow": bool(redis.sismember(f"pull_follow:{viewer}", author)),

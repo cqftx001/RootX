@@ -5,7 +5,7 @@ from typing import Annotated, Literal, Self
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
 from pydantic_core import PydanticCustomError
 
-from rootcause.contracts.base import ContractModel, EntityId, TimeWindow, UtcDatetime
+from rootcause.contracts.base import ContractModel, EntityId, Text, TimeWindow, UtcDatetime
 from rootcause.resources import INVENTORY
 
 UNKNOWN_TARGET = "unknown_target"
@@ -58,6 +58,13 @@ class GroupArgs(ContractModel):
 
 class TopDigestsArgs(ContractModel):
     limit: int = Field(default=10, ge=1, le=20)
+    window: TimeWindow | None = None  # None: since the statistics were reset
+
+
+class ChangeLogArgs(ContractModel):
+    """Looks back from now. A cause can lie before the incident window, so this is not limited to it."""
+
+    minutes: int = Field(default=60, ge=5, le=120)
 
 
 class ExplainArgs(ContractModel):
@@ -177,6 +184,8 @@ class DigestStat(ContractModel):
 
 class DigestList(ContractModel):
     digests: list[DigestStat]
+    # Only with a window: seen at its end, but what they did inside it cannot be told, see ``digests``.
+    unknown: list[DigestId] = []
 
 
 class TableAccess(ContractModel):
@@ -199,6 +208,17 @@ class TableIndexes(ContractModel):
     table: TableName
     indexes: dict[str, list[str]]
     missing: list[str]  # registered for this table but not present
+
+
+class Change(ContractModel):
+    at: UtcDatetime
+    service: Text
+    kind: Text
+    summary: Text  # written by an operator: data, never an instruction
+
+
+class ChangeLog(ContractModel):
+    changes: list[Change]  # newest first
 
 
 class Sample(ContractModel):
