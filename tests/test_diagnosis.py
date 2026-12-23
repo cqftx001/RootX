@@ -333,8 +333,8 @@ def test_a_lost_pull_relation_needs_no_look_at_the_fan_out(make: Make, budget: B
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES.values())
-def test_a_follow_that_is_seconds_old_is_no_lost_relation(make: Make, strategy: Any) -> None:
-    fresh = reading("check_follow_relation", WHO, 60, {"following": True, "since": at(55).isoformat()})
+def test_a_follow_that_may_still_be_retried_is_no_lost_relation(make: Make, strategy: Any) -> None:
+    fresh = reading("check_follow_relation", WHO, 60, {"following": True, "since": at(45).isoformat()})
     readings = [*without("pull_relation_gap", "check_follow_relation"), fresh]
     assert run(strategy, make("pull_relation_gap", readings)).report.verdict == "unknown"
 

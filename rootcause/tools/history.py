@@ -68,9 +68,8 @@ class StatementHistory:
         try:
             return statements(self.readings(), args.window, args.limit, MAX_AGE)
         except ToolFailure as failure:
-            if failure.code not in (ErrorCode.NOT_IN_SNAPSHOT, ErrorCode.STALE_DATA):
-                raise
-            message = "the statement statistics were not read before and after this window"
+            message = f"the statement statistics of this window are not known: {failure.message}"
+            # no_data: whatever went wrong back then, MySQL can be asked about the present.
             raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, message, no_data=True) from None
 
 

@@ -7,7 +7,8 @@
 
 [limits]
 delivery_seconds = 5    # from publishing to the inbox; healthy deliveries took 1.9 seconds at most
-settling_seconds = 10   # from a follow to the set of PULL authors, which the worker fills like the others here
+settling_seconds = 20   # from a follow to the set of PULL authors; read from the code, not measured: after a
+                        # failure, StreamHub tries again 10 seconds later, and looks for such rows every 5
 storing_seconds = 10    # from Redis to MySQL; a routine restart of the worker took 4 seconds at most
 outage_seconds = 10     # the worker has to be gone that long: a routine restart took 4 seconds at most
 covered = 0.8           # of the samples of a window have to be there for an average

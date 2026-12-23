@@ -10,6 +10,7 @@ import pytest
 from pydantic import ValidationError
 from scenes import FANOUT, TWO, Make, at, statements
 
+from eval.cases import LIMIT
 from rootcause import cli
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import ErrorCode, TimeWindow
@@ -20,10 +21,12 @@ from rootcause.diagnosis.engine import STRATEGIES
 from rootcause.diagnosis.table import RULES, RULES_HASH, RuleTable
 from rootcause.diagnosis.verify import judge_named
 from rootcause.tools import models as m
+from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.errors import ToolFailure
 from rootcause.tools.history import KEEP, BusyError, StatementHistory, watch
 from rootcause.tools.live import LiveBackend
-from rootcause.tools.toolbox import Observation
+from rootcause.tools.replay import ReplayBackend
+from rootcause.tools.toolbox import Observation, Toolbox
 
 NOW = datetime(2026, 12, 23, 10, 0, 3, tzinfo=UTC)
 SECRET = "hunter2-of-the-lab"
@@ -231,8 +234,35 @@ def test_a_reading_that_failed_is_not_replaced_by_an_older_one(tmp_path: Path) -
     gap = StatementHistory(tmp_path / "gap.jsonl")
     for one in (statements(0, 1, 1), statements(30, 2, 2)):
         gap.add(one)
-    with pytest.raises(ToolFailure, match="not read before and after"):
+    with pytest.raises(ToolFailure, match="too old"):
         gap.window(asked.model_copy(update={"window": TimeWindow(start=at(25), end=at(45))}))
+
+
+def test_a_failure_in_the_history_does_not_stop_questions_to_mysql(make: Make, tmp_path: Path) -> None:
+    """MySQL timed out while the baseline was read. By now it answers again."""
+    sample = make("missing_index")
+    file = tmp_path / "h.jsonl"
+    file.write_text("{}\n")
+
+    class Recovered(ReplayBackend):
+        def run(self, tool: str, args: Any, timeout: float) -> Observation:
+            if tool == "mysql_top_digests" and args.window:
+                return StatementHistory(file).window(args)
+            return super().run(tool, args, timeout)
+
+    incident = sample.snapshot.incident
+    tools = Toolbox(
+        run_id="t",
+        scope=sample.snapshot.scope,
+        window=incident.window,
+        baseline=incident.baseline,
+        budget=BudgetMeter(LIMIT),
+        backend=Recovered(sample.snapshot),
+    )
+    report = STRATEGIES["search"](incident, tools)
+    assert report.verdict == "unknown"
+    assert "user_follow: missing idx_followers" in {e.summary for e in tools.evidence.values()}
+    assert not any("mysql 不可用" in text for text in report.unknowns)
 
 
 def test_only_one_writes_a_history(tmp_path: Path) -> None:
