@@ -25,7 +25,7 @@ from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Toolbox
 
-LIMIT = Budget(calls=20, heavy_calls=2, tokens=0, wall_ms=120_000)  # plan 13.4, the same for everybody
+LIMIT = Budget(calls=20, heavy_calls=2, tokens=30_000, wall_ms=120_000)  # plan 13.4, the same for everybody
 
 
 @dataclass(frozen=True)
