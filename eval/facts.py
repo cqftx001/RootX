@@ -1,0 +1,257 @@
+"""What the cited evidence shows, worked out from the tool results. The agent's skills, thresholds and
+summaries are not used: a mistake in them must not be able to confirm itself."""
+
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
+from datetime import datetime
+from statistics import fmean
+from typing import Any
+
+from rootcause.contracts.base import TimeWindow
+from rootcause.contracts.incident import Incident
+from rootcause.tools import models as m
+
+GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
+FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
+
+
+@dataclass(frozen=True)
+class Fact:
+    """A successful call that the oracle has repeated on the recording."""
+
+    tool: str
+    args: Any
+    data: Any
+    observed_at: datetime
+
+
+class Facts:
+    """The facts behind some evidence ids, seen from one incident."""
+
+    def __init__(self, facts: Iterable[Fact], incident: Incident, statements: dict[str, str]) -> None:
+        self._facts = list(facts)
+        self._incident = incident
+        self._statements = statements
+
+    def of(self, tool: str, **args: object) -> list[Any]:
+        """States, as seen during the incident. What was true before it does not explain it."""
+        return [
+            f.data
+            for f in self._facts
+            if f.tool == tool
+            and f.observed_at >= self._incident.window.start
+            and all(getattr(f.args, name) == value for name, value in args.items())
+        ]
+
+    def values(self, metric: str, target: str, window: TimeWindow) -> list[float]:
+        """In the order of time, each instant once, however the window was split over the evidence."""
+        samples = {
+            sample.at: sample.value
+            for f in self._facts
+            if f.tool == "prom_query_range"
+            and (f.args.metric, f.args.target) == (metric, target)
+            and _within(f.args.window, window)
+            for sample in f.data.samples
+        }
+        return [samples[at] for at in sorted(samples)]
+
+    def before(self, metric: str, target: str) -> list[float]:
+        return self.values(metric, target, self._incident.baseline)
+
+    def during(self, metric: str, target: str) -> list[float]:
+        return self.values(metric, target, self._incident.window)
+
+    def ratio(self, metric: str, target: str) -> float | None:
+        """Average rate of the incident compared with before. None: one of the two is not in evidence."""
+        before, during = self.before(metric, target), self.during(metric, target)
+        return fmean(during) / fmean(before) if before and during and fmean(before) else None
+
+    def rows_per_page(self, window: TimeWindow) -> float | None:
+        """From the evidence that saw most of them, if there are several pieces."""
+        rows = [
+            row
+            for f in self._facts
+            if f.tool == "mysql_top_digests" and f.args.window and _within(f.args.window, window)
+            for row in f.data.digests
+            if row.statement.startswith(FOLLOWER_PAGE) and row.executions
+        ]
+        most = max(rows, key=lambda row: (row.executions, row.rows_examined), default=None)
+        return most.rows_examined / most.executions if most else None
+
+    def page_growth(self) -> float | None:
+        before = self.rows_per_page(self._incident.baseline)
+        during = self.rows_per_page(self._incident.window)
+        return during / before if before and during else None
+
+    def page_plans(self) -> list[m.TableAccess]:
+        """How MySQL reads user_follow for the follower page. Other statements read that table, too."""
+        return [
+            access
+            for plan in self.of("mysql_explain")
+            if self._statements.get(plan.digest_id, "").startswith(FOLLOWER_PAGE)
+            for access in plan.accesses
+            if access.table == "user_follow"
+        ]
+
+    def about_complaint(self, tool: str) -> list[Any]:
+        subject = self._incident.subject
+        names = {"viewer_id", "author_id", "video_id"}
+        return [
+            f.data
+            for f in self._facts
+            if f.tool == tool
+            and f.observed_at >= self._incident.window.start
+            and all(
+                getattr(f.args, n) == getattr(subject, n) for n in names & type(f.args).model_fields.keys()
+            )
+        ]
+
+
+def _within(inner: TimeWindow, outer: TimeWindow) -> bool:
+    return outer.start <= inner.start and inner.end <= outer.end
+
+
+type Check = Callable[[Facts], bool]
+
+
+def _at_least(value: float | None, limit: float) -> bool:
+    return value is not None and value >= limit
+
+
+def _below(value: float | None, limit: float) -> bool:
+    return value is not None and value < limit
+
+
+def _index_is_gone(f: Facts) -> bool:
+    return any("idx_followers" in d.missing for d in f.of("mysql_table_indexes", table="user_follow"))
+
+
+def _no_index_is_gone(f: Facts) -> bool:
+    found = f.of("mysql_table_indexes", table="user_follow")
+    return bool(found) and not any(d.missing for d in found)
+
+
+def _page_avoids_index(f: Facts) -> bool:
+    plans = f.page_plans()
+    return bool(plans) and all(access.key != "idx_followers" for access in plans)
+
+
+def _group_is_empty(f: Facts) -> bool:
+    return any(d.members == 0 for d in f.of("kafka_group_describe", group=GROUP))
+
+
+def _group_has_members(f: Facts) -> bool:
+    return any(d.members for d in f.of("kafka_group_describe", group=GROUP))
+
+
+def _ends_at_zero(metric: str, target: str) -> Check:
+    return lambda f: f.during(metric, target)[-1:] == [0]
+
+
+def _lag_grows(f: Facts) -> bool:
+    """By five seconds of normal traffic at least, as the lab demands of a surge."""
+    lag, normal = f.during("group_lag", GROUP), f.before("produce_rate", TOPIC)
+    if not lag or not normal:
+        return False
+    # Without the time before, the start of the incident has to do.
+    return max(lag) - max(f.before("group_lag", GROUP) or lag[:1]) >= 5 * fmean(normal)
+
+
+def _consumes_less(f: Facts) -> bool:
+    ratio = f.ratio("consume_rate", GROUP)
+    return ratio is not None and 0 < ratio < 1
+
+
+def _consumes_less_or_nothing(f: Facts) -> bool:
+    """For a short window, a consumer that is stuck in one slow query shows as nothing at all."""
+    return _below(f.ratio("consume_rate", GROUP), 1)
+
+
+def _mode_is_pull(f: Facts) -> bool:
+    return any(d.stored_mode == "PULL" for d in f.about_complaint("get_fanout_mode"))
+
+
+def _shows(tool: str, field: str) -> Check:
+    return lambda f: any(getattr(d, field) for d in f.about_complaint(tool))
+
+
+@dataclass(frozen=True)
+class Rules:
+    """``accepted``: any one of these sets confirms the cause. ``excludes``: what rules out its look-alikes.
+    The names say which tool shows it, as in the ground truth of the lab."""
+
+    accepted: tuple[dict[str, Check], ...]
+    excludes: tuple[dict[str, Check], ...] = ()
+
+
+_GROWTH = "mysql_top_digests"
+RULES: dict[str, Rules] = {
+    "mysql.missing_index": Rules(
+        accepted=(
+            {"mysql_table_indexes": _index_is_gone, "mysql_explain": _page_avoids_index},
+            {"mysql_table_indexes": _index_is_gone, _GROWTH: lambda f: _at_least(f.page_growth(), 10)},
+        ),
+        excludes=(
+            {"kafka_group_describe": _group_has_members},
+            {"prom_query_range:consume_rate": _consumes_less},
+        ),
+    ),
+    "kafka.consumer_down": Rules(
+        accepted=(
+            {
+                "kafka_group_describe": _group_is_empty,
+                "prom_query_range:service_up": _ends_at_zero("service_up", WORKER),
+            },
+            {
+                "prom_query_range:group_members": _ends_at_zero("group_members", GROUP),
+                "prom_query_range:service_up": _ends_at_zero("service_up", WORKER),
+            },
+        ),
+        excludes=({"prom_query_range:produce_rate": lambda f: _below(f.ratio("produce_rate", TOPIC), 1.5)},),
+    ),
+    "traffic.surge": Rules(
+        accepted=(
+            {
+                "prom_query_range:produce_rate": lambda f: _at_least(f.ratio("produce_rate", TOPIC), 2),
+                "prom_query_range:consume_rate": lambda f: _at_least(f.ratio("consume_rate", GROUP), 1),
+                "prom_query_range:group_lag": _lag_grows,
+            },
+        ),
+        excludes=(
+            {"mysql_table_indexes": _no_index_is_gone},
+            {_GROWTH: lambda f: _below(f.page_growth(), 2)},
+            {"kafka_group_describe": _group_has_members},
+        ),
+    ),
+}
+# The PULL author of N01: the video is where a PULL fan gets it from. The empty inbox alone proves nothing.
+NORMAL = Rules(
+    accepted=(
+        {
+            "get_fanout_mode": _mode_is_pull,
+            "check_follow_relation": _shows("check_follow_relation", "following"),
+            "check_pull_follow": _shows("check_pull_follow", "present"),
+            "check_outbox_membership": _shows("check_outbox_membership", "present"),
+        },
+    )
+)
+# The only kind of change that explains a cause, by service and kind. All other entries are noise.
+CHANGES = {"mysql.missing_index": ("mysql", "schema")}
+
+
+def only_unrelated_changes(kind: str, facts: Facts) -> bool:
+    """The claim leans on the change log, but no entry in there has anything to do with it."""
+    entries = [(change.service, change.kind) for log in facts.of("change_log") for change in log.changes]
+    return bool(entries) and CHANGES.get(kind) not in entries
+
+
+# What a report has to cite to reject an explanation that fits at first sight.
+REFUTES: dict[tuple[str, str], Check] = {("traffic.surge", TOPIC): _consumes_less_or_nothing}
+
+
+def confirmed(rules: Rules, facts: Facts) -> bool:
+    return any(all(check(facts) for check in checks.values()) for checks in rules.accepted)
+
+
+def excluded(rules: Rules, facts: Facts) -> int:
+    return sum(all(check(facts) for check in checks.values()) for checks in rules.excludes)
