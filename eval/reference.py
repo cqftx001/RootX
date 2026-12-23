@@ -15,6 +15,7 @@ from rootcause.contracts.base import TimeWindow
 from rootcause.contracts.diagnosis import RootCauseReport
 from rootcause.contracts.evidence import Evidence
 from rootcause.contracts.incident import Incident
+from rootcause.tools.models import METRIC_GRID
 from rootcause.tools.toolbox import Toolbox
 
 
@@ -39,7 +40,7 @@ class _Work:
         ]
 
     def rate(self, name: str, metric: str, target: str) -> None:
-        self.both(name, "prom_query_range", metric=metric, target=target)
+        self.both(name, "prom_query_range", metric=metric, target=target, step_seconds=METRIC_GRID)
 
     def cite(self, *names: str) -> list[str]:
         return [i for name, i in self.ids.items() if name in names or name.rpartition("_")[0] in names]

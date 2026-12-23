@@ -4,7 +4,7 @@ import json
 from typing import Any
 
 import pytest
-from scenes import CAUSES, WHO, Make, at, author_mode, reading, scene, series, statements
+from scenes import CAUSES, PAGE, WHO, Make, at, author_mode, reading, scene, series, statements
 
 from eval.compare import attempt, strategies
 from eval.facts import TOPIC, WORKER
@@ -16,6 +16,7 @@ from rootcause.contracts.snapshot import SnapshotReading
 from rootcause.diagnosis.engine import Escalation, diagnose
 from rootcause.diagnosis.planner import Completion, ModelFailure, plan_with
 from rootcause.diagnosis.search import search
+from rootcause.tools.models import METRIC_GRID
 
 PEAK = {"rule_out": (("traffic.surge", TOPIC),)}
 BLIND = {"hidden": ("prometheus",), "top_confidence": "medium"}
@@ -160,6 +161,27 @@ def test_a_question_without_an_answer_is_missing_data(make: Make) -> None:
     assert reason.evidence_ids
 
 
+def test_a_series_without_its_end_is_missing_data_too(make: Make) -> None:
+    ended = series("service_up", WORKER, 1, 0)
+    cut = ended.model_copy(update={"data": ended.data | {"samples": ended.data["samples"][:-1]}})
+    sample = make("worker_down", [*without("worker_down", "service_up"), cut])
+    [reason] = solve(sample, search).escalation_reasons
+    assert (reason.kind, reason.missing_sources) == ("missing_data", ["prometheus"])
+
+
+def test_the_rules_show_which_query_left_them_without_an_answer(make: Make) -> None:
+    sample = make("missing_index", without("missing_index", "check_inbox_membership"))
+    result = run(lambda incident, box: diagnose(incident, box), sample)
+    shown = {e.evidence_id: e for e in result.evidence}
+    assert [shown[i].complete for i in result.report.finding_evidence_ids] == [False]
+
+
+def test_metrics_are_read_up_to_the_end_of_the_window(make: Make) -> None:
+    result = run(lambda incident, box: diagnose(incident, box, search), make("worker_down"))
+    steps = {call.args["step_seconds"] for call in result.calls if call.tool == "prom_query_range"}
+    assert steps == {METRIC_GRID}
+
+
 # ---- search ----
 
 
@@ -211,6 +233,21 @@ def test_half_a_surge_explains_nothing(make: Make) -> None:
     assert solve(make("publish_surge", readings), search).verdict == "unknown"
 
 
+def test_the_busiest_variant_of_the_query_decides(make: Make) -> None:
+    """The same choice as in the diagnosis, otherwise the two disagree about the same evidence."""
+
+    def two(seconds: float, runs: int, dear: int) -> SnapshotReading:
+        shown = statements(seconds, runs, runs * 500)
+        page, other = shown.data["digests"]
+        slower = page | {"digest_id": "c" * 64, "rows_examined": dear}
+        return shown.model_copy(update={"data": {"digests": [page, slower, other]}})
+
+    kept = [r for r in scene("missing_index") if r.tool not in ("mysql_top_digests", "mysql_explain")]
+    sample = make("missing_index", [*kept, two(-1, 100, 1_000), two(29, 200, 2_000), two(59, 300, 52_000)])
+    result = run(lambda incident, box: diagnose(incident, box, search), sample)
+    assert judge(sample, result).passed
+
+
 # ---- planner ----
 
 
@@ -250,6 +287,16 @@ def test_a_claim_without_evidence_is_dropped(make: Make, cause: str) -> None:
     sample = make("missing_index", with_peak())
     report = solve(sample, plan_with(Script(step(cause=cause, done=True))))
     assert report.verdict == "unknown" and not report.root_causes
+
+
+@pytest.mark.parametrize("last", [False, True])
+def test_the_order_of_the_checks_does_not_matter(make: Make, last: bool) -> None:
+    names = ["statements", "indexes", "follower_plan"] if last else ["follower_plan", "statements", "indexes"]
+    sample = make("missing_index", with_peak(), **PEAK)
+    model = Script(step(*names), FOUND)
+    [claim] = solve(sample, plan_with(model)).root_causes
+    assert claim.confidence == "high"
+    assert f"（语句 {PAGE[:12]}）" in model.questions[1] and f"语句 {PAGE[:12]} SELECT" in model.questions[1]
 
 
 def test_a_cause_the_model_does_not_name_is_not_added(make: Make) -> None:

@@ -3,7 +3,7 @@ summaries are not used: a mistake in them must not be able to confirm itself."""
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from statistics import fmean
 from typing import Any
 
@@ -63,13 +63,14 @@ class Facts:
 
     def last(self, metric: str, target: str) -> float | None:
         """The value at the end of the window. None if that very sample is missing."""
+        end = self._incident.window.end
         ends = [
             f.data.samples[-1].value
             for f in self._facts
             if f.tool == "prom_query_range"
-            and (f.args.metric, f.args.target, f.args.window) == (metric, target, self._incident.window)
+            and (f.args.metric, f.args.target) == (metric, target)
             and f.data.samples
-            and f.data.samples[-1].at == f.args.instants[-1]
+            and timedelta(0) <= end - f.data.samples[-1].at < timedelta(seconds=m.METRIC_GRID)
         ]
         return ends[-1] if ends else None
 
@@ -93,11 +94,9 @@ class Facts:
         """Of one and the same statement: variants of it may differ in cost without anything being wrong."""
         before = self.rows_per_page(self._incident.baseline)
         during = self.rows_per_page(self._incident.window)
-        common = [digest for digest in during if before.get(digest, (0, 0))[1]]
-        if not common:
-            return None
-        busiest = max(common, key=lambda digest: during[digest])
-        return during[busiest][1] / before[busiest][1]
+        busiest = max(during, key=lambda digest: (during[digest][0], digest), default="")
+        usual = before.get(busiest, (0, 0))[1]
+        return during[busiest][1] / usual if usual else None
 
     def page_plans(self) -> list[m.TableAccess]:
         """How MySQL reads user_follow for the follower page. Other statements read that table, too."""

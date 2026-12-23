@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from statistics import fmean
 
+from rootcause.contracts.base import TimeWindow
 from rootcause.diagnosis.casebook import Casebook, Reading, windows
 from rootcause.tools import models as m
 
@@ -130,9 +131,14 @@ def worker_stopped(case: Casebook) -> Fact:
     return Fact(up.data.samples[-1].value == 0, _ids(up))
 
 
+def series_args(metric: str, target: str, window: TimeWindow) -> dict[str, object]:
+    """In the finest steps there are: coarser ones may miss the end of the window, where it matters most."""
+    return {"metric": metric, "target": target, "window": window, "step_seconds": m.METRIC_GRID}
+
+
 def _series(case: Casebook, metric: str, target: str) -> tuple[Reading | None, Reading | None]:
     before, during = (
-        case.look("prom_query_range", metric=metric, target=target, window=window)
+        case.look("prom_query_range", **series_args(metric, target, window))
         for window in windows(case.incident)
     )
     return before, during

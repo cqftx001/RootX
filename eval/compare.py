@@ -8,7 +8,7 @@ from datetime import UTC, datetime
 
 from eval.gate import ESCALATED, REPLAYS, Attempt, broken_conditions, confidence, decide, solved
 from eval.oracle import judge
-from eval.runner import Strategy, run
+from eval.runner import Strategy, StrategyFailed, run
 from eval.samples import Sample, load
 from lab.config import STATE
 from rootcause.diagnosis.engine import diagnose
@@ -53,8 +53,8 @@ def attempt(
         submission = run(make(counted), sample)
         elapsed, route = submission.elapsed_ms, submission.report.route
         judgement = judge(sample, submission)
-    except Exception as failure:  # a strategy that crashes has failed this sample, not the comparison
-        error = f"{type(failure).__name__}: {failure}"
+    except StrategyFailed as failure:  # it has failed this sample, not the comparison
+        error, elapsed = str(failure), failure.elapsed_ms
     return Attempt(
         strategy=name,
         case=sample.case.name,

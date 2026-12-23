@@ -56,8 +56,8 @@ class Casebook:
         return any(gap.values.get("source_answered") == "yes" for gap in gaps)
 
     def gaps(self) -> list[Reading]:
-        """Questions that stayed open because the data was missing, too old or out of reach."""
-        return [reading for reading in self.readings if reading.data is None and reading.evidence_ids]
+        """Questions that stayed open, in full or in part: the data was missing, too old or out of reach."""
+        return [r for r in self.readings if any(not self.tools.evidence[i].complete for i in r.evidence_ids)]
 
     def missing(self, tool: str) -> bool:
         return TOOLS[tool].source in self.down

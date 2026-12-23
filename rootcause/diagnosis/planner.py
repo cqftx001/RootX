@@ -89,11 +89,12 @@ def _run(model: Model, case: Casebook, limit: Budget, reason: EscalationReason) 
         causes = step.causes
         if step.done or not step.checks:
             break
-        for name in step.checks:
+        # In any order the model likes, except that a check comes after the one it builds on.
+        for name in sorted(step.checks, key=lambda name: CHECKS[name].after is not None):
             # An earlier check of the same step may have used up the budget or found a source down.
             if any(check.name == name for check in available(case, done)):
                 CHECKS[name].run(case)
-            done.add(name)
+                done.add(name)
     return report.conclude(case, limit, causes, reason=reason, tokens=tokens)
 
 
@@ -120,9 +121,11 @@ def _shown(reading: Reading, case: Casebook) -> list[str]:
     window = getattr(reading.args, "window", None)
     when = "" if window is None else "正常时段，" if window == case.incident.baseline else "异常时段，"
     lines = [f"- [{when}{evidence.source_id}] {evidence.summary}"]
+    if digest := getattr(reading.args, "digest_id", None):
+        lines[0] += f"（语句 {digest[:12]}）"
     if isinstance(reading.data, m.DigestList):
         lines += [
-            f"  - {row.statement[:160]}：执行 {row.executions} 次，每次扫描 "
+            f"  - 语句 {row.digest_id[:12]} {row.statement[:160]}：执行 {row.executions} 次，每次扫描 "
             f"{row.rows_examined / row.executions:.0f} 行，平均 {row.total_ms / row.executions:.1f} 毫秒"
             for row in reading.data.digests
             if row.executions

@@ -35,15 +35,13 @@ def delivery(case: Casebook) -> None:
 def _rates(metric: str, target: str) -> Callable[[Casebook], object]:
     def run(case: Casebook) -> None:
         for window in windows(case.incident):
-            case.ask("prom_query_range", metric=metric, target=target, window=window)
+            case.ask("prom_query_range", **f.series_args(metric, target, window))
 
     return run
 
 
 def _during(metric: str, target: str) -> Callable[[Casebook], object]:
-    return lambda case: case.ask(
-        "prom_query_range", metric=metric, target=target, window=case.incident.window
-    )
+    return lambda case: case.ask("prom_query_range", **f.series_args(metric, target, case.incident.window))
 
 
 def _statements(case: Casebook) -> None:

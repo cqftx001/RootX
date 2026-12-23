@@ -26,7 +26,7 @@ def diagnose(incident: Incident, tools: Toolbox, escalate: Escalation | None = N
         limit,
         verdict="unknown",
         finding="规则无法判定",
-        evidence_ids=[],
+        evidence_ids=outcome.evidence_ids,
         candidates=outcome.candidates,
         unknown_reason=outcome.note,
         unknowns=[f"数据源 {source} 不可用" for source in case.down] or [outcome.note],
