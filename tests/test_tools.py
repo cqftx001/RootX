@@ -319,10 +319,8 @@ def likes(monkeypatch: pytest.MonkeyPatch, loaded: dict[int, set[str]], viewer: 
     sets = {redis_keys.like_set("303", shard): users for shard, users in loaded.items()}
     call = live._Call(ReadOnlySettings.model_construct(), None, 5)
     monkeypatch.setattr(call, "_redis", lambda: FakeRedis(sets))
-    rows = {"GROUP BY shard": [{"shard": s, "users": 1} for s in range(16)], "like_count": [], "user_id": []}
-    monkeypatch.setattr(
-        call, "_query", lambda sql, _: next(answer for part, answer in rows.items() if part in sql)
-    )
+    rows = [[{"shard": s, "users": 1} for s in range(16)], [], []]
+    monkeypatch.setattr(call, "_queries", lambda *_: rows)
     return call.answer("get_like_consistency", m.LikeArgs(video_id="303", viewer_id=viewer))
 
 

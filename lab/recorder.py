@@ -339,6 +339,11 @@ def _answer(backend: Backend, call: Call) -> dict[str, Any]:
         return {"error": failure.code.value, "no_data": failure.no_data}
 
 
+def answers_all(recorded: snapshot.Snapshot, calls: Sequence[Call], as_of: datetime) -> bool:
+    replay = ReplayBackend(recorded, as_of=as_of)
+    return all("error" not in _answer(replay, call) for call in calls)
+
+
 def compare(recorded: snapshot.Snapshot, live: Backend) -> list[dict[str, Any]]:
     """Asks both the same, right after the cutoff. The system moves on, so counters may differ by now;
     what a diagnosis rests on must not."""

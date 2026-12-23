@@ -273,6 +273,7 @@ class LikeDispatchPending(Fault):
     target = LIKE_TOPIC
     recovery = "remove max.message.bytes from interaction.like; the worker then sends the waiting likes"
     SETTING = "max.message.bytes"
+    REFUSED_WITHIN = 10  # seconds: StreamHub waits this long for Kafka before it writes the row
     RETRIED_WITHIN = 240  # seconds: the worker tries once a minute, 200 likes at a time
 
     def inject(self, traffic: Traffic) -> None:
@@ -292,6 +293,7 @@ class LikeDispatchPending(Fault):
     def verify_recovered(self) -> dict[str, Any]:
         if (limit := self._limit()) == "1":
             raise NotConfirmed(f"{self.SETTING} is still {limit}")
+        time.sleep(self.REFUSED_WITHIN)  # a like that was refused just now may not be in the table yet
         deadline = time.monotonic() + self.RETRIED_WITHIN
         while waiting := probe.waiting_likes():
             if time.monotonic() > deadline:

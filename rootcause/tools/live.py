@@ -143,8 +143,11 @@ class _Call:
     # ---- MySQL ----
 
     def _query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-        """Runs one statement. There is no default schema, so the agent's own queries stay out of StreamHub's
-        statement statistics."""
+        return self._queries((sql, params))[0]
+
+    def _queries(self, *statements: tuple[str, tuple[Any, ...]]) -> list[list[dict[str, Any]]]:
+        """Runs the statements on one snapshot of the data. There is no default schema, so the agent's own
+        queries stay out of StreamHub's statement statistics."""
         left = self.left()
         connection = pymysql.connect(
             host=self._settings.mysql_host,
@@ -158,9 +161,14 @@ class _Call:
             autocommit=True,
             cursorclass=DictCursor,
         )
+        answers = []
         with connection, connection.cursor() as cursor:
-            cursor.execute(sql, params or None)
-            return list(cursor.fetchall())
+            if len(statements) > 1:
+                cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            for sql, params in statements:
+                cursor.execute(sql, params or None)
+                answers.append(list(cursor.fetchall()))
+        return answers
 
     def _video_state(self, args: m.VideoArgs) -> m.VideoState:
         rows = self._query(
@@ -215,24 +223,25 @@ class _Call:
         member = bool(sizes.pop()) if args.viewer_id else None
         loaded = {shard for shard, size in enumerate(sizes) if size}  # a loaded one holds a placeholder
         # After Redis: a like that is on its way is then rather seen as stored than as missing.
-        shards = self._query(
-            f"SELECT shard, COUNT(*) AS users FROM {SCHEMA}.interaction_like_record"
-            " WHERE video_id = %s AND status = 1 GROUP BY shard",
-            (args.video_id,),
-        )
-        counters = self._query(
-            f"SELECT like_count, like_updated_at FROM {SCHEMA}.interaction_video_counter WHERE video_id = %s",
-            (args.video_id,),
-        )
-        own: list[dict[str, Any]] = []
-        if args.viewer_id:
-            own = self._query(
+        shards, counters, own = self._queries(
+            (
+                f"SELECT shard, COUNT(*) AS users FROM {SCHEMA}.interaction_like_record"
+                " WHERE video_id = %s AND status = 1 GROUP BY shard",
+                (args.video_id,),
+            ),
+            (
+                f"SELECT like_count, like_updated_at FROM {SCHEMA}.interaction_video_counter"
+                " WHERE video_id = %s",
+                (args.video_id,),
+            ),
+            (
                 f"SELECT status, event_at FROM {SCHEMA}.interaction_like_record"
                 " WHERE video_id = %s AND user_id = %s",
-                (args.video_id, args.viewer_id),
-            )
-            if redis_keys.like_shard(args.viewer_id) not in loaded:
-                member = None
+                (args.video_id, args.viewer_id),  # without a user no row matches
+            ),
+        )
+        if args.viewer_id and redis_keys.like_shard(args.viewer_id) not in loaded:
+            member = None
         return m.LikeConsistency(
             loaded_shards=len(loaded),
             cached=sum(sizes[shard] - 1 for shard in loaded),

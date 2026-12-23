@@ -437,8 +437,10 @@ def test_a_like_that_kafka_refuses_waits_and_arrives_later() -> None:
     assert seen.viewer_cached and seen.loaded_shards >= 1
 
     fault = LikeDispatchPending()
-    fault.inject(None)
-    try:
+    params = experiment.Params.parse(["path=likes"])
+    experiment.Run("like_dispatch_pending", params, lambda: None)._open_journal("like_dispatch_pending")
+    try:  # if this test is killed, the next lab command undoes the fault
+        fault.inject(None)
         client.like(late, video)  # accepted all the same
         assert fault.verify_injected()["waiting_likes"] >= 1
         seen, pending = likes(late), waiting()
@@ -448,8 +450,10 @@ def test_a_like_that_kafka_refuses_waits_and_arrives_later() -> None:
         group = data(box.call("kafka_group_describe", {"group": LIKE_GROUP}))
         assert group.members and group.lag == 0
     finally:
-        fault.recover()
-        fault.verify_recovered()
+        with experiment.uninterrupted():
+            fault.recover()
+            fault.verify_recovered()
+            experiment.active_file().unlink()
         client.close()
     wait_until_stored(late, 15)
     assert waiting().pending == 0 and likes(late).counter == 2

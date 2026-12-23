@@ -34,14 +34,24 @@ from lab.faults import (
     wait_for_members,
 )
 from lab.probe import GROUP, LIKE_GROUP, Probe
-from lab.recorder import RATE_LOOKBACK, Recorder, compare, gaps, moment
+from lab.recorder import (
+    MAX_WATCHED,
+    RATE_LOOKBACK,
+    Recorder,
+    answers_all,
+    compare,
+    gaps,
+    moment,
+    questions,
+    snapshot_dir,
+)
 from lab.stages import HEALTHY_SECONDS, LATE_SECONDS, Stage, judge, summarize, undecided
 from lab.traffic import LikeTraffic, Publication, Read, Traffic
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import TimeWindow
 from rootcause.contracts.incident import ObservationContext, Subject
-from rootcause.contracts.snapshot import SnapshotReading
 from rootcause.resources import INVENTORY
+from rootcause.tools import snapshot
 from rootcause.tools.live import LiveBackend
 from rootcause.tools.snapshot import SnapshotError
 
@@ -62,7 +72,7 @@ class Params:
     seed: int = 0  # picks those entries
     second_at: float = 25  # index_then_worker only: seconds into the symptom stage
     record: bool = False  # keep what the agent could read, for replay
-    path: str = "feed"  # what the users do and complain about; "likes" also needs mode=PULL
+    path: str = "feed"  # what the users do and complain about; "likes" goes with mode=PULL
     like_rate: float = 2  # path=likes only, instead of publish_rate
 
     def __post_init__(self) -> None:
@@ -95,6 +105,8 @@ class Params:
             if kinds[name] is bool and text not in ("true", "false"):
                 raise ValueError(f"{name} is true or false")
             values[name] = text == "true" if kinds[name] is bool else kinds[name](text)
+        if values.get("path") == "likes":
+            values.setdefault("mode", "PULL")
         return cls(**values)
 
 
@@ -373,7 +385,7 @@ class Run:
         self.recording: dict[str, Any] | None = None
         self.recording_failure: str | None = None
         self.symptom_from = 0.0  # a complaint is about something published from here on
-        self.worker_gone_at: float | None = None  # like_window asks about the first like after it
+        self.restarted = False
         self.started_at: str | None = None
         self.stopped_at: str | None = None
 
@@ -409,11 +421,14 @@ class Run:
             if params.path == "likes"
             else Traffic(params.mode, params.publish_rate, params.read_rate)
         )
+        askable = candidates_for_likes if params.path == "likes" else candidates
         with load as traffic:
             live = LiveBackend(agent_settings())
             recorder = None
             if params.record:
-                recorder = Recorder(live, lambda: [subject(p) for p in self._askable(traffic)], params.path)
+                recorder = Recorder(
+                    live, lambda: [subject(p) for p in askable(traffic, self.symptom_from)], params.path
+                )
             with recorder or contextlib.nullcontext():
                 return self._staged(traffic, probe_source, baseline_seconds, recorder)
 
@@ -478,10 +493,10 @@ class Run:
         publication = next(p for p in list(traffic.publications) if subject(p) == asked)
         self.recording["unseen_at_cutoff"] = publication.seen_at is None or publication.seen_at > as_of
         if self.scenario == "like_window":
-            first = first_look(recorder.readings, asked)
+            first = first_look(snapshot.load(snapshot_dir() / self.incident_id))
             if first is None:
                 self.recording = None
-                raise EnvironmentFailure("no reading fell between the like and its storage")
+                raise EnvironmentFailure("no complete reading fell between the like and its storage")
             self.recording["first_look"] = {"as_of": first.isoformat(), "expected_verdict": "observing"}
 
     def _cut(self, recorder: Recorder, complaint: Subject | None, context: ObservationContext) -> float:
@@ -522,20 +537,11 @@ class Run:
         self._open_journal("worker_down")
         try:
             services.stop("worker")
-            self.worker_gone_at = now()
         finally:
             with uninterrupted():
                 undo(WorkerDown(self.params.group), self.guard)
         wait_for_backlog(self.params.group)
         active_file().unlink()
-
-    def _askable(self, traffic: Traffic) -> list[Publication]:
-        if self.scenario != "like_window":
-            return candidates(traffic, self.symptom_from)
-        if not self.worker_gone_at:
-            return []
-        accepted = [p for p in list(traffic.publications) if p.tracked and p.accepted_at]
-        return [p for p in accepted if p.at >= self.worker_gone_at][:1]
 
     def _open_journal(self, scenario: str) -> None:
         """Before the change, so that there is no moment in which a crash leaves an unknown fault."""
@@ -598,7 +604,8 @@ class Run:
         return stage
 
     def _add_second(self, source: Probe, elapsed: float) -> None:
-        if self.scenario == "like_window" and not self.worker_gone_at and elapsed >= self.params.hold / 3:
+        if self.scenario == "like_window" and not self.restarted and elapsed >= self.params.hold / 3:
+            self.restarted = True
             self.guard()
             self._log_change(now(), "streamhub-worker", "restart", "worker 例行重启")
             self._restart_worker()
@@ -725,20 +732,28 @@ def candidates(traffic: Traffic, since: float) -> list[Publication]:
     return [p for p in old if p.seen_at is None] or old[-3:]
 
 
-def first_look(readings: list[SnapshotReading], asked: Subject) -> datetime | None:
-    """The last moment at which the recording knows the like from Redis only: right before the next reading
-    of it. Everything else that was read together with it is known by then."""
-    own = {"video_id": asked.video_id, "viewer_id": asked.viewer_id}
-    seen = sorted(
-        (r for r in readings if r.tool == "get_like_consistency" and r.args == own and r.data),
-        key=lambda r: r.observed_at,
-    )
-    waiting = [
-        after.observed_at - timedelta(milliseconds=1)
-        for before, after in pairwise(seen)
-        if before.data["viewer_cached"] and not before.data["viewer_stored"] and after.data["viewer_stored"]
-    ]
-    return waiting[0] if waiting else None
+def candidates_for_likes(traffic: Traffic, since: float) -> list[Publication]:
+    """Likes are also watched while they are fresh, whatever was injected: the harmless wait is over within
+    seconds. First come those not seen yet, the oldest last; the others by how long they took."""
+    likes = [p for p in list(traffic.publications) if p.tracked and p.accepted_at and p.at >= since]
+    seen = sorted((p for p in likes if p.seen_at), key=lambda p: p.seen_at - p.at)
+    unseen = sorted((p for p in likes if not p.seen_at), key=lambda p: -p.at)
+    return [*seen, *unseen][-MAX_WATCHED:]
+
+
+def first_look(recorded: snapshot.Snapshot) -> datetime | None:
+    """The last moment at which the recording knows the like from Redis only: right before it was asked
+    about again. A diagnosis at that moment must find everything else it needs."""
+    asked = recorded.incident.subject
+    [like] = [call for call in questions(asked, "likes") if call[0] == "get_like_consistency"]
+    tries = sorted((r for r in recorded.readings if (r.tool, r.args) == like), key=lambda r: r.observed_at)
+    for before, after in pairwise(tries):
+        if before.data and before.data["viewer_cached"] and not before.data["viewer_stored"]:
+            first = after.observed_at - timedelta(milliseconds=1)
+            calls = [*questions(asked, "likes"), ("kafka_group_describe", {"group": LIKE_GROUP})]
+            if answers_all(recorded, [*calls, ("change_log", {})], first):
+                return first
+    return None
 
 
 def check_generator(traffic: Traffic) -> None:

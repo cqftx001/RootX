@@ -10,7 +10,6 @@ from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
@@ -36,8 +35,6 @@ from lab.faults import (
 from lab.probe import Probe, QueryCost, Reading, Unreadable
 from lab.stages import Stage, judge, summarize
 from lab.traffic import LikeTraffic, Publication, Read, Traffic
-from rootcause.contracts.incident import Subject
-from rootcause.contracts.snapshot import SnapshotReading
 from rootcause.resources import INVENTORY
 
 
@@ -551,7 +548,7 @@ def test_a_scenario_runs_only_on_its_own_path(scenario: str, params: dict[str, s
 def test_likes_need_the_videos_of_pull_authors() -> None:
     with pytest.raises(ValueError, match="path"):
         Params(path="likes")
-    likes, feed = Params(path="likes", mode="PULL"), Params()
+    likes, feed = Params.parse(["path=likes"]), Params()
     assert (likes.group, likes.rate) == ("streamhub-like-write-behind", 2)
     assert (feed.group, feed.rate) == ("streamhub-feed-fanout", 5)
 
@@ -583,31 +580,14 @@ def test_a_harmless_window_is_short(monkeypatch: pytest.MonkeyPatch) -> None:
         assert normal.judge_window(stage(**wrong))[0] == "environment_failure", wrong
 
 
-def test_the_first_look_ends_before_the_like_is_known_to_be_stored() -> None:
-    asked = Subject(author_id="2", viewer_id="1", video_id="3")
-    start = datetime(2026, 12, 23, tzinfo=UTC)
-
-    def read(second: int, viewer: str = "1", **values: bool) -> SnapshotReading:
-        at = start + timedelta(seconds=second)
-        args = {"video_id": "3", "viewer_id": viewer}
-        return SnapshotReading(
-            tool="get_like_consistency",
-            args=args,
-            observed_at=at,
-            available_at=at,
-            data=values,
-            complete=True,
-        )
-
-    waiting = {"viewer_cached": True, "viewer_stored": False}
-    stored = {"viewer_cached": True, "viewer_stored": True}
-    foreign = read(1, viewer="9", **stored)
-    found = experiment.first_look(
-        [read(10, **stored), foreign, read(5, **waiting), read(0, **waiting)], asked
-    )
-    assert found == start + timedelta(seconds=10, milliseconds=-1)
-    assert experiment.first_look([read(5, **stored), read(10, **stored)], asked) is None
-    assert experiment.first_look([read(5, **waiting)], asked) is None  # it was never seen to arrive
+def test_fresh_likes_are_watched_and_the_slowest_kept() -> None:
+    quick, slow = publication(10, 10.5), publication(11, 14)
+    fresh = [publication(20 + i) for i in range(4)]
+    before = publication(1)
+    generator = SimpleNamespace(publications=[before, slow, quick, *fresh])
+    assert experiment.candidates_for_likes(generator, 5) == [fresh[2], fresh[1], fresh[0]]  # the oldest last
+    generator.publications = [before, slow, quick, fresh[0]]
+    assert experiment.candidates_for_likes(generator, 5) == [quick, slow, fresh[0]]
 
 
 def test_a_like_is_looked_up_by_its_user_too(monkeypatch: pytest.MonkeyPatch) -> None:

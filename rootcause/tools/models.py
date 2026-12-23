@@ -163,7 +163,7 @@ class PullFollowState(ContractModel):
 class LikeConsistency(ContractModel):
     """Likes are written to Redis first and to MySQL behind it. Redis keeps them in 16 shards, and a shard
     that is not loaded is not empty: StreamHub fills it from MySQL when somebody asks. So only loaded shards
-    are compared. The two sides are read one after the other, milliseconds apart."""
+    are compared. Redis is read first, MySQL milliseconds later on one snapshot."""
 
     loaded_shards: int = Field(ge=0, le=16)
     cached: int  # users in the loaded shards, without StreamHub's placeholder

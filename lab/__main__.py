@@ -92,7 +92,11 @@ def build_streamhub() -> None:
         ["git", "-C", str(STREAMHUB), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
     ).stdout.strip()
     if head != INVENTORY.commit:
-        raise SystemExit(f"{STREAMHUB} is at {head}, the lab needs {INVENTORY.commit}")
+        # Its jars are stale, and Flyway refuses a database that was set up by other migration files.
+        raise SystemExit(
+            f"{STREAMHUB} is at {head}, the lab needs {INVENTORY.commit}:"
+            " run destroy, delete that directory, then run up"
+        )
     if not all(services.jar(name).exists() for name in SERVICE_PORTS):
         subprocess.run(
             [
