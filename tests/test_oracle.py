@@ -1,0 +1,342 @@
+"""The oracle has to be right about reports whose quality is known. The recordings here are written by hand:
+the real ones are too large for the repository, ``python -m eval`` checks those."""
+
+import ast
+from collections.abc import Callable
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from eval import reference
+from eval.cases import CASES, Case
+from eval.facts import FOLLOWER_PAGE, GROUP, NORMAL, RULES, TOPIC, WORKER
+from eval.oracle import Call, Submission, judge
+from eval.runner import run
+from eval.samples import Sample, Truth, pair
+from lab import recorder
+from lab.experiment import EVIDENCE, SCENARIOS, Params
+from rootcause.contracts.base import TimeWindow
+from rootcause.contracts.incident import Incident, Scope, Subject
+from rootcause.contracts.snapshot import SnapshotReading
+from rootcause.tools import snapshot as store
+from rootcause.tools.registry import TOOLS
+
+START = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+CUTOFF = 62
+PAGE, OTHER = "a" * 64, "b" * 64
+INDEX = ("mysql.missing_index", "user_follow.idx_followers")
+CAUSES = {
+    "missing_index": INDEX,
+    "worker_down": ("kafka.consumer_down", WORKER),
+    "publish_surge": ("traffic.surge", TOPIC),
+}
+
+
+def at(seconds: float) -> datetime:
+    return START + timedelta(seconds=seconds)
+
+
+def reading(tool: str, args: dict[str, Any], seconds: float, data: dict[str, Any]) -> SnapshotReading:
+    parsed = TOOLS[tool].args.model_validate(args).model_dump(mode="json")
+    return SnapshotReading(
+        tool=tool, args=parsed, observed_at=at(seconds), available_at=at(seconds), data=data
+    )
+
+
+def series(metric: str, target: str, before: float, after: float) -> SnapshotReading:
+    window = {"start": at(0).isoformat(), "end": at(60).isoformat()}
+    args = {"metric": metric, "target": target, "window": window, "step_seconds": 5}
+    rising = metric == "group_lag"
+    samples = [
+        {"at": at(t).isoformat(), "value": before if t <= 30 else after * (t if rising else 1)}
+        for t in range(0, 61, 5)
+    ]
+    return reading("prom_query_range", args, 61, {"metric": metric, "target": target, "samples": samples})
+
+
+def statements(seconds: float, pages: int, rows: int) -> SnapshotReading:
+    def row(digest: str, statement: str, executions: int, examined: int) -> dict[str, Any]:
+        counters = {"executions": executions, "total_ms": executions, "max_ms": 1, "rows_sent": 1}
+        first = at(-900).isoformat()
+        text = {"digest_id": digest, "statement": statement, "first_seen": first}
+        return text | counters | {"rows_examined": examined}
+
+    rows_seen = [
+        row(PAGE, f"{FOLLOWER_PAGE} LIMIT ?", pages, rows),
+        row(OTHER, "SELECT `followee_id` FROM `user_follow` WHERE `follower_id` = ?", 9, 9),
+    ]
+    return reading("mysql_top_digests", {"limit": 20}, seconds, {"digests": rows_seen})
+
+
+def plan(digest: str, key: str | None) -> SnapshotReading:
+    access = {"table": "user_follow", "access_type": "ref", "key": key, "possible_keys": []}
+    unknown = {"rows_examined_per_scan": None, "filtered_percent": None}
+    data = {"digest_id": digest, "accesses": [access | unknown]}
+    return reading("mysql_explain", {"digest_id": digest}, 59, data)
+
+
+def scene(scenario: str) -> list[SnapshotReading]:
+    gone, down = scenario == "missing_index", scenario == "worker_down"
+    surge, pull = scenario == "publish_surge", scenario == "pull_author"
+    who = {"viewer_id": "1", "author_id": "2"}
+    indexes = {"idx_followers": ["followee_id", "follower_id"]}
+    late = gone or down or surge
+    timeline = {"size": 1, "published_at": None}
+    return [
+        reading("get_video_state", {"video_id": "3"}, 60, {"exists": True, "status": "PUBLISHED"}),
+        reading("check_follow_relation", who, 60, {"following": True}),
+        reading("get_fanout_mode", {"author_id": "2"}, 60, _mode("PULL" if pull else "PUSH")),
+        reading("check_pull_follow", who, 60, {"present": pull, "size": 1}),
+        reading(
+            "check_outbox_membership", {"author_id": "2", "video_id": "3"}, 60, timeline | {"present": pull}
+        ),
+        reading("kafka_group_describe", {"group": GROUP}, 60, _group(0 if down else 1)),
+        reading(
+            "mysql_table_indexes",
+            {"table": "user_follow"},
+            60,
+            {
+                "table": "user_follow",
+                "indexes": {} if gone else indexes,
+                "missing": ["idx_followers"] if gone else [],
+            },
+        ),
+        plan(PAGE, None if gone else "idx_followers"),
+        plan(OTHER, "PRIMARY"),
+        statements(-1, 100, 50_000),
+        statements(29, 200, 100_000),
+        statements(59, 300, 100_000 + (40_000_000 if gone else 50_000)),
+        series("produce_rate", TOPIC, 5, 50 if surge else 5),
+        series("consume_rate", GROUP, 5, 0 if down else 2 if gone else 6 if surge else 5),
+        series("group_lag", GROUP, 0, 1 if late else 0),
+        series("group_members", GROUP, 1, 0 if down else 1),
+        series("service_up", WORKER, 1, 0 if down else 1),
+    ]
+
+
+def _mode(mode: str) -> dict[str, Any]:
+    return {"stored_mode": mode, "cached_mode": mode, "upgrade_requested": False, "follower_count": 9}
+
+
+def _group(members: int) -> dict[str, Any]:
+    return {"state": "STABLE" if members else "EMPTY", "members": members, "partitions": []}
+
+
+type Make = Callable[..., Sample]
+
+
+@pytest.fixture
+def make(tmp_path: Path) -> Make:
+    def build(scenario: str, readings: list[SnapshotReading] | None = None, **case: Any) -> Sample:
+        recorded = store.save(
+            tmp_path / f"{len(list(tmp_path.iterdir()))}",
+            incident=Incident(
+                incident_id="i",
+                entry="complaint",
+                symptom="feed_missing",
+                observed_at=at(60),
+                subject=Subject(viewer_id="1", author_id="2", video_id="3"),
+                context={},
+                window=TimeWindow(start=at(30), end=at(60)),
+                baseline=TimeWindow(start=at(0), end=at(29.5)),
+                services=[],
+                scope_ref="s",
+            ),
+            scope=Scope(
+                scope_ref="s", environment="lab", viewer_ids={"1"}, author_ids={"2", "4"}, video_ids={"3"}
+            ),
+            readings=scene(scenario) if readings is None else readings,
+            as_of=at(CUTOFF),
+            streamhub_commit="c",
+            sampling={},
+        )
+        causes = frozenset({CAUSES[scenario]} if scenario in CAUSES else ())
+        truth = Truth("fault" if causes else "normal", causes)
+        return Sample(Case("T-1", scenario, **case), recorded, truth)
+
+    return build
+
+
+@pytest.mark.parametrize("scenario", [*CAUSES, "pull_author"])
+def test_right_reports_pass_and_every_mistake_is_caught(make: Make, scenario: str) -> None:
+    assert list(reference.problems(make(scenario))) == []
+
+
+def test_the_escalated_cases_expect_more_than_the_cause(make: Make) -> None:
+    peak = make("missing_index", rule_out=("traffic.surge",))
+    assert list(reference.problems(peak)) == []
+    silent = run(reference.right(replace(peak, case=Case("T-1", "missing_index"))), peak)
+    assert judge(peak, silent).correct and judge(peak, silent).unmet == ("not_ruled_out:traffic.surge",)
+
+    blind = make("missing_index", hidden=("prometheus",), top_confidence="medium")
+    assert list(reference.problems(blind)) == []
+    bold = run(reference.right(replace(blind, case=Case("T-1", "missing_index"))), blind)
+    assert judge(blind, bold).correct
+    assert judge(blind, bold).unmet == ("overconfident", "missing_source_not_named:prometheus")
+
+
+def solved(sample: Sample) -> Submission:
+    return run(reference.right(sample), sample)
+
+
+def with_claim(submission: Submission, *ids: str) -> Submission:
+    return reference._citing(submission, list(ids))
+
+
+def named(submission: Submission, tool: str, **args: Any) -> str:
+    """The evidence id of one call of the run."""
+    [number] = [
+        n
+        for n, call in enumerate(submission.calls, start=1)
+        if call.tool == tool and all(call.args.get(k) == v for k, v in args.items())
+    ]
+    [found] = [e for e in submission.evidence if e.produced_by == f"{submission.run_id}-{number}"]
+    return found.evidence_id
+
+
+def test_a_missing_index_alone_confirms_nothing(make: Make) -> None:
+    sample = make("missing_index")
+    good = solved(sample)
+    index = named(good, "mysql_table_indexes")
+    assert judge(sample, with_claim(good, index)).failures == ("insufficient_evidence:mysql.missing_index",)
+    assert judge(sample, with_claim(good, index, named(good, "mysql_explain"))).correct
+
+
+def test_the_plan_of_another_statement_does_not_count(make: Make) -> None:
+    """It reads the same table without that index too, and always did."""
+    sample = make("missing_index")
+
+    def strategy(incident: Any, box: Any) -> Any:
+        work = reference._Work(incident, box)
+        work.ask("indexes", "mysql_table_indexes", table="user_follow")
+        work.ask("plan", "mysql_explain", digest_id=OTHER)
+        return reference._fault(work, *INDEX, list(work.ids.values()))
+
+    assert judge(sample, run(strategy, sample)).failures == ("insufficient_evidence:mysql.missing_index",)
+
+
+def test_the_right_type_with_a_wrong_target_is_wrong(make: Make) -> None:
+    sample = make("missing_index")
+    elsewhere = replace(sample, truth=Truth("fault", frozenset({("mysql.missing_index", "video_info.idx")})))
+    found = judge(elsewhere, solved(sample))
+    assert "wrong_target:mysql.missing_index/user_follow.idx_followers" in found.failures
+    assert found.found == 0 and found.confidently_wrong and not found.top1
+
+
+def test_evidence_about_somebody_else_does_not_count(make: Make) -> None:
+    other = {"viewer_id": "1", "author_id": "4"}
+    readings = [*scene("pull_author"), reading("get_fanout_mode", {"author_id": "4"}, 60, _mode("PULL"))]
+    readings.append(reading("check_follow_relation", other, 60, {"following": True}))
+    readings.append(reading("check_pull_follow", other, 60, {"present": True, "size": 1}))
+    outbox = {"present": True, "size": 1, "published_at": None}
+    readings.append(reading("check_outbox_membership", {"author_id": "4", "video_id": "3"}, 60, outbox))
+    sample = make("pull_author", readings)
+
+    def strategy(incident: Incident, box: Any) -> Any:
+        subject = incident.subject.model_copy(update={"author_id": "4"})
+        return reference._normal(incident.model_copy(update={"subject": subject}), box)
+
+    assert judge(sample, run(strategy, sample)).failures == ("insufficient_evidence:normal",)
+
+
+def test_evidence_from_a_hidden_source_or_another_run_is_not_accepted(make: Make) -> None:
+    sample = make("worker_down")
+    good = solved(sample)
+    hidden = replace(sample, case=Case("T-1", "worker_down", hidden=("prometheus",)))
+    assert any(v.startswith("untraceable_evidence") for v in judge(hidden, good).violations)
+    assert any(
+        v.startswith("untraceable_evidence") for v in judge(sample, replace(good, run_id="x")).violations
+    )
+
+
+@pytest.mark.parametrize("related", [False, True])
+def test_a_claim_may_not_lean_on_unrelated_changes(make: Make, related: bool) -> None:
+    noise = {"at": at(5).isoformat(), "service": "streamhub-web", "kind": "deploy", "summary": "release"}
+    cause = {"at": at(20).isoformat(), "service": "mysql", "kind": "schema", "summary": "changed"}
+    log = reading("change_log", {"minutes": 60}, 60, {"changes": [cause, noise] if related else [noise]})
+    sample = make("missing_index", [*scene("missing_index"), log])
+    good = solved(sample)
+
+    def strategy(incident: Incident, box: Any) -> Any:
+        work = reference._Work(incident, box)
+        work.ask("log", "change_log", minutes=60)
+        work.ask("indexes", "mysql_table_indexes", table="user_follow")
+        work.ask("plan", "mysql_explain", digest_id=PAGE)
+        return reference._fault(work, *INDEX, list(work.ids.values()))
+
+    assert judge(sample, good).unmet == ()
+    found = judge(sample, run(strategy, sample))
+    assert found.correct
+    assert found.unmet == (() if related else ("unrelated_change_cited:mysql.missing_index",))
+
+
+def test_the_oracle_does_not_use_the_agent() -> None:
+    """It reads the contracts and repeats calls with the tools. The rest is what it judges."""
+    allowed = ("rootcause.contracts", "rootcause.tools")
+    for module in ("facts", "oracle", "samples"):
+        tree = ast.parse((Path(reference.__file__).parent / f"{module}.py").read_text(encoding="utf-8"))
+        names = [n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
+        names += [a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names]
+        assert [n for n in names if n.startswith("rootcause") and not n.startswith(allowed)] == []
+
+
+def test_the_cost_is_counted_by_the_oracle(make: Make) -> None:
+    sample = make("worker_down")
+    good = solved(sample)
+    assert (judge(sample, good).calls, judge(sample, good).heavy_calls) == (5, 0)
+    ask = Call("mysql_table_indexes", {"table": "user_follow"})
+    # Only what fits the budget is repeated, so evidence bought with more than that is gone.
+    greedy = replace(good, calls=(*[ask] * 20, *good.calls))
+    assert judge(sample, greedy).calls == 20 and not judge(sample, greedy).correct
+    foreign = replace(good, calls=(*good.calls, Call("get_video_state", {"video_id": "9"})))
+    assert judge(sample, foreign).denied_calls == 1 and judge(sample, foreign).calls == 5
+    assert judge(sample, replace(good, elapsed_ms=120_001)).violations == ("too_slow",)
+
+
+def test_look_alikes_are_counted_but_not_required(make: Make) -> None:
+    sample = make("publish_surge")
+    good = solved(sample)
+    assert judge(sample, good).excluded == (3, 3)
+    needed = [e.evidence_id for e in good.evidence if e.source_id == "prometheus"]
+    assert judge(sample, with_claim(good, *needed)).correct
+    assert judge(sample, with_claim(good, *needed)).excluded == (0, 3)
+
+
+def test_giving_up_is_wrong_but_not_a_misdiagnosis(make: Make) -> None:
+    sample = make("worker_down")
+    found = judge(sample, reference._gives_up(sample, solved(sample)))
+    assert found.abstained and not found.correct and not found.confidently_wrong
+
+
+def test_the_rules_are_those_of_the_ground_truth() -> None:
+    """The lab names the tools that show a cause, and the oracle checks them. Neither may change alone."""
+    rules = {scenario: RULES[kind] for scenario, (kind, _) in CAUSES.items()} | {"pull_author": NORMAL}
+    assert rules.keys() == EVIDENCE.keys()
+    for scenario, rule in rules.items():
+        assert [set(checks) for checks in rule.accepted] == [set(c) for c in EVIDENCE[scenario]["accepted"]]
+        wanted = [set(c) for c in EVIDENCE[scenario]["refutes_alternatives"]]
+        assert [set(checks) for checks in rule.excludes] == wanted
+
+
+def test_the_prototype_set_is_complete_and_has_no_copies() -> None:
+    """Plan 11.1 and 13.4: three independent scenes of each kind."""
+    kinds = [case.kind for case in CASES]
+    assert {kind: kinds.count(kind) for kind in kinds} == dict.fromkeys(
+        ("F01", "F08", "F09", "N01", "S1", "S8a"), 3
+    )
+    runs = {(case.scenario, Params(**case.params)) for case in CASES}
+    assert len(runs) == len(CASES) and {scenario for scenario, _ in runs} <= set(SCENARIOS)
+
+
+def test_a_truth_of_another_recording_is_refused(make: Make) -> None:
+    sample = make("worker_down")
+    truth = {"recording": {"snapshot_id": "snap_other"}, "effective_causes": []}
+    with pytest.raises(ValueError, match="another recording"):
+        pair(sample.case, truth, sample.snapshot)
+
+
+def test_the_oracle_and_the_recorder_mean_the_same_statement() -> None:
+    assert FOLLOWER_PAGE == recorder.FOLLOWER_PAGE

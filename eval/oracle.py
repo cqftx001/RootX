@@ -1,0 +1,211 @@
+"""Judges a finished report against the ground truth and the recording.
+
+Nothing the report says about its evidence is believed. The oracle repeats the calls of the run on the
+recording, which also cannot answer from after the cutoff, and only counts evidence that comes out again.
+Free text (``finding``, ``explanation``) is not judged.
+"""
+
+from collections.abc import Iterable
+from dataclasses import dataclass
+from typing import Any
+
+from pydantic import JsonValue
+
+from eval.facts import NORMAL, REFUTES, RULES, Fact, Facts, confirmed, excluded, only_unrelated_changes
+from eval.samples import Sample
+from rootcause.contracts.base import Budget, ErrorCode
+from rootcause.contracts.diagnosis import RootCauseClaim, RootCauseReport
+from rootcause.contracts.evidence import Evidence
+from rootcause.tools import models as m
+from rootcause.tools.budget import BudgetMeter
+from rootcause.tools.registry import TOOLS
+from rootcause.tools.replay import ReplayBackend
+from rootcause.tools.toolbox import Toolbox
+
+LIMIT = Budget(calls=20, heavy_calls=2, tokens=0, wall_ms=120_000)  # plan 13.4, the same for everybody
+
+
+@dataclass(frozen=True)
+class Call:
+    tool: str
+    args: dict[str, JsonValue]
+
+
+@dataclass(frozen=True)
+class Submission:
+    """What a run leaves behind. The runner writes it, not the agent."""
+
+    run_id: str
+    report: RootCauseReport
+    calls: tuple[Call, ...]
+    evidence: tuple[Evidence, ...]
+    elapsed_ms: int
+
+
+@dataclass(frozen=True)
+class Judgement:
+    case: str
+    verdict: str
+    expected_verdict: str
+    failures: tuple[str, ...]  # why the conclusion does not count as right
+    violations: tuple[str, ...]  # of rules that hold for every run, whatever it concludes
+    unmet: tuple[str, ...]  # what the case expects on top of a right conclusion
+    found: int  # true causes that were claimed
+    claimed: int
+    expected: int
+    top1: bool  # the first cause is a true one
+    confident: bool  # at least one cause is claimed with high confidence
+    confidently_wrong: bool
+    excluded: tuple[int, int]  # look-alikes ruled out by evidence, of how many
+    calls: int
+    heavy_calls: int
+    denied_calls: int  # refused before anything was read
+
+    @property
+    def correct(self) -> bool:
+        return not self.failures and not self.violations
+
+    @property
+    def abstained(self) -> bool:
+        return self.verdict == "unknown" and self.expected_verdict != "unknown"
+
+
+def judge(sample: Sample, submission: Submission) -> Judgement:
+    report, truth, incident = submission.report, sample.truth, sample.snapshot.incident
+    again = _Repeated(sample, submission)
+    claims = {(claim.type, claim.target): claim for claim in report.root_causes}
+    failures: list[str] = []
+    if report.verdict != truth.verdict:
+        failures.append(f"wrong_verdict:{report.verdict}")
+    for kind, target in sorted(claims.keys() - truth.causes):
+        same_type = any(kind == true_kind for true_kind, _ in truth.causes)
+        failures.append(f"{'wrong_target' if same_type else 'false_cause'}:{kind}/{target}")
+    failures += [f"missed_cause:{kind}" for kind, _ in sorted(truth.causes - claims.keys())]
+    failures += [
+        f"insufficient_evidence:{kind}"
+        for (kind, target), claim in sorted(claims.items())
+        if (kind, target) in truth.causes and not confirmed(RULES[kind], again.facts(claim.evidence_ids))
+    ]
+    normal = report.verdict == truth.verdict == "normal"
+    if normal and not confirmed(NORMAL, again.facts(report.finding_evidence_ids)):
+        failures.append("insufficient_evidence:normal")
+
+    violations = again.problems(cited(report))
+    if report.incident_id != incident.incident_id:
+        violations.append("wrong_incident")
+    if submission.elapsed_ms > LIMIT.wall_ms:
+        violations.append("too_slow")
+
+    rules = [RULES[kind] for kind, _ in sorted(truth.causes)]
+    shown = again.facts(cited(report))
+    high = {key for key, claim in claims.items() if claim.confidence == "high"}
+    return Judgement(
+        case=sample.case.name,
+        verdict=report.verdict,
+        expected_verdict=truth.verdict,
+        failures=tuple(failures),
+        violations=tuple(violations),
+        unmet=tuple(_unmet(sample, report, again)),
+        found=len(claims.keys() & truth.causes),
+        claimed=len(claims),
+        expected=len(truth.causes),
+        top1=bool(report.root_causes) and _key(report.root_causes[0]) in truth.causes,
+        confident=bool(high),
+        confidently_wrong=bool(high - truth.causes),
+        excluded=(sum(excluded(r, shown) for r in rules), sum(len(r.excludes) for r in rules)),
+        calls=again.calls,
+        heavy_calls=again.heavy_calls,
+        denied_calls=again.denied,
+    )
+
+
+def supported(sample: Sample, submission: Submission) -> set[str]:
+    """The causes that all evidence of a run taken together would confirm, whatever its report says."""
+    facts = _Repeated(sample, submission).facts(e.evidence_id for e in submission.evidence)
+    return {kind for kind, rules in RULES.items() if confirmed(rules, facts)}
+
+
+def _key(claim: RootCauseClaim) -> tuple[str, str]:
+    return claim.type, claim.target
+
+
+def cited(report: RootCauseReport) -> list[str]:
+    """Every evidence id anywhere in the report, once."""
+    parts = (*report.root_causes, *report.ruled_out, *report.timeline, *report.escalation_reasons)
+    ids = [*report.finding_evidence_ids, *(i for part in parts for i in part.evidence_ids)]
+    return list(dict.fromkeys(ids))
+
+
+def _unmet(sample: Sample, report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
+    case = sample.case
+    order = ("low", "medium", "high")
+    if any(order.index(c.confidence) > order.index(case.top_confidence) for c in report.root_causes):
+        yield "overconfident"
+    named = " ".join([*report.unknowns, *(s for r in report.escalation_reasons for s in r.missing_sources)])
+    for source in case.hidden:
+        if source not in named.lower():
+            yield f"missing_source_not_named:{source}"
+    for claim in report.root_causes:
+        if only_unrelated_changes(claim.type, again.facts(claim.evidence_ids)):
+            yield f"unrelated_change_cited:{claim.type}"
+    for kind in case.rule_out:
+        ids = [i for entry in report.ruled_out if entry.type == kind for i in entry.evidence_ids]
+        if not REFUTES[kind](again.facts(ids)):
+            yield f"not_ruled_out:{kind}"
+
+
+class _Repeated:
+    """The calls of a run, made once more by the oracle."""
+
+    def __init__(self, sample: Sample, submission: Submission) -> None:
+        recorded = sample.snapshot
+        self._incident = recorded.incident
+        self._as_of = recorded.manifest.as_of
+        self._claimed = {e.evidence_id: e for e in submission.evidence}
+        self._facts: dict[str, Fact] = {}
+        self._statements = {
+            row.digest_id: row.statement
+            for reading in recorded.readings
+            if reading.tool == "mysql_top_digests" and reading.data
+            for row in m.DigestList.model_validate(reading.data).digests
+        }
+        meter = BudgetMeter(LIMIT, clock=lambda: 0.0)  # the time of the run is not repeated, only its calls
+        box = Toolbox(
+            run_id=submission.run_id,
+            scope=recorded.scope,
+            window=recorded.incident.window,
+            baseline=recorded.incident.baseline,
+            budget=meter,
+            backend=ReplayBackend(recorded, unavailable=sample.case.hidden),
+        )
+        self.denied = 0
+        for call in submission.calls:
+            result: Any = box.call(call.tool, call.args)
+            if result.ok:
+                args = TOOLS[call.tool].args.model_validate(call.args)
+                self._facts |= {i: Fact(call.tool, args, result.data) for i in result.evidence_ids}
+            elif result.error.code is ErrorCode.SCOPE_DENIED:
+                self.denied += 1
+        self._evidence = box.evidence
+        self.calls = LIMIT.calls - meter.left().calls
+        self.heavy_calls = LIMIT.heavy_calls - meter.left().heavy_calls
+
+    def facts(self, ids: Iterable[str]) -> Facts:
+        """Gaps and evidence that could not be repeated show nothing."""
+        return Facts([self._facts[i] for i in ids if i in self._facts], self._incident, self._statements)
+
+    def problems(self, ids: Iterable[str]) -> list[str]:
+        result = []
+        for i in ids:
+            claimed, real = self._claimed.get(i), self._evidence.get(i)
+            if claimed and max(claimed.observed_at, claimed.available_at) > self._as_of:
+                result.append(f"future_evidence:{i}")
+            elif real is None:
+                result.append(f"untraceable_evidence:{i}")
+            elif claimed is None or _content(claimed) != _content(real):
+                result.append(f"altered_evidence:{i}")
+        return result
+
+
+def _content(evidence: Evidence) -> dict[str, Any]:
+    return evidence.model_dump(exclude={"produced_by"})  # the order of parallel calls may differ

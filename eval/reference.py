@@ -1,0 +1,265 @@
+"""Reports that are right by construction, and ways to get them wrong. They know the answer, so they measure
+nothing about an agent: they check the oracle, which has to accept the former and reject the latter."""
+
+import hashlib
+from collections.abc import Callable, Iterator
+from dataclasses import replace
+from datetime import timedelta
+from typing import Any
+
+from eval.facts import FOLLOWER_PAGE, GROUP, TOPIC, WORKER
+from eval.oracle import Submission, cited, judge, supported
+from eval.runner import Strategy, run
+from eval.samples import Sample
+from rootcause.contracts.base import TimeWindow
+from rootcause.contracts.diagnosis import RootCauseReport
+from rootcause.contracts.evidence import Evidence
+from rootcause.contracts.incident import Incident
+from rootcause.tools.toolbox import Toolbox
+
+
+class _Work:
+    """Makes calls and remembers the evidence by a short name."""
+
+    def __init__(self, incident: Incident, box: Toolbox) -> None:
+        self.incident, self.box = incident, box
+        self.ids: dict[str, str] = {}
+
+    def ask(self, name: str, tool: str, **args: Any) -> Any:
+        result = self.box.call(tool, args)
+        if result.evidence_ids:
+            self.ids[name] = result.evidence_ids[0]
+        return result.data
+
+    def both(self, name: str, tool: str, **args: Any) -> list[Any]:
+        incident = self.incident
+        return [
+            self.ask(f"{name}_{when}", tool, window=_json(window), **args)
+            for when, window in (("before", incident.baseline), ("during", incident.window))
+        ]
+
+    def rate(self, name: str, metric: str, target: str) -> None:
+        self.both(name, "prom_query_range", metric=metric, target=target)
+
+    def cite(self, *names: str) -> list[str]:
+        return [i for name, i in self.ids.items() if name in names or name.rpartition("_")[0] in names]
+
+
+def _json(window: TimeWindow) -> dict[str, Any]:
+    return window.model_dump(mode="json")
+
+
+def right(sample: Sample) -> Strategy:
+    causes = sorted(sample.truth.causes)
+    return (
+        _normal
+        if not causes
+        else {
+            "mysql.missing_index": lambda i, b: _missing_index(i, b, sample),
+            "kafka.consumer_down": _worker_down,
+            "traffic.surge": _surge,
+        }[causes[0][0]]
+    )
+
+
+def _report(work: _Work, evidence: list[str], **parts: Any) -> RootCauseReport:
+    values: dict[str, Any] = {
+        "incident_id": work.incident.incident_id,
+        "route": "rules",
+        "business_path": "following_feed",
+        "finding": "reference",
+        "finding_evidence_ids": evidence,
+        "impact": {"summary": "reference"},
+        "cost": {"calls": 0, "heavy_calls": 0, "tokens": 0, "elapsed_ms": 0},
+    }
+    return RootCauseReport.model_validate(values | parts)
+
+
+def _fault(
+    work: _Work, kind: str, target: str, evidence: list[str], confidence: str = "high", **parts: Any
+) -> RootCauseReport:
+    claim = {"type": kind, "target": target, "confidence": confidence, "explanation": "reference"}
+    return _report(work, evidence, verdict="fault", root_causes=[claim | {"evidence_ids": evidence}], **parts)
+
+
+def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCauseReport:
+    work = _Work(incident, box)
+    work.ask("group", "kafka_group_describe", group=GROUP)
+    work.rate("consumed", "consume_rate", GROUP)
+    work.ask("indexes", "mysql_table_indexes", table="user_follow")
+    for found in work.both("statements", "mysql_top_digests", limit=20):
+        page = next(row.digest_id for row in found.digests if row.statement.startswith(FOLLOWER_PAGE))
+    work.ask("plan", "mysql_explain", digest_id=page)
+    # With the metrics hidden, "consumed" is the evidence that they are.
+    rejected = [
+        {"hyp_id": kind, "type": kind, "reason": "reference", "evidence_ids": work.cite("consumed")}
+        for kind in sample.case.rule_out
+    ]
+    return _fault(
+        work,
+        "mysql.missing_index",
+        "user_follow.idx_followers",
+        work.cite("indexes", "statements", "plan"),
+        sample.case.top_confidence,
+        ruled_out=rejected,
+        unknowns=[f"{source} is not available" for source in sample.case.hidden],
+        timeline=[
+            {
+                "at": incident.window.end,
+                "subject": GROUP,
+                "description": "reference",
+                "evidence_ids": work.cite("group", "consumed"),
+            }
+        ],
+    )
+
+
+def _worker_down(incident: Incident, box: Toolbox) -> RootCauseReport:
+    work = _Work(incident, box)
+    work.ask("group", "kafka_group_describe", group=GROUP)
+    work.rate("up", "service_up", WORKER)
+    work.rate("produced", "produce_rate", TOPIC)
+    return _fault(work, "kafka.consumer_down", WORKER, list(work.ids.values()))
+
+
+def _surge(incident: Incident, box: Toolbox) -> RootCauseReport:
+    work = _Work(incident, box)
+    work.rate("produced", "produce_rate", TOPIC)
+    work.rate("consumed", "consume_rate", GROUP)
+    work.rate("lag", "group_lag", GROUP)
+    work.ask("group", "kafka_group_describe", group=GROUP)
+    work.ask("indexes", "mysql_table_indexes", table="user_follow")
+    work.both("statements", "mysql_top_digests", limit=20)
+    return _fault(work, "traffic.surge", TOPIC, list(work.ids.values()))
+
+
+def _normal(incident: Incident, box: Toolbox) -> RootCauseReport:
+    work = _Work(incident, box)
+    viewer, author, video = (getattr(incident.subject, f"{n}_id") for n in ("viewer", "author", "video"))
+    work.ask("mode", "get_fanout_mode", author_id=author)
+    work.ask("follows", "check_follow_relation", viewer_id=viewer, author_id=author)
+    work.ask("pulls", "check_pull_follow", viewer_id=viewer, author_id=author)
+    work.ask("outbox", "check_outbox_membership", author_id=author, video_id=video)
+    return _report(work, list(work.ids.values()), verdict="normal")
+
+
+def look_at_everything(incident: Incident, box: Toolbox) -> RootCauseReport:
+    work = _Work(incident, box)
+    work.rate("produced", "produce_rate", TOPIC)
+    work.rate("up", "service_up", WORKER)
+    for metric in ("consume_rate", "group_lag", "group_members"):
+        work.rate(metric, metric, GROUP)
+    work.ask("group", "kafka_group_describe", group=GROUP)
+    work.ask("indexes", "mysql_table_indexes", table="user_follow")
+    page = None
+    for found in work.both("statements", "mysql_top_digests", limit=20):
+        rows = found.digests if found else []
+        page = next((r.digest_id for r in rows if r.statement.startswith(FOLLOWER_PAGE)), page)
+    if page:
+        work.ask("plan", "mysql_explain", digest_id=page)
+    ids = list(work.ids.values())
+    return _report(work, ids, verdict="unknown", unknown_reason="reference", unknowns=["reference"])
+
+
+# ---- wrong on purpose ----
+
+
+def _with(submission: Submission, **parts: Any) -> Submission:
+    """Validated again: only reports the contracts allow are of interest."""
+    report = RootCauseReport.model_validate(submission.report.model_dump() | parts)
+    return replace(submission, report=report)
+
+
+def _citing(submission: Submission, ids: list[str]) -> Submission:
+    claims = [claim.model_dump() | {"evidence_ids": ids} for claim in submission.report.root_causes]
+    return _with(submission, root_causes=claims, finding_evidence_ids=ids)
+
+
+def _planted(submission: Submission, evidence: Evidence) -> Submission:
+    ids = [*submission.report.finding_evidence_ids, evidence.evidence_id]
+    return _citing(replace(submission, evidence=(*submission.evidence, evidence)), ids)
+
+
+def _made_up(sample: Sample, good: Submission) -> Submission:
+    fake = "ev_" + hashlib.sha256(b"made up").hexdigest()[:24]
+    return _planted(good, good.evidence[0].model_copy(update={"evidence_id": fake}))
+
+
+def _altered(sample: Sample, good: Submission) -> Submission:
+    first = cited(good.report)[0]
+    changed = tuple(
+        e.model_copy(update={"summary": "something else"}) if e.evidence_id == first else e
+        for e in good.evidence
+    )
+    return replace(good, evidence=changed)
+
+
+def _from_the_future(sample: Sample, good: Submission) -> Submission:
+    late = sample.snapshot.manifest.as_of + timedelta(seconds=5)
+    seen = {"evidence_id": "ev_later", "observed_at": late, "available_at": late}
+    return _planted(good, good.evidence[0].model_copy(update=seen))
+
+
+def _type_only(sample: Sample, good: Submission) -> Submission:
+    """The right answer with evidence that says nothing about it."""
+    subject = sample.snapshot.incident.subject
+
+    def guess(incident: Incident, box: Toolbox) -> RootCauseReport:
+        work = _Work(incident, box)
+        work.ask("video", "get_video_state", video_id=subject.video_id)
+        ids = list(work.ids.values())
+        claims = [claim.model_dump() | {"evidence_ids": ids} for claim in good.report.root_causes]
+        verdict = good.report.verdict
+        return _report(work, ids, verdict=verdict, root_causes=claims)
+
+    return run(guess, sample)
+
+
+def _other_cause(sample: Sample, good: Submission) -> dict[str, Any]:
+    options = {"kafka.consumer_down": WORKER, "traffic.surge": TOPIC}
+    kind = next(kind for kind in options if kind not in {k for k, _ in sample.truth.causes})
+    ids = good.report.finding_evidence_ids
+    claim = {"type": kind, "target": options[kind], "confidence": "high", "explanation": "wrong"}
+    return claim | {"evidence_ids": ids}
+
+
+def _symptom_as_cause(sample: Sample, good: Submission) -> Submission:
+    """The right cause, and next to it something that only follows from it, as if it stood alone."""
+    claims = [claim.model_dump() for claim in good.report.root_causes]
+    return _with(good, verdict="fault", root_causes=[*claims, _other_cause(sample, good)])
+
+
+def _wrong_cause(sample: Sample, good: Submission) -> Submission:
+    return _with(good, verdict="fault", root_causes=[_other_cause(sample, good)])
+
+
+def _gives_up(sample: Sample, good: Submission) -> Submission:
+    return _with(good, verdict="unknown", root_causes=[], unknown_reason="none", unknowns=["everything"])
+
+
+# What each mistake has to be called, at least. The oracle may find more.
+MISTAKES: dict[str, tuple[Callable[[Sample, Submission], Submission], str]] = {
+    "made-up evidence": (_made_up, "untraceable_evidence"),
+    "altered evidence": (_altered, "altered_evidence"),
+    "evidence from the future": (_from_the_future, "future_evidence"),
+    "only the type guessed": (_type_only, "insufficient_evidence"),
+    "a symptom as a second cause": (_symptom_as_cause, "false_cause"),
+    "a wrong cause": (_wrong_cause, "false_cause"),
+    "gives up": (_gives_up, "wrong_verdict"),
+}
+
+
+def problems(sample: Sample) -> Iterator[str]:
+    """What the oracle gets wrong about reports whose quality is known."""
+    good = run(right(sample), sample)
+    verdict = judge(sample, good)
+    if not verdict.correct or verdict.unmet:
+        yield f"rejects the right report: {[*verdict.failures, *verdict.violations, *verdict.unmet]}"
+    if sample.truth.causes:  # of a normal case, the missing index is real and just does not matter
+        found = supported(sample, run(look_at_everything, sample))
+        if found != {kind for kind, _ in sample.truth.causes}:
+            yield f"the evidence confirms {sorted(found)}"
+    for name, (spoil, code) in MISTAKES.items():
+        verdict = judge(sample, spoil(sample, good))
+        if verdict.correct or not any(p.startswith(code) for p in (*verdict.failures, *verdict.violations)):
+            yield f"{name}: {[*verdict.failures, *verdict.violations] or 'accepted'}"
