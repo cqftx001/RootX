@@ -37,6 +37,14 @@ def test_a_reused_pid_is_never_signalled(state: Path, monkeypatch: pytest.Monkey
     assert not (state / "api.json").exists()
 
 
+def test_the_identity_of_a_process_does_not_depend_on_the_shell(monkeypatch: pytest.MonkeyPatch) -> None:
+    names = set()
+    for zone in ("UTC", "America/Los_Angeles"):
+        monkeypatch.setenv("TZ", zone)
+        names.add(services.process_identity(os.getpid()))
+    assert len(names) == 1 and names != {""}
+
+
 def test_a_process_that_is_already_gone_counts_as_stopped(
     state: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

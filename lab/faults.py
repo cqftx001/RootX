@@ -155,7 +155,7 @@ class PublishSurge(Fault):
         return {
             "arrivals_doubled": symptom.produce_rate >= 2 * baseline.produce_rate,
             # At least five seconds of normal traffic; without it the delay arose somewhere else.
-            "events_are_waiting": symptom.lag_at_end - baseline.lag_at_end >= 5 * baseline.produce_rate,
+            "events_are_waiting": symptom.max_lag - baseline.max_lag >= 5 * baseline.produce_rate,
             "consumer_is_not_slower_than_before": symptom.consume_rate >= baseline.consume_rate,
             "follower_query_is_unchanged": symptom.rows_per_query is not None
             and baseline.rows_per_query is not None

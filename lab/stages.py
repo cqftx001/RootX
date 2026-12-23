@@ -27,6 +27,7 @@ class Stage:
     consume_rate: float
     min_members: int
     max_members: int
+    max_lag: int  # events that wait for the consumer
     lag_at_end: int
     published: int
     rejected: int  # publications the api refused, or had not answered when decided
@@ -118,6 +119,7 @@ def summarize(
         consume_rate=(last.consumed - first.consumed) / seconds,
         min_members=min(r.members for r in readings),
         max_members=max(r.members for r in readings),
+        max_lag=max(r.lag for r in readings),
         lag_at_end=last.lag,
         published=len(sent),
         rejected=len(sent) - len(accepted),

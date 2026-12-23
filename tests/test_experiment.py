@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import subprocess
 import threading
 from collections import Counter
 from collections.abc import Callable
@@ -40,6 +41,7 @@ def stage(**changes: Any) -> Stage:
         consume_rate=5,
         min_members=1,
         max_members=1,
+        max_lag=0,
         lag_at_end=0,
         published=300,
         rejected=0,
@@ -64,7 +66,7 @@ BASELINE = stage(name="baseline")
 SYMPTOMS = {
     MissingIndex(): stage(delay_p95=30, consume_rate=2, rows_per_query=400_000),
     WorkerDown(): stage(delay_p95=57, consume_rate=0, min_members=0, max_members=0, rows_per_query=None),
-    PublishSurge(50): stage(delay_p95=25, produce_rate=50, consume_rate=25, lag_at_end=1_200),
+    PublishSurge(50): stage(delay_p95=25, produce_rate=50, consume_rate=25, max_lag=1_200),
 }
 
 
@@ -300,7 +302,7 @@ def test_a_peak_on_a_missing_index_is_not_proof_of_slowness() -> None:
 def test_the_signatures_use_the_limits_of_the_evidence() -> None:
     stuck = stage(delay_p95=30, consume_rate=0, rows_per_query=400_000)
     assert judge(stuck, MissingIndex().signature(BASELINE, stuck))[0] == "indistinguishable"
-    dearer = stage(delay_p95=25, produce_rate=50, consume_rate=25, lag_at_end=1_200, rows_per_query=1_500)
+    dearer = stage(delay_p95=25, produce_rate=50, consume_rate=25, max_lag=1_200, rows_per_query=1_500)
     assert judge(dearer, PublishSurge(50).signature(BASELINE, dearer))[0] == "indistinguishable"
 
 
@@ -478,6 +480,25 @@ def test_a_signal_during_the_symptom_undoes_the_fault(
     experiment.recover_leftover(nothing)
     assert fault.log == [*ALL_STEPS, "recover", "verify_recovered"]
     assert not experiment.active_file().exists()
+
+
+def test_a_service_started_during_the_recovery_can_be_stopped() -> None:
+    with experiment.uninterrupted():
+        os.kill(os.getpid(), signal.SIGTERM)  # does not stop the recovery
+        child = subprocess.Popen(["sleep", "30"])
+    child.terminate()
+    assert child.wait(5) == -signal.SIGTERM
+
+
+def test_a_full_disk_does_not_prevent_the_recovery(fault: FakeFault, monkeypatch: pytest.MonkeyPatch) -> None:
+    experiment.write_json(experiment.active_file(), {"phase": "injected"})
+
+    def full(*_: object) -> None:
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(experiment, "write_json", full)
+    experiment.undo(fault, nothing)
+    assert fault.log == ["recover", "verify_recovered"]
 
 
 def test_a_failed_recovery_closes_the_lab(fault: FakeFault, monkeypatch: pytest.MonkeyPatch) -> None:

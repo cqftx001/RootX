@@ -19,7 +19,7 @@ from redis.cluster import RedisCluster
 from redis.exceptions import AuthenticationError, NoPermissionError
 from redis.retry import Retry
 
-from lab import experiment, faults, normal, probe, seed
+from lab import experiment, faults, normal, probe, seed, services
 from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
@@ -358,6 +358,16 @@ def test_a_stopped_experiment_leaves_no_fault_behind(number: signal.Signals) -> 
         assert not experiment.active_file().exists() and not experiment.quarantine_file().exists()
     finally:
         process.kill()
+
+
+def test_a_recovered_worker_can_be_stopped_again() -> None:
+    fault = faults.WorkerDown()
+    for _ in range(2):  # the second round stops the worker that the first recovery started
+        services.stop("worker")
+        fault.verify_injected()
+        with experiment.uninterrupted():
+            fault.recover()
+            fault.verify_recovered()
 
 
 def test_the_normal_pull_path() -> None:

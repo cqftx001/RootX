@@ -191,8 +191,10 @@ def stoppable() -> Iterator[None]:
 
 @contextlib.contextmanager
 def uninterrupted() -> Iterator[None]:
+    """A handler that does nothing, not SIG_IGN: a service started in here would inherit that, and could
+    never be stopped again."""
     numbers = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-    previous = {number: signal.signal(number, signal.SIG_IGN) for number in numbers}
+    previous = {number: signal.signal(number, lambda *_: None) for number in numbers}
     try:
         yield
     finally:
@@ -207,8 +209,8 @@ def read_journal() -> dict[str, Any]:
 def observable() -> bool:
     """Whether the fault in the journal belongs to an experiment that is running right now."""
     record = read_journal()
-    alive = services.process_identity(record["pid"]) == record["process"]
-    return alive and record["phase"] == "injected"
+    process = services.process_identity(record["pid"])
+    return bool(process) and process == record["process"] and record["phase"] == "injected"
 
 
 def undo(fault: Fault, guard: Callable[[], None]) -> dict[str, Any]:
@@ -216,7 +218,8 @@ def undo(fault: Fault, guard: Callable[[], None]) -> dict[str, Any]:
 
     The journal stays: the caller removes it once the business is back to normal as well.
     """
-    if active_file().exists():  # from here on, this is no longer the fault an agent should look at
+    # From here on, this is no longer the fault an agent should look at. The recovery matters more than that.
+    with contextlib.suppress(OSError):
         write_json(active_file(), read_journal() | {"phase": "recovering"})
     try:
         guard()
@@ -394,7 +397,7 @@ class Run:
             self.late = [
                 {"video_id": p.video, "author_id": str(p.author), "viewer_id": str(p.fan)}
                 for p in publications
-                if p.tracked and p.video and start <= p.at < end
+                if p.tracked and p.accepted_at and p.accepted_at <= decided and start <= p.at < end
                 if (min(p.seen_at, decided) if p.seen_at else decided) - p.at >= LATE_SECONDS
             ]
         self.stages.append(stage)

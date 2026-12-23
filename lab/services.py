@@ -36,9 +36,10 @@ def jar(name: str) -> Path:
 
 
 def process_identity(pid: int) -> str:
-    """Start time and full command line, or "" when there is no such process."""
+    """Start time in UTC and full command line, or "" when there is no such process."""
     command = ["ps", "-ww", "-o", "lstart=,command=", "-p", str(pid)]
-    return subprocess.run(command, capture_output=True, text=True, check=False).stdout.strip()
+    env = os.environ | {"TZ": "UTC", "LC_ALL": "C"}  # the same text in every shell
+    return subprocess.run(command, capture_output=True, text=True, check=False, env=env).stdout.strip()
 
 
 def owned_pid(name: str) -> int | None:
