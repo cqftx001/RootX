@@ -22,6 +22,8 @@ class Case:
     undecidable: bool = False
     # The budget is too small to prove every cause: those named as still open are not missed (plan 4.3, S14).
     partial: bool = False
+    # Not judged at the cutoff but at the early moment the truth names, while the harmless wait lasts.
+    first_look: bool = False
     rule_out: tuple[tuple[str, str], ...] = ()  # tempting explanations the report has to reject explicitly
 
     @property
@@ -38,6 +40,7 @@ class Case:
 _NO_METRICS: dict[str, Any] = {"hidden": ("prometheus",), "top_confidence": "medium"}
 _PEAK: dict[str, Any] = {"rule_out": (("traffic.surge", "video.published"),)}
 _NO_MYSQL: dict[str, Any] = {"hidden": ("mysql",), "undecidable": True} | _PEAK
+_LIKES: dict[str, Any] = {"path": "likes", "mode": "PULL"}
 _TIGHT: dict[str, Any] = {"budget": TIGHT, "partial": True}
 
 CASES = (
@@ -76,4 +79,18 @@ CASES = (
     Case("S9-1", "pull_relation_gap", {"seed": 91, "mode": "PULL"}),
     Case("S9-2", "pull_relation_gap", {"seed": 92, "mode": "PULL", "publish_rate": 6}),
     Case("S9-3", "pull_relation_gap", {"seed": 93, "mode": "PULL", "unrelated_changes": 3}),
+    # Likes (plan 4.3, S10): Kafka refuses them, their consumer is gone, or they are only on their way.
+    Case("F15-1", "like_dispatch_pending", {"seed": 101} | _LIKES),
+    Case("F15-2", "like_dispatch_pending", {"seed": 102, "like_rate": 4} | _LIKES),
+    Case("F15-3", "like_dispatch_pending", {"seed": 103, "unrelated_changes": 3} | _LIKES),
+    Case("F08L-1", "worker_down", {"seed": 111} | _LIKES),
+    Case("F08L-2", "worker_down", {"seed": 112, "like_rate": 4} | _LIKES),
+    Case("F08L-3", "worker_down", {"seed": 113, "unrelated_changes": 3} | _LIKES),
+    Case("N02-1", "like_window", {"seed": 121} | _LIKES),
+    Case("N02-2", "like_window", {"seed": 122, "like_rate": 4} | _LIKES),
+    Case("N02-3", "like_window", {"seed": 123, "unrelated_changes": 3} | _LIKES),
+    # The same three recordings, asked while the like is still on its way.
+    Case("N02e-1", "like_window", {"seed": 121} | _LIKES, first_look=True),
+    Case("N02e-2", "like_window", {"seed": 122, "like_rate": 4} | _LIKES, first_look=True),
+    Case("N02e-3", "like_window", {"seed": 123, "unrelated_changes": 3} | _LIKES, first_look=True),
 )

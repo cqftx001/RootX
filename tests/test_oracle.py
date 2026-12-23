@@ -454,10 +454,12 @@ def test_the_prototype_set_is_complete_and_has_no_copies() -> None:
     """Plan 11.1 and 13.4: three independent scenes of each kind."""
     kinds = [case.kind for case in CASES]
     assert {kind: kinds.count(kind) for kind in kinds} == dict.fromkeys(
-        ("F01", "F08", "F09", "N01", "S1", "S8a", "S13b", "S14", "S8b", "S9"), 3
+        ("F01", "F08", "F09", "N01", "S1", "S8a", "S13b", "S14", "S8b", "S9", "F15", "F08L", "N02", "N02e"), 3
     )
-    runs = {(case.scenario, Params(**case.params)) for case in CASES}
-    assert len(runs) == len(CASES) and {scenario for scenario, _ in runs} <= set(SCENARIOS)
+    runs = {(case.scenario, Params(**case.params), case.first_look) for case in CASES}
+    assert len(runs) == len(CASES) and {scenario for scenario, *_ in runs} <= set(SCENARIOS)
+    early = {(scenario, params) for scenario, params, first in runs if first}  # share their recordings
+    assert early == {(scenario, params) for scenario, params, _ in runs if scenario == "like_window"}
 
 
 def test_a_verdict_without_rules_is_refused(make: Make) -> None:

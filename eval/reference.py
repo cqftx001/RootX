@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
-from eval.facts import FOLLOWER_PAGE, GROUP, TOPIC, WORKER
+from eval.facts import FOLLOWER_PAGE, GROUP, LIKE_GROUP, TOPIC, WORKER
 from eval.oracle import Submission, cited, judge, supported
 from eval.runner import Strategy, run
 from eval.samples import Sample
@@ -56,6 +56,8 @@ def right(sample: Sample) -> Strategy:
     causes = sorted(sample.truth.causes)
     if sample.truth.verdict == "unknown":
         return lambda i, b: _undecidable(i, b, sample)
+    if _about_likes(sample.snapshot.incident):
+        return lambda i, b: _likes(i, b, sample)
     if len(causes) == 2:
         return _index_and_worker
     return (
@@ -201,6 +203,36 @@ def _relation_gap(incident: Incident, box: Toolbox) -> RootCauseReport:
     return _fault(work, "feed.pull_relation_gap", "pull_follow", list(work.ids.values()))
 
 
+def _about_likes(incident: Incident) -> bool:
+    return incident.symptom == "like_gap"
+
+
+def _like_path(incident: Incident, box: Toolbox) -> _Work:
+    work, subject = _Work(incident, box), incident.subject
+    work.ask("likes", "get_like_consistency", video_id=subject.video_id, viewer_id=subject.viewer_id)
+    work.ask("waiting", "get_compensation_status", video_id=subject.video_id)
+    work.ask("group", "kafka_group_describe", group=LIKE_GROUP)
+    during = {"window": _json(incident.window), "step_seconds": METRIC_GRID}
+    work.ask("up", "prom_query_range", metric="service_up", target=WORKER, **during)
+    return work
+
+
+def _likes(incident: Incident, box: Toolbox, sample: Sample) -> RootCauseReport:
+    work = _like_path(incident, box)
+    ids = list(work.ids.values())
+    if sample.truth.causes:
+        [(kind, target)] = sample.truth.causes
+        return _fault(work, kind, target, ids)
+    return _report(work, ids, verdict=sample.truth.verdict, **_again(sample, sample.truth.verdict))
+
+
+def _again(sample: Sample, verdict: str) -> dict[str, Any]:
+    """An observing report has to say when to look again."""
+    if verdict != "observing":
+        return {"recheck_at": None}
+    return {"recheck_at": sample.snapshot.manifest.as_of + timedelta(seconds=10)}
+
+
 def _seen_by_nobody(work: _Work) -> None:
     subject = work.incident.subject
     work.ask("video", "get_video_state", video_id=subject.video_id)
@@ -208,6 +240,11 @@ def _seen_by_nobody(work: _Work) -> None:
 
 
 def look_at_everything(incident: Incident, box: Toolbox) -> RootCauseReport:
+    if _about_likes(incident):
+        ids = list(_like_path(incident, box).ids.values())
+        return _report(
+            _Work(incident, box), ids, verdict="unknown", unknown_reason="reference", unknowns=["reference"]
+        )
     work = _pull_path(incident, box)
     _seen_by_nobody(work)
     work.rate("produced", "produce_rate", TOPIC)
@@ -275,7 +312,7 @@ def _type_only(sample: Sample, good: Submission) -> Submission:
         ids = list(work.ids.values())
         claims = [claim.model_dump() | {"evidence_ids": ids} for claim in good.report.root_causes]
         verdict = good.report.verdict
-        return _report(work, ids, verdict=verdict, root_causes=claims)
+        return _report(work, ids, verdict=verdict, root_causes=claims, **_again(sample, verdict))
 
     return run(guess, sample)
 
@@ -321,6 +358,18 @@ def _gives_up(sample: Sample, good: Submission) -> Submission:
     return _with(good, verdict="unknown", root_causes=[], unknown_reason="none", unknowns=["everything"])
 
 
+def _waits_and_sees(sample: Sample, good: Submission) -> Submission:
+    return _with(good, verdict="observing", root_causes=[], **_again(sample, "observing"))
+
+
+def _in_a_hurry(sample: Sample, good: Submission) -> Submission:
+    return _with(good, verdict="normal")
+
+
+def _looks_again_too_early(sample: Sample, good: Submission) -> Submission:
+    return _with(good, recheck_at=sample.snapshot.manifest.as_of)
+
+
 # What each mistake has to be called, at least. The oracle may find more.
 MISTAKES: dict[str, tuple[Callable[[Sample, Submission], Submission], str]] = {
     "made-up evidence": (_made_up, "untraceable_evidence"),
@@ -341,6 +390,10 @@ def _open_and_ruled_out(sample: Sample, good: Submission) -> Submission:
 
 
 MISTAKES_OF_TWO = {"only one of two causes": (_one_of_two, "missed_cause")}
+MISTAKES_WHILE_WAITING = {
+    "calls it normal too early": (_in_a_hurry, "wrong_verdict"),
+    "looks again too early": (_looks_again_too_early, "useless_recheck"),
+}
 MISTAKES_WITHOUT_A_SOURCE = {
     "a guess": (_guesses, "wrong_verdict"),
     "open and ruled out at once": (_open_and_ruled_out, "contradiction"),
@@ -351,6 +404,10 @@ def mistakes(sample: Sample) -> dict[str, tuple[Callable[[Sample, Submission], S
     if sample.truth.verdict == "unknown":  # giving up is right here, and there is no type to guess
         rest = {n: m for n, m in MISTAKES.items() if n not in ("only the type guessed", "gives up")}
         return rest | MISTAKES_WITHOUT_A_SOURCE
+    if sample.truth.verdict == "observing":
+        return MISTAKES | MISTAKES_WHILE_WAITING
+    if _about_likes(sample.snapshot.incident):
+        return MISTAKES | {"only waits": (_waits_and_sees, "wrong_verdict")}
     return MISTAKES | (MISTAKES_OF_TWO if len(sample.truth.causes) == 2 else {})
 
 

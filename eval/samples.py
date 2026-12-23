@@ -1,12 +1,14 @@
 """Pairs each registered case with its recording and its ground truth."""
 
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime, timedelta
 from typing import Any
 
 from eval.cases import CASES, Case
 from lab.experiment import Params, truth_dir
-from lab.recorder import snapshot_dir
+from lab.recorder import SETTLED, on_grid, snapshot_dir
+from rootcause.contracts.base import TimeWindow
 from rootcause.tools import snapshot
 from rootcause.tools.snapshot import Snapshot
 
@@ -51,10 +53,29 @@ def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
 def pair(case: Case, truth: dict[str, Any], recorded: Snapshot) -> Sample:
     if recorded.manifest.snapshot_id != truth["recording"]["snapshot_id"]:
         raise ValueError(f"{case.name}: the truth belongs to another recording")
+    if case.first_look:
+        first = truth["recording"]["first_look"]
+        seen = earlier(recorded, datetime.fromisoformat(first["as_of"]))
+        return Sample(case, seen, expected(case, first["expected_verdict"], frozenset()))
     if truth["expected_verdict_at_cutoff"] not in JUDGED:
         raise ValueError(f"{case.name}: the oracle has no rules for this verdict yet")
     causes = frozenset((cause["type"], cause["target"]) for cause in truth["effective_causes"])
     return Sample(case, recorded, expected(case, truth["expected_verdict_at_cutoff"], causes))
+
+
+def earlier(recorded: Snapshot, as_of: datetime) -> Snapshot:
+    """The same incident as it looked at an earlier moment, with a window that ends there like any other."""
+    if as_of > recorded.manifest.as_of:
+        raise ValueError("the recording ends before this moment")
+    end = on_grid(as_of - timedelta(seconds=SETTLED))
+    window = TimeWindow(start=recorded.incident.window.start, end=end)
+    name = {"snapshot_id": f"{recorded.manifest.snapshot_id}@{as_of.isoformat()}"}
+    return replace(
+        recorded,
+        manifest=recorded.manifest.model_copy(update=name | {"as_of": as_of}),
+        incident=recorded.incident.model_copy(update=name | {"window": window, "observed_at": end}),
+        readings=tuple(r for r in recorded.readings if max(r.observed_at, r.available_at) <= as_of),
+    )
 
 
 def expected(case: Case, verdict: str, causes: frozenset[tuple[str, str]]) -> Truth:

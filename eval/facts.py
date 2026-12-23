@@ -12,6 +12,7 @@ from rootcause.contracts.incident import Incident
 from rootcause.tools import models as m
 
 GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
+LIKE_GROUP = "streamhub-like-write-behind"
 FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
 
 
@@ -160,12 +161,12 @@ def _page_avoids_index(f: Facts) -> bool:
     return bool(plans) and all(access.key != "idx_followers" for access in plans)
 
 
-def _group_is_empty(f: Facts) -> bool:
-    return any(d.members == 0 for d in f.of("kafka_group_describe", group=GROUP))
+def _group_is_empty(group: str) -> Check:
+    return lambda f: any(d.members == 0 for d in f.of("kafka_group_describe", group=group))
 
 
-def _group_has_members(f: Facts) -> bool:
-    return any(d.members for d in f.of("kafka_group_describe", group=GROUP))
+def _group_has_members(group: str) -> Check:
+    return lambda f: any(d.members for d in f.of("kafka_group_describe", group=group))
 
 
 def _ends_at_zero(metric: str, target: str) -> Check:
@@ -228,14 +229,14 @@ RULES: dict[str, Rules] = {
             {"mysql_table_indexes": _index_is_gone, _GROWTH: lambda f: _at_least(f.page_growth(), 10)},
         ),
         excludes=(
-            {"kafka_group_describe": _group_has_members},
+            {"kafka_group_describe": _group_has_members(GROUP)},
             {"prom_query_range:consume_rate": _consumes_less},
         ),
     ),
     "kafka.consumer_down": Rules(
         accepted=(
             {
-                "kafka_group_describe": _group_is_empty,
+                "kafka_group_describe": _group_is_empty(GROUP),
                 "prom_query_range:service_up": _ends_at_zero("service_up", WORKER),
             },
             {
@@ -256,7 +257,7 @@ RULES: dict[str, Rules] = {
         excludes=(
             {"mysql_table_indexes": _no_index_is_gone},
             {_GROWTH: lambda f: _below(f.page_growth(), 2)},
-            {"kafka_group_describe": _group_has_members},
+            {"kafka_group_describe": _group_has_members(GROUP)},
         ),
     ),
     # The author's video waits in the outbox, and the fan's set does not lead there.
@@ -284,6 +285,82 @@ NORMAL = Rules(
         },
     )
 )
+
+
+def _like(**wanted: bool) -> Check:
+    """Of the user who complains. A shard that is not loaded shows nothing."""
+    return lambda f: any(
+        all(getattr(d, name) is value for name, value in wanted.items())
+        for d in f.about_complaint("get_like_consistency")
+    )
+
+
+def _none_waits_to_be_sent(f: Facts) -> bool:
+    return any(d.pending == 0 for d in f.about_complaint("get_compensation_status"))
+
+
+def _writer_keeps_up(f: Facts) -> bool:
+    groups = f.of("kafka_group_describe", group=LIKE_GROUP)
+    return any(d.members and not sum(p.lag for p in d.partitions) for d in groups)
+
+
+_WAITS = {"get_like_consistency": _like(viewer_cached=True, viewer_stored=False)}
+LIKE_RULES: dict[str, Rules] = {
+    "kafka.consumer_down": Rules(
+        accepted=tuple(
+            _WAITS | shown | {"prom_query_range:service_up": _ends_at_zero("service_up", WORKER)}
+            for shown in (
+                {"kafka_group_describe": _group_is_empty(LIKE_GROUP)},
+                {"prom_query_range:group_members": _ends_at_zero("group_members", LIKE_GROUP)},
+            )
+        ),
+        excludes=({"get_compensation_status": _none_waits_to_be_sent},),
+    ),
+    "like.dispatch_pending": Rules(
+        accepted=(
+            _WAITS
+            | {
+                "get_compensation_status": lambda f: any(
+                    d.pending for d in f.about_complaint("get_compensation_status")
+                )
+            },
+        ),
+        excludes=({"kafka_group_describe": _writer_keeps_up},),
+    ),
+}
+
+
+@dataclass(frozen=True)
+class Path:
+    """What counts as proof on one business path: by cause, and by verdict for those without a cause."""
+
+    causes: dict[str, Rules]
+    verdicts: dict[str, Rules]
+
+
+PATHS = {
+    "feed_missing": Path(RULES, {"normal": NORMAL}),
+    "like_gap": Path(
+        LIKE_RULES,
+        {
+            "normal": Rules(
+                accepted=({"get_like_consistency": _like(viewer_cached=True, viewer_stored=True)},)
+            ),
+            # Waiting is only harmless once somebody has looked for what would make it last.
+            "observing": Rules(
+                accepted=(
+                    _WAITS
+                    | {
+                        "get_compensation_status": _none_waits_to_be_sent,
+                        "kafka_group_describe": lambda f: bool(
+                            f.of("kafka_group_describe", group=LIKE_GROUP)
+                        ),
+                    },
+                )
+            ),
+        },
+    ),
+}
 # The only kind of change that explains a cause, by service and kind. All other entries are noise.
 CHANGES = {"mysql.missing_index": ("mysql", "schema")}
 

@@ -8,12 +8,13 @@ Free text (``finding``, ``explanation``) is not judged.
 from collections.abc import Collection, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
+from datetime import timedelta
 from typing import Any
 
 from pydantic import JsonValue
 
 from eval.cases import LIMIT
-from eval.facts import NORMAL, REFUTES, RULES, Fact, Facts, confirmed, excluded, only_unrelated_changes
+from eval.facts import PATHS, REFUTES, Fact, Facts, confirmed, excluded, only_unrelated_changes
 from eval.samples import Sample
 from rootcause.contracts.base import Budget, ErrorCode
 from rootcause.contracts.diagnosis import RootCauseClaim, RootCauseReport, RuledOut
@@ -25,6 +26,8 @@ from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Toolbox
+
+RECHECK = timedelta(seconds=60)  # whoever still observes has to look again by then
 
 
 @dataclass(frozen=True)
@@ -81,7 +84,7 @@ class Judgement:
 
 def judge(sample: Sample, submission: Submission) -> Judgement:
     report, truth, incident = submission.report, sample.truth, sample.snapshot.incident
-    again = _Repeated(sample, submission)
+    again, path = _Repeated(sample, submission), PATHS[incident.symptom]
     claims = {(claim.type, claim.target): claim for claim in report.root_causes}
     failures: list[str] = []
     if report.verdict != truth.verdict:
@@ -96,11 +99,14 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     failures += [
         f"insufficient_evidence:{kind}"
         for (kind, _), claim in sorted(claims.items())
-        if kind not in RULES or not confirmed(RULES[kind], again.facts(claim.evidence_ids))
+        if kind not in path.causes or not confirmed(path.causes[kind], again.facts(claim.evidence_ids))
     ]
-    normal = report.verdict == truth.verdict == "normal"
-    if normal and not confirmed(NORMAL, again.facts(report.finding_evidence_ids)):
-        failures.append("insufficient_evidence:normal")
+    needed = path.verdicts.get(report.verdict) if report.verdict == truth.verdict else None
+    if needed and not confirmed(needed, again.facts(report.finding_evidence_ids)):
+        failures.append(f"insufficient_evidence:{report.verdict}")
+    wait = report.recheck_at and report.recheck_at - sample.snapshot.manifest.as_of
+    if report.verdict == "observing" and not (wait and timedelta(0) < wait <= RECHECK):
+        failures.append("useless_recheck")
 
     failures += [f"contradiction:{r.type}" for r in report.ruled_out if _rejects(r, claims.keys())]
     # Confirmed, still open and ruled out exclude each other.
@@ -117,7 +123,7 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     if submission.elapsed_ms > sample.case.budget.wall_ms:
         violations.append("too_slow")
 
-    rules = [RULES[kind] for kind, _ in sorted(truth.causes)]
+    rules = [path.causes[kind] for kind, _ in sorted(truth.causes)]
     shown = again.facts(cited(report))
     high = {key for key, claim in claims.items() if claim.confidence == "high"}
     return Judgement(
@@ -144,7 +150,8 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
 def supported(sample: Sample, submission: Submission) -> set[str]:
     """The causes that all evidence of a run taken together would confirm, whatever its report says."""
     facts = _Repeated(sample, submission).facts(e.evidence_id for e in submission.evidence)
-    return {kind for kind, rules in RULES.items() if confirmed(rules, facts)}
+    path = PATHS[sample.snapshot.incident.symptom]
+    return {kind for kind, rules in path.causes.items() if confirmed(rules, facts)}
 
 
 def _rejects(entry: RuledOut, claimed: Collection[tuple[str, str]]) -> bool:
