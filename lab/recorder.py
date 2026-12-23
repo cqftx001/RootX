@@ -169,6 +169,8 @@ class Recorder:
         reading = self._read("prom_query_range", args)
         if reading.error is None or reading.no_data:
             self._series_from[metric, target] = until + timedelta(seconds=METRIC_GRID)
+        else:  # also the instant before: its answer may have been "nothing", which the failure took back
+            self._series_from[metric, target] = window["start"]
 
     def cut(self, complaint: Subject | None = None) -> tuple[Subject, datetime, datetime]:
         """Reads everything once more and ends the recording. Returns the object of the complaint, the end of

@@ -160,7 +160,13 @@ def test_push_path(box: Toolbox) -> None:
     relation = {"author_id": PUSH_AUTHOR}
     assert data(box.call("check_follow_relation", {"viewer_id": VIEWER, **relation})).following
     assert not data(box.call("check_follow_relation", {"viewer_id": STRANGER, **relation})).following
-    mode = data(box.call("get_fanout_mode", relation))
+    # PUSH is only cached for a while after a fan-out, so cause one. Its result is already there.
+    published = data(box.call("get_video_state", {"video_id": PUSH_VIDEO})).published_at
+    seed.publish(seed.PUSH_VIDEO, seed.PUSH_AUTHOR, published)
+    deadline = time.monotonic() + 15
+    while (mode := data(box.call("get_fanout_mode", relation))).cached_mode is None:
+        assert time.monotonic() < deadline, "the worker did not cache the mode"
+        time.sleep(0.5)
     assert (mode.stored_mode, mode.cached_mode, mode.upgrade_requested) == ("PUSH", "PUSH", False)
     inbox = data(box.call("check_inbox_membership", {"viewer_id": VIEWER, "video_id": PUSH_VIDEO}))
     video = data(box.call("get_video_state", {"video_id": PUSH_VIDEO}))

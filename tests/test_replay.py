@@ -425,6 +425,21 @@ def test_a_recording_answers_like_the_live_system(monkeypatch: pytest.MonkeyPatc
     assert differing == []
 
 
+def test_after_a_failure_the_whole_stretch_is_asked_for_again() -> None:
+    live = FakeLive()
+    recorder = rec.Recorder(live, lambda: [])
+    recorder._series_from["group_lag", "streamhub-feed-fanout"] = at(0)
+    asked = []
+    for until, fails in ((5, False), (10, True), (15, True), (20, False)):
+        live.fail_series = int(fails)
+        recorder._read_series("group_lag", "streamhub-feed-fanout", at(until))
+        window = recorder.readings[-1].args["window"]
+        asked.append(
+            tuple((datetime.fromisoformat(window[k]) - at(0)).total_seconds() for k in ("start", "end"))
+        )
+    assert asked == [(0, 5), (5, 10), (5, 15), (5, 20)]
+
+
 def test_the_complaint_is_about_something_that_was_watched() -> None:
     first, second, third = (Subject(viewer_id="7", author_id="8", video_id=str(i)) for i in (1, 2, 3))
     candidates = [first, second]
