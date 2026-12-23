@@ -31,6 +31,7 @@ class ToolSpec:
     args: type[ContractModel]
     result: type[ContractModel]
     describe: Callable[[Any, Any], Finding]
+    ttl_seconds: int = 15  # how old a recorded reading may be to pass for the current state
 
 
 def _yes(value: bool) -> str:
@@ -98,8 +99,19 @@ def _digests(a: m.TopDigestsArgs, d: m.DigestList) -> Finding:
             f"avg_ms_{rank}": row.total_ms / row.executions if row.executions else 0.0,
             f"rows_examined_{rank}": float(row.rows_examined),
         }
+    if d.unknown:
+        values["unknown"] = float(len(d.unknown))
+    span = "in the window" if a.window else "since the statistics were reset"
+    return Finding("mysql", f"{len(d.digests)} statements by total latency {span}", values)
+
+
+def _changes(a: m.ChangeLogArgs, d: m.ChangeLog) -> Finding:
+    values: dict[str, float | str] = {
+        f"change_{number}": f"{change.at.isoformat()} {change.service} {change.kind}: {change.summary}"
+        for number, change in enumerate(d.changes, start=1)
+    }
     return Finding(
-        "mysql", f"{len(d.digests)} statements by total latency since the statistics were reset", values
+        "change_log", f"{len(d.changes)} changes in the {a.minutes} minutes before this reading", values
     )
 
 
@@ -166,11 +178,23 @@ TOOLS: dict[str, ToolSpec] = {
             "kafka_group_describe", "cheap", "kafka", "consumer_state", m.GroupArgs, m.GroupState, _group
         ),
         ToolSpec(
-            "mysql_top_digests", "normal", "mysql", "slow_query", m.TopDigestsArgs, m.DigestList, _digests
+            "mysql_top_digests", "normal", "mysql", "slow_query", m.TopDigestsArgs, m.DigestList, _digests, 45
         ),
-        ToolSpec("mysql_explain", "heavy", "mysql", "explain_plan", m.ExplainArgs, m.ExplainPlan, _explain),
         ToolSpec(
-            "mysql_table_indexes", "cheap", "mysql", "missing_index", m.TableArgs, m.TableIndexes, _indexes
+            "mysql_explain", "heavy", "mysql", "explain_plan", m.ExplainArgs, m.ExplainPlan, _explain, 90
+        ),
+        ToolSpec(
+            "mysql_table_indexes",
+            "cheap",
+            "mysql",
+            "missing_index",
+            m.TableArgs,
+            m.TableIndexes,
+            _indexes,
+            45,
+        ),
+        ToolSpec(
+            "change_log", "cheap", "change_log", "change_record", m.ChangeLogArgs, m.ChangeLog, _changes, 45
         ),
         ToolSpec("prom_query_range", "normal", "prometheus", "rate_compare", m.RangeArgs, m.Series, _series),
     )

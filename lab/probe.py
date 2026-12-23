@@ -1,6 +1,8 @@
 """What the experimenter reads, with write-capable accounts and without the agent's tools."""
 
+import errno
 import json
+import time
 from dataclasses import asdict, dataclass
 
 import pymysql
@@ -37,16 +39,31 @@ class QueryCost:
     rows: int
 
 
+PORTS_FREE_WITHIN = 60
+
+
 def root_connection() -> pymysql.Connection:
-    return pymysql.connect(
-        host="127.0.0.1",
-        port=MYSQL_PORT,
-        user="root",
-        password="root",
-        database="streamhub",
-        init_command="SET time_zone = '+00:00'",
-        autocommit=True,
-    )
+    """Without a default schema, like the agent: otherwise the experimenter's own statements would turn up
+    among StreamHub's in the statement statistics, and give the experiment away.
+
+    A surge can use up the ports of this machine: StreamHub opens new Redis connections for every fan-out, and
+    a closed one keeps its port for 30 s. That passes, and a recovery must not fail because of it."""
+    deadline = time.monotonic() + PORTS_FREE_WITHIN
+    while True:
+        try:
+            return pymysql.connect(
+                host="127.0.0.1",
+                port=MYSQL_PORT,
+                user="root",
+                password="root",
+                init_command="SET time_zone = '+00:00'",
+                autocommit=True,
+            )
+        except pymysql.OperationalError as error:
+            cause = getattr(error, "original_exception", None)
+            if getattr(cause, "errno", None) != errno.EADDRNOTAVAIL or time.monotonic() > deadline:
+                raise
+        time.sleep(0.5)
 
 
 class Unreadable(Exception):
@@ -117,7 +134,7 @@ def follower_page() -> QueryCost | None:
 def follower_plan(author: int) -> dict[str, object]:
     with root_connection() as connection, connection.cursor() as cursor:
         cursor.execute(
-            "EXPLAIN FORMAT=JSON SELECT follower_id FROM user_follow"
+            "EXPLAIN FORMAT=JSON SELECT follower_id FROM streamhub.user_follow"
             " WHERE followee_id = %s AND follower_id > 0 ORDER BY follower_id LIMIT 501",
             (author,),
         )

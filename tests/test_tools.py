@@ -43,6 +43,9 @@ class ScriptedBackend:
         self.answers = list(answers)
         self.calls: list[tuple[str, Any]] = []
 
+    def now(self) -> datetime:
+        return NOW
+
     def run(self, tool: str, args: Any, timeout: float) -> Observation:
         self.calls.append((tool, timeout))
         answer = self.answers.pop(0)
@@ -334,6 +337,23 @@ def test_statement_statistics_of_a_window() -> None:
     later = NOW + timedelta(seconds=1)
     assert diff([digest(5, 50.0)], [digest(8, 110.0, later)]) == {DIGEST: None}
     assert diff([], [digest(2, 20.0)]) == {DIGEST: None}  # not read before
+    assert diff([digest(2, 20.0)], []) == {DIGEST: None}  # ranks too low now
+    assert diff([digest(5, 50.0)], [digest(4, 60.0)]) == {DIGEST: None}  # counters do not go back
+
+
+def test_metrics_are_read_at_fixed_instants() -> None:
+    def instants(start: float, end: float, step: int = 5) -> list[float]:
+        window = {"start": NOW + timedelta(seconds=start), "end": NOW + timedelta(seconds=end)}
+        args = m.RangeArgs(
+            metric="group_lag", target="streamhub-feed-fanout", window=window, step_seconds=step
+        )
+        return [(instant - NOW).total_seconds() for instant in args.instants]
+
+    assert instants(0, 10) == [0, 5, 10] and instants(3, 14.9) == [5, 10]
+    assert instants(3, 40, 15) == [5, 20, 35]
+    for bad in ((1, 4, 5), (0, 60, 7)):
+        with pytest.raises(ValueError):
+            instants(*bad)
 
 
 def test_plans_lose_their_literals() -> None:

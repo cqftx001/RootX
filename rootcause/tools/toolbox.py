@@ -3,7 +3,7 @@
 import logging
 import time
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import datetime
 from typing import Any, Literal, Protocol
 
 from pydantic import JsonValue, ValidationError
@@ -19,7 +19,14 @@ from rootcause.tools.registry import TOOLS, ToolSpec
 audit = logging.getLogger("rootcause.audit")
 
 # After these the source itself is the gap, and the report has to say so.
-_SOURCE_GAPS = frozenset({ErrorCode.TIMEOUT, ErrorCode.SOURCE_UNAVAILABLE})
+_SOURCE_GAPS = frozenset(
+    {
+        ErrorCode.TIMEOUT,
+        ErrorCode.SOURCE_UNAVAILABLE,
+        ErrorCode.NOT_IN_SNAPSHOT,
+        ErrorCode.STALE_DATA,
+    }
+)
 
 
 @dataclass(frozen=True)
@@ -33,6 +40,10 @@ class Observation:
 class Backend(Protocol):
     source: Literal["live", "replay"]
     snapshot_id: str | None
+
+    def now(self) -> datetime:
+        """The present of this backend. In a replay that is the cutoff."""
+        ...
 
     def run(self, tool: str, args: Any, timeout: float) -> Observation:
         """Answers one validated call within ``timeout`` seconds, or raises ToolFailure."""
@@ -151,7 +162,7 @@ class Toolbox:
             source_id=spec.source,
             kind=spec.kind,
             subject=finding.subject,
-            window=getattr(args, "window", self._window),
+            window=getattr(observation.data, "covers", None) or getattr(args, "window", None) or self._window,
             summary=finding.summary,
             values=finding.values,
             anomalous=finding.anomalous,
@@ -161,7 +172,7 @@ class Toolbox:
         return evidence
 
     def _record_gap(self, spec: ToolSpec, args: Any, failure: ToolFailure, call_id: str) -> str:
-        now = datetime.now(UTC)
+        now = self._backend.now()
         evidence = Evidence(
             evidence_id=self._id(spec, args, now, {"error": failure.code}),
             observed_at=now,
@@ -170,7 +181,7 @@ class Toolbox:
             source_id=spec.source,
             kind="source_unavailable",
             subject=spec.source,
-            window=getattr(args, "window", self._window),
+            window=getattr(args, "window", None) or self._window,
             summary=f"{spec.name}: {failure.message}",
             values={"error": failure.code.value, "source_answered": "yes" if failure.no_data else "no"},
             anomalous=False,

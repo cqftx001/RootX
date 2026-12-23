@@ -21,11 +21,14 @@ from redis.retry import Retry
 
 from lab import experiment, faults, normal, probe, seed, services
 from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
+from lab.recorder import snapshot_dir
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
 from rootcause.contracts.incident import Scope
+from rootcause.tools import snapshot
 from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.live import LiveBackend, promql
+from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Toolbox
 
 pytestmark = pytest.mark.lab
@@ -157,7 +160,13 @@ def test_push_path(box: Toolbox) -> None:
     relation = {"author_id": PUSH_AUTHOR}
     assert data(box.call("check_follow_relation", {"viewer_id": VIEWER, **relation})).following
     assert not data(box.call("check_follow_relation", {"viewer_id": STRANGER, **relation})).following
-    mode = data(box.call("get_fanout_mode", relation))
+    # PUSH is only cached for a while after a fan-out, so cause one. Its result is already there.
+    published = data(box.call("get_video_state", {"video_id": PUSH_VIDEO})).published_at
+    seed.publish(seed.PUSH_VIDEO, seed.PUSH_AUTHOR, published)
+    deadline = time.monotonic() + 15
+    while (mode := data(box.call("get_fanout_mode", relation))).cached_mode is None:
+        assert time.monotonic() < deadline, "the worker did not cache the mode"
+        time.sleep(0.5)
     assert (mode.stored_mode, mode.cached_mode, mode.upgrade_requested) == ("PUSH", "PUSH", False)
     inbox = data(box.call("check_inbox_membership", {"viewer_id": VIEWER, "video_id": PUSH_VIDEO}))
     video = data(box.call("get_video_state", {"video_id": PUSH_VIDEO}))
@@ -429,3 +438,49 @@ def test_wrong_password_is_not_an_empty_answer() -> None:
     for tool, args in ONE_PER_SOURCE[:2]:
         result = toolbox(config).call(tool, args)
         assert not result.ok and "wrong" not in result.error.message
+
+
+def test_a_recording_holds_the_scene_and_not_the_answer() -> None:
+    """The shortest run that has an impact. The injected fault, its record and the lab stay out of sight."""
+    command = [sys.executable, "-m", "lab", "experiment", "worker_down"]
+    run = subprocess.run([*command, "record=true", "hold=20"], capture_output=True, text=True)
+    assert run.returncode == 0, run.stderr
+    incident_id = run.stdout.split()[0]
+    truth = json.loads((experiment.truth_dir() / incident_id / "truth.json").read_text(encoding="utf-8"))
+    assert truth["validity"] == "effective" and truth["recording"]["unseen_at_cutoff"]
+    assert truth["recording"]["live_check"]["only_replay"] == 0
+    folder = snapshot_dir() / incident_id
+    text = "".join(file.read_text(encoding="utf-8") for file in folder.iterdir())
+    for word in (*experiment.SCENARIOS, "rootx", "experiment", "inject", str(ROOT), "hostname"):
+        assert word not in text, word
+
+    recorded = snapshot.load(folder)
+    box = Toolbox(
+        run_id="replay",
+        scope=recorded.scope,
+        window=recorded.incident.window,
+        baseline=recorded.incident.baseline,
+        budget=BudgetMeter(Budget(calls=20, heavy_calls=2, tokens=0, wall_ms=60_000)),
+        backend=ReplayBackend(recorded),
+    )
+    window = recorded.incident.window.model_dump(mode="json")
+    assert data(box.call("kafka_group_describe", {"group": GROUP})).members == 0
+    up = {"metric": "service_up", "target": "streamhub-worker", "window": window, "step_seconds": 5}
+    assert data(box.call("prom_query_range", up)).samples[-1].value == 0
+    names = recorded.incident.subject.model_dump(include={"viewer_id", "video_id"})
+    assert not data(box.call("check_inbox_membership", names)).present
+    assert all(e.available_at <= recorded.manifest.as_of for e in box.evidence.values())
+
+
+def test_the_change_log_tool_reads_what_operators_wrote(box: Toolbox) -> None:
+    with probe.root_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("DELETE FROM rootcause.change_log")
+        for minutes in (2, 30, 90):
+            cursor.execute(
+                "INSERT INTO rootcause.change_log (changed_at, service, kind, summary)"
+                " VALUES (UTC_TIMESTAMP(3) - INTERVAL %s MINUTE, 'mysql', 'schema', %s)",
+                (minutes, f"{minutes} minutes ago"),
+            )
+    changes = data(box.call("change_log", {"minutes": 60})).changes
+    assert [c.summary for c in changes] == ["2 minutes ago", "30 minutes ago"]
+    assert abs((datetime.now(UTC) - changes[0].at).total_seconds() - 120) < 5

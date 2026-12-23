@@ -27,6 +27,7 @@ from rootcause.tools.toolbox import Observation
 
 SCHEMA = "streamhub"
 _CLOCK_SKEW = timedelta(seconds=5)
+_MAX_CHANGES = 50
 
 # Offsets are gauges that can go back (an offset reset, a recreated topic). rate() would read that as traffic
 # and delta() as negative traffic, so a window with a step back has no rate at all: a gap, not a number.
@@ -67,10 +68,16 @@ class LiveBackend:
 
     def __init__(self, settings: ReadOnlySettings) -> None:
         self._settings = settings
+        # Kept open: under load the machine can run out of ports, and then only the agent would go blind.
+        limits = httpx.Limits(max_keepalive_connections=8, keepalive_expiry=60)
+        self._http = httpx.Client(limits=limits)
+
+    def now(self) -> datetime:
+        return datetime.now(UTC)
 
     def run(self, tool: str, args: Any, timeout: float) -> Observation:
         observed_at = datetime.now(UTC)
-        call = _Call(self._settings, min(timeout, self._settings.timeout_seconds))
+        call = _Call(self._settings, self._http, min(timeout, self._settings.timeout_seconds))
         try:
             data = call.answer(tool, args)
             call.left()  # an answer after the deadline does not count
@@ -93,8 +100,9 @@ class LiveBackend:
         complete = True
         if isinstance(data, m.Series):
             observed_at = data.samples[-1].at
-            steps = (args.window.end - args.window.start).total_seconds() // args.step_seconds
-            complete = len(data.samples) > steps
+            complete = len(data.samples) == len(args.instants)
+        elif isinstance(data, m.ChangeLog):
+            complete = len(data.changes) < _MAX_CHANGES
         available_at = max(observed_at, datetime.now(UTC))
         return Observation(data, observed_at=observed_at, available_at=available_at, complete=complete)
 
@@ -102,8 +110,9 @@ class LiveBackend:
 class _Call:
     """One tool call. All its requests share one deadline, and no client retries on its own."""
 
-    def __init__(self, settings: ReadOnlySettings, timeout: float) -> None:
+    def __init__(self, settings: ReadOnlySettings, http: httpx.Client, timeout: float) -> None:
         self._settings = settings
+        self._http = http
         self._deadline = time.monotonic() + timeout
 
     def answer(self, tool: str, args: Any) -> Any:
@@ -118,6 +127,7 @@ class _Call:
             "mysql_top_digests": self._top_digests,
             "mysql_explain": self._explain,
             "mysql_table_indexes": self._table_indexes,
+            "change_log": self._change_log,
             "prom_query_range": self._range,
         }
         return tools[tool](args)
@@ -192,6 +202,10 @@ class _Call:
         )
 
     def _top_digests(self, args: m.TopDigestsArgs) -> m.DigestList:
+        if args.window:  # MySQL only has the totals of this moment
+            raise ToolFailure(
+                ErrorCode.SOURCE_UNAVAILABLE, "mysql keeps no earlier statement statistics", no_data=True
+            )
         rows = self._query(
             "SELECT digest, digest_text, count_star, sum_timer_wait, max_timer_wait, sum_rows_examined,"
             " sum_rows_sent, first_seen FROM performance_schema.events_statements_summary_by_digest"
@@ -240,6 +254,25 @@ class _Call:
             indexes.setdefault(row["name"], []).append(row["col"])
         missing = [name for name in INVENTORY.tables[args.table] if name not in indexes]
         return m.TableIndexes(table=args.table, indexes=indexes, missing=missing)
+
+    def _change_log(self, args: m.ChangeLogArgs) -> m.ChangeLog:
+        rows = self._query(
+            "SELECT changed_at, service, kind, summary FROM rootcause.change_log"
+            " WHERE changed_at BETWEEN UTC_TIMESTAMP(3) - INTERVAL %s MINUTE AND UTC_TIMESTAMP(3)"
+            " ORDER BY changed_at DESC, id DESC LIMIT %s",
+            (args.minutes, _MAX_CHANGES),
+        )
+        return m.ChangeLog(
+            changes=[
+                m.Change(
+                    at=_utc(row["changed_at"]),
+                    service=row["service"],
+                    kind=row["kind"],
+                    summary=row["summary"],
+                )
+                for row in rows
+            ]
+        )
 
     # ---- Redis ----
 
@@ -319,13 +352,13 @@ class _Call:
             raise ToolFailure(ErrorCode.QUERY_REJECTED, "the window ends in the future")
         params = {
             "query": promql(args.metric, args.target),
-            "start": args.window.start.timestamp(),
-            "end": args.window.end.timestamp(),
+            "start": args.instants[0].timestamp(),
+            "end": args.instants[-1].timestamp(),
             "step": args.step_seconds,
         }
         url = f"{self._settings.prometheus_url}/api/v1/query_range"
         body = bytearray()
-        with httpx.stream("GET", url, params=params, timeout=self.left()) as response:
+        with self._http.stream("GET", url, params=params, timeout=self.left()) as response:
             response.raise_for_status()
             for chunk in response.iter_bytes():  # httpx limits the wait for each chunk, not the whole answer
                 body += chunk

@@ -55,7 +55,7 @@ class MissingIndex(Fault):
 
     def inject(self, traffic: Traffic) -> None:
         with probe.root_connection() as connection, connection.cursor() as cursor:
-            cursor.execute(f"ALTER TABLE {self.table} DROP INDEX {self.index}")
+            cursor.execute(f"ALTER TABLE streamhub.{self.table} DROP INDEX {self.index}")
 
     def verify_injected(self) -> dict[str, Any]:
         return self._expect([self.index])
@@ -65,7 +65,7 @@ class MissingIndex(Fault):
             return
         columns = ", ".join(INVENTORY.tables[self.table][self.index])
         with probe.root_connection() as connection, connection.cursor() as cursor:
-            cursor.execute(f"ALTER TABLE {self.table} ADD INDEX {self.index} ({columns})")
+            cursor.execute(f"ALTER TABLE streamhub.{self.table} ADD INDEX {self.index} ({columns})")
 
     def verify_recovered(self) -> dict[str, Any]:
         return self._expect([])

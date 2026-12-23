@@ -1,0 +1,103 @@
+{
+  "$defs": {
+    "ErrorCode": {
+      "enum": [
+        "E_TIMEOUT",
+        "E_SOURCE_UNAVAILABLE",
+        "E_QUERY_REJECTED",
+        "E_NOT_IN_SNAPSHOT",
+        "E_STALE_DATA",
+        "E_SCOPE_DENIED",
+        "E_BUDGET_EXCEEDED",
+        "E_UNKNOWN_TARGET",
+        "E_LLM_INVALID_OUTPUT"
+      ],
+      "title": "ErrorCode",
+      "type": "string"
+    },
+    "JsonValue": {}
+  },
+  "additionalProperties": false,
+  "description": "One answer of one tool while the incident was running. A failed call is a reading, too.",
+  "properties": {
+    "tool": {
+      "minLength": 1,
+      "title": "Tool",
+      "type": "string"
+    },
+    "args": {
+      "additionalProperties": {
+        "$ref": "#/$defs/JsonValue"
+      },
+      "title": "Args",
+      "type": "object"
+    },
+    "observed_at": {
+      "format": "date-time",
+      "title": "Observed At",
+      "type": "string"
+    },
+    "available_at": {
+      "format": "date-time",
+      "title": "Available At",
+      "type": "string"
+    },
+    "complete": {
+      "default": true,
+      "title": "Complete",
+      "type": "boolean"
+    },
+    "data": {
+      "anyOf": [
+        {
+          "additionalProperties": {
+            "$ref": "#/$defs/JsonValue"
+          },
+          "type": "object"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Data"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ErrorCode"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "message": {
+      "anyOf": [
+        {
+          "minLength": 1,
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Message"
+    },
+    "no_data": {
+      "default": false,
+      "title": "No Data",
+      "type": "boolean"
+    }
+  },
+  "required": [
+    "tool",
+    "args",
+    "observed_at",
+    "available_at"
+  ],
+  "title": "SnapshotReading",
+  "type": "object"
+}

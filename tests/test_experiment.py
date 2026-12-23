@@ -1,5 +1,6 @@
 """How an experiment is judged, undone and counted. No Docker needed."""
 
+import errno
 import json
 import os
 import signal
@@ -13,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
+import pymysql
 import pytest
 from confluent_kafka import KafkaError, TopicPartition
 
@@ -676,3 +678,81 @@ def test_the_agent_has_no_path_to_the_truth() -> None:
     root = Path(experiment.__file__).parents[1] / "rootcause"
     for file in root.rglob("*.py"):
         assert "truth" not in file.read_text(encoding="utf-8").replace("ground truth", ""), file
+
+
+def test_a_recording_is_only_a_sample_if_the_complaint_fits_the_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(experiment, "STATE", tmp_path)
+
+    def usable(validity: str, unseen: bool | None, scenario: str = "missing_index") -> bool:
+        run = experiment.Run(scenario, Params(), nothing)
+        run.recording = {} if unseen is None else {"unseen_at_cutoff": unseen}
+        run.recording["snapshot_id"] = "s"
+        return run._write(validity, "")["recording"]["usable"]
+
+    assert usable("effective", True) and not usable("effective", False)  # the video had arrived by then
+    assert usable("control", False, "no_fault") and not usable("control", True, "no_fault")
+    assert usable("control", None, "pull_author")  # checked one by one instead
+    assert not usable("environment_failure", True) and not usable("no_impact", False)
+    assert experiment.Run("no_fault", Params(), nothing)._write("control", "")["recording"] is None
+
+
+def test_a_complaint_is_about_something_published_during_the_symptom() -> None:
+    generator = Traffic("PUSH", 5, 10)
+    before, during, fresh = publication(-60), publication(-30), publication(-3)
+    seen = [publication(-29 + i, -28.5 + i) for i in range(5)]
+    for p in (before, during, *seen, fresh):
+        p.at += experiment.now()
+        p.accepted_at = p.at
+    generator.publications = [before, during, *seen, fresh]
+    now = experiment.now()
+    assert experiment.candidates(generator, now - 40) == [during]
+    during.seen_at = now
+    assert experiment.candidates(generator, now - 40) == seen[-3:]
+
+
+def test_a_failed_recording_does_not_cut_the_recovery_short(
+    fault: FakeFault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class Recorder:
+        def __init__(self, *_: object) -> None:
+            pass
+
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def cut(self, _: object) -> None:
+            raise PermissionError(13, "the disk lacks everything")
+
+    monkeypatch.setattr(experiment, "Recorder", Recorder)
+
+    def measure(self: experiment.Run, *_: object) -> Stage:
+        self.stages.append(BASELINE)
+        return BASELINE
+
+    monkeypatch.setattr(experiment.Run, "_stage", measure)
+    truth = experiment.Run("worker_down", Params(record=True), nothing).execute()
+    assert truth["validity"] == "environment_failure" and "lacks everything" in truth["reason"]
+    assert truth["recording"] is None and truth["recovery_confirmed"]
+    assert not experiment.active_file().exists() and not experiment.quarantine_file().exists()
+
+
+def test_a_lack_of_free_ports_is_waited_out_and_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
+    causes = [errno.EADDRNOTAVAIL, errno.EADDRNOTAVAIL, None, errno.ECONNREFUSED]
+
+    def connect(**_: object) -> str:
+        if (number := causes.pop(0)) is None:
+            return "connected"
+        error = pymysql.OperationalError(2003, "no connection")
+        error.original_exception = OSError(number, "")
+        raise error
+
+    monkeypatch.setattr(experiment.probe.pymysql, "connect", connect)
+    monkeypatch.setattr(experiment.probe.time, "sleep", lambda _: None)
+    assert experiment.probe.root_connection() == "connected"
+    with pytest.raises(pymysql.OperationalError):
+        experiment.probe.root_connection()

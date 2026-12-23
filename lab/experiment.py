@@ -20,12 +20,18 @@ from typing import Any, get_type_hints
 
 from lab import normal, probe, seed, services
 from lab.clock import now
-from lab.config import STATE
+from lab.config import AGENT_ENV, STATE
 from lab.faults import Fault, MissingIndex, NotConfirmed, PublishSurge, WorkerDown, wait_for_members
 from lab.probe import Probe
+from lab.recorder import RATE_LOOKBACK, Recorder, compare, gaps, moment
 from lab.stages import HEALTHY_SECONDS, LATE_SECONDS, Stage, judge, summarize, undecided
 from lab.traffic import Publication, Read, Traffic
+from rootcause.config import ReadOnlySettings
+from rootcause.contracts.base import TimeWindow
+from rootcause.contracts.incident import ObservationContext, Subject
 from rootcause.resources import INVENTORY
+from rootcause.tools.live import LiveBackend
+from rootcause.tools.snapshot import SnapshotError
 
 
 @dataclass(frozen=True)
@@ -42,12 +48,15 @@ class Params:
     log_change: bool = False  # whether an operator logged the change behind missing_index
     unrelated_changes: int = 1  # 0..3 entries in the change log that explain nothing
     seed: int = 0  # picks those entries
+    record: bool = False  # keep what the agent could read, for replay
 
     def __post_init__(self) -> None:
         if self.mode not in ("PUSH", "PULL") or not 0 <= self.unrelated_changes <= len(UNRELATED):
             raise ValueError("mode is PUSH or PULL, unrelated_changes is 0..3")
         if min(self.publish_rate, self.read_rate, self.baseline, self.hold, self.settle) <= 0:
             raise ValueError("rates and durations are positive")
+        if self.record and self.baseline < 2 * RATE_LOOKBACK:
+            raise ValueError(f"a recording needs a baseline of at least {2 * RATE_LOOKBACK} seconds")
 
     @classmethod
     def parse(cls, arguments: list[str]) -> "Params":
@@ -278,6 +287,9 @@ class Run:
         self.recovered: dict[str, Any] | None = None
         self.observed: dict[str, Any] = {}
         self.changes: list[dict[str, str]] = []
+        self.recording: dict[str, Any] | None = None
+        self.recording_failure: str | None = None
+        self.symptom_from = 0.0  # a complaint is about something published from here on
         self.started_at: str | None = None
         self.stopped_at: str | None = None
 
@@ -309,42 +321,104 @@ class Run:
             self._log_change(now() - chosen.uniform(60, 1500), *change)
 
         with Traffic(params.mode, params.publish_rate, params.read_rate) as traffic:
-            time.sleep(5)  # the first requests open connections and fill caches
-            baseline = self._stage("baseline", baseline_seconds, probe_source, traffic)
-            if not baseline.healthy:
-                raise EnvironmentFailure(f"unhealthy before any fault: p95 delay {baseline.delay_p95}")
-            if self.scenario == "pull_author":
-                self.observed = normal.pull_author()
-                check_generator(traffic)
-                return normal.judge(self.observed)
-            if self.scenario == "no_fault":
-                symptom = self._hold(probe_source, traffic)
-                return judge(symptom, None)
-            fault = FAULTS[self.scenario](params)
-            self.guard()
-            self._open_journal(self.scenario)
-            try:
-                self.started_at = iso(now())
-                fault.inject(traffic)
-                if self.scenario == "missing_index" and params.log_change:
-                    self._log_change(now(), "mysql", "schema", "user_follow 表结构变更")
-                self.injected = fault.verify_injected()
-                symptom = self._hold(probe_source, traffic)
-            finally:
-                with uninterrupted():
-                    self.recovered = undo(fault, self.guard)
-                    self.stopped_at = iso(now())
-            signature = fault.signature(baseline, symptom)
-            self.observed = {"signature": signature}
-            drained = wait_for_backlog(2 * params.publish_rate)
-            write_json(self.folder / "draining.json", [probe.as_record(reading) for reading in drained])
-            # The same load has to be served as well as before, not merely the cause be gone.
-            after = self._stage("recovered", params.settle, probe_source, traffic)
-            if not after.healthy:
-                quarantine(f"p95 delay {after.delay_p95} after the recovery")
-                raise EnvironmentFailure("not healthy after the recovery, the lab is quarantined")
-            active_file().unlink()
-            return judge(symptom, signature)
+            live = LiveBackend(agent_settings())
+            recorder = None
+            if params.record:
+                recorder = Recorder(
+                    live, lambda: [subject(p) for p in candidates(traffic, self.symptom_from)]
+                )
+            with recorder or contextlib.nullcontext():
+                return self._staged(traffic, probe_source, baseline_seconds, recorder)
+
+    def _staged(
+        self, traffic: Traffic, probe_source: Probe, baseline_seconds: float, recorder: Recorder | None
+    ) -> tuple[str, str]:
+        params = self.params
+        time.sleep(5)  # the first requests open connections and fill caches
+        baseline = self._stage("baseline", baseline_seconds, probe_source, traffic)
+        if not baseline.healthy:
+            raise EnvironmentFailure(f"unhealthy before any fault: p95 delay {baseline.delay_p95}")
+        if self.scenario == "pull_author":
+            if recorder:  # as long a window as in the other scenarios
+                self._hold(probe_source, traffic)
+            self.observed = normal.pull_author()
+            check_generator(traffic)
+            if recorder:
+                names = Subject.model_fields.keys() & self.observed.keys()
+                asked = Subject(**{name: self.observed[name] for name in names})
+                context = ObservationContext(refresh=False, cursor=self.observed["old_cursor"])
+                self._cut(recorder, asked, context)
+            return normal.judge(self.observed)
+        if self.scenario == "no_fault":
+            symptom = self._hold(probe_source, traffic, recorder)
+            self._check_recording()
+            return judge(symptom, None)
+        fault = FAULTS[self.scenario](params)
+        self.guard()
+        self._open_journal(self.scenario)
+        try:
+            self.started_at = iso(now())
+            fault.inject(traffic)
+            if self.scenario == "missing_index" and params.log_change:
+                self._log_change(now(), "mysql", "schema", "user_follow 表结构变更")
+            self.injected = fault.verify_injected()
+            symptom = self._hold(probe_source, traffic, recorder)
+        finally:
+            with uninterrupted():
+                self.recovered = undo(fault, self.guard)
+                self.stopped_at = iso(now())
+        signature = fault.signature(baseline, symptom)
+        self.observed = {"signature": signature}
+        drained = wait_for_backlog(2 * params.publish_rate)
+        write_json(self.folder / "draining.json", [probe.as_record(reading) for reading in drained])
+        # The same load has to be served as well as before, not merely the cause be gone.
+        after = self._stage("recovered", params.settle, probe_source, traffic)
+        if not after.healthy:
+            quarantine(f"p95 delay {after.delay_p95} after the recovery")
+            raise EnvironmentFailure("not healthy after the recovery, the lab is quarantined")
+        active_file().unlink()
+        self._check_recording()  # only now: the lab had to be put in order first
+        return judge(symptom, signature)
+
+    def _cut_traffic(self, recorder: Recorder, traffic: Traffic) -> None:
+        """The complaint is about a publication that is late by now, if there is one."""
+        as_of = self._cut(recorder, None, ObservationContext(refresh=True))
+        video = self.recording["complaint"]["video_id"]
+        publication = next(p for p in list(traffic.publications) if p.video == video)
+        self.recording["unseen_at_cutoff"] = publication.seen_at is None or publication.seen_at > as_of
+
+    def _cut(self, recorder: Recorder, complaint: Subject | None, context: ObservationContext) -> float:
+        """Ends the recording while the fault is still there, and compares it with the running system."""
+        baseline, symptom = self.stages[0], self.stages[1]
+        try:
+            complaint, end, as_of = recorder.cut(complaint)
+            recorded = recorder.save(
+                self.incident_id,
+                complaint=complaint,
+                context=context,
+                baseline=TimeWindow(start=moment(baseline.start + RATE_LOOKBACK), end=moment(baseline.end)),
+                window=TimeWindow(start=moment(symptom.start), end=end),
+                as_of=as_of,
+            )
+            missing = gaps(recorded, self.params.mode == "PUSH")
+            compared = compare(recorded, LiveBackend(agent_settings()))
+            write_json(self.folder / "live_check.json", compared)
+        except (RuntimeError, SnapshotError, OSError, ValueError) as error:
+            raise EnvironmentFailure(f"the recording failed: {error}") from error
+        if missing:
+            raise EnvironmentFailure(f"the recording lacks {'; '.join(missing)}")
+        self.recording = {
+            "snapshot_id": recorded.manifest.snapshot_id,
+            "as_of": iso(as_of.timestamp()),
+            "complaint": complaint.model_dump(exclude_none=True),
+            "live_check": {
+                "asked": len(compared),
+                "different_values": sum(bool(c["differs_in"]) for c in compared),
+                "only_live": sum(bool(c["error"]["replay"]) > bool(c["error"]["live"]) for c in compared),
+                "only_replay": sum(bool(c["error"]["live"]) > bool(c["error"]["replay"]) for c in compared),
+            },
+        }
+        return as_of.timestamp()
 
     def _restart_worker(self) -> None:
         """Between stop and start this is the same state as worker_down, so it is undone the same way."""
@@ -362,18 +436,30 @@ class Run:
         owner = {"pid": os.getpid(), "process": services.process_identity(os.getpid())}
         write_json(active_file(), {**self._record(), "scenario": scenario, "phase": "injected", **owner})
 
-    def _hold(self, source: Probe, traffic: Traffic) -> Stage:
+    def _hold(self, source: Probe, traffic: Traffic, recorder: Recorder | None = None) -> Stage:
         normal_rate = traffic.publish_rate
         if self.params.peak_rate:
             traffic.publish_rate = self.params.peak_rate
         try:
-            return self._stage("symptom", self.params.hold, source, traffic)
+            symptom = self._stage("symptom", self.params.hold, source, traffic)
+            if recorder:  # still under the same load
+                try:
+                    self._cut_traffic(recorder, traffic)
+                except EnvironmentFailure as failure:
+                    self.recording, self.recording_failure = None, str(failure)
+            return symptom
         finally:
             traffic.publish_rate = normal_rate
+
+    def _check_recording(self) -> None:
+        if self.recording_failure:
+            raise EnvironmentFailure(self.recording_failure)
 
     def _stage(self, name: str, seconds: float, source: Probe, traffic: Traffic) -> Stage:
         costs = [probe.follower_page()]
         readings = [source.reading()]
+        if name == "symptom":
+            self.symptom_from = readings[0].at
         try:
             if traffic.mode == "PUSH":
                 self.plans[name] = probe.follower_plan(seed.PUSH_AUTHORS[0])
@@ -452,6 +538,10 @@ class Run:
         verdict = {"effective": "fault", "control": "normal", "indistinguishable": "unknown"}.get(validity)
         if self.scenario == "publish_surge" and validity == "no_impact":
             verdict = "observing"
+        # The complaint has to fit the label: late if there is an impact, delivered if there is none.
+        unseen = (self.recording or {}).get("unseen_at_cutoff")
+        fits = unseen is None or unseen == (validity in ("effective", "indistinguishable"))
+        usable = bool(self.recording) and verdict is not None and fits
         window = next((stage for stage in self.stages if stage.name == "symptom"), None)
         truth = self._record() | {
             "streamhub_commit": INVENTORY.commit,
@@ -465,6 +555,7 @@ class Run:
             "expected_first_alert": "following_feed_delivery_delay" if effective else None,
             "affected": self.late,  # the tracked ones; others were late, too
             "evidence": EVIDENCE.get(self.scenario),
+            "recording": self.recording and self.recording | {"usable": usable},  # null: nothing recorded
             "symptom_window": [iso(window.start), iso(window.end)] if window else None,
             "change_log": self.changes,
             "injection_confirmed": self.injected,
@@ -479,6 +570,22 @@ class Run:
         }
         write_json(self.folder / "truth.json", truth)
         return truth
+
+
+def agent_settings() -> ReadOnlySettings:
+    return ReadOnlySettings(**{k.removeprefix("ROOTCAUSE_").lower(): v for k, v in AGENT_ENV.items()})
+
+
+def subject(publication: Publication) -> Subject:
+    author, viewer = str(publication.author), str(publication.fan)
+    return Subject(author_id=author, viewer_id=viewer, video_id=publication.video)
+
+
+def candidates(traffic: Traffic, since: float) -> list[Publication]:
+    """What a fan could ask about, latest last: publications that are overdue, or without any, recent ones."""
+    due = now() - LATE_SECONDS
+    old = [p for p in list(traffic.publications) if p.tracked and p.accepted_at and since <= p.at <= due]
+    return [p for p in old if p.seen_at is None] or old[-3:]
 
 
 def check_generator(traffic: Traffic) -> None:
@@ -499,7 +606,7 @@ def wrong_authors(mode: str) -> list[int]:
         cursor.execute(
             "SELECT followee_id, fanout_mode, upgrade_requested, COUNT(*),"
             " SUM(follower_id BETWEEN %s AND %s AND MOD(follower_id - %s - 7 * followee_id, 10) = 0)"
-            " FROM user_follow JOIN user_stat ON user_id = followee_id"
+            " FROM streamhub.user_follow JOIN streamhub.user_stat ON user_id = followee_id"
             " WHERE followee_id BETWEEN %s AND %s GROUP BY followee_id, fanout_mode, upgrade_requested",
             (seed.LOAD_FANS[0], seed.LOAD_FANS[-1], seed.LOAD_FANS[0], authors[0], authors[-1]),
         )
