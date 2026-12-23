@@ -5,7 +5,8 @@ seed     reload the seed data
 status   show what is running
 env      print the read-only connection settings for the agent
 experiment <scenario> [name=value ...]
-         missing_index, worker_down, publish_surge, no_fault or pull_author; see lab/experiment.py
+         missing_index, worker_down, publish_surge, index_then_worker, pull_relation_gap, no_fault or
+         pull_author; see lab/experiment.py
 runs     count all experiments by outcome
 down     stop everything, keep the data
 destroy  stop everything and delete the lab's own volumes
