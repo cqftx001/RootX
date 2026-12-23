@@ -585,8 +585,7 @@ def test_fresh_likes_are_watched_and_the_slowest_kept() -> None:
     fresh = [publication(20 + i) for i in range(4)]
     before = publication(1)
     generator = SimpleNamespace(publications=[before, slow, quick, *fresh])
-    assert experiment.candidates_for_likes(generator, 5) == [fresh[2], fresh[1], fresh[0]]  # the oldest last
-    generator.publications = [before, slow, quick, fresh[0]]
+    # However many are fresh, the one that waited in a restart is not pushed out.
     assert experiment.candidates_for_likes(generator, 5) == [quick, slow, fresh[0]]
 
 

@@ -166,6 +166,8 @@ class _Call:
             if len(statements) > 1:
                 cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
             for sql, params in statements:
+                if len(statements) > 1:  # each may only use what the ones before it left
+                    cursor.execute("SET SESSION max_execution_time = %s", (max(1, int(self.left() * 1000)),))
                 cursor.execute(sql, params or None)
                 answers.append(list(cursor.fetchall()))
         return answers

@@ -539,7 +539,7 @@ def test_the_first_look_knows_the_like_from_redis_only(record: Record, next_try:
     assert not ask(early, *question).data.viewer_stored and ask(late, *question).data.viewer_stored
 
 
-@pytest.mark.parametrize("likes", [(True, True), (None, True), (False,), (False, True)])
+@pytest.mark.parametrize("likes", [(True, True), (None, True), (False,), (False, None, False), (False, True)])
 def test_no_first_look_without_a_waiting_like_and_everything_else(
     record: Record, likes: tuple[bool | None, ...]
 ) -> None:

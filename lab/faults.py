@@ -273,7 +273,7 @@ class LikeDispatchPending(Fault):
     target = LIKE_TOPIC
     recovery = "remove max.message.bytes from interaction.like; the worker then sends the waiting likes"
     SETTING = "max.message.bytes"
-    REFUSED_WITHIN = 10  # seconds: StreamHub waits this long for Kafka before it writes the row
+    REFUSED_WITHIN = 15  # seconds: StreamHub waits up to 10 for Kafka, and then writes the row
     RETRIED_WITHIN = 240  # seconds: the worker tries once a minute, 200 likes at a time
 
     def inject(self, traffic: Traffic) -> None:

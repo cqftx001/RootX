@@ -734,19 +734,22 @@ def candidates(traffic: Traffic, since: float) -> list[Publication]:
 
 def candidates_for_likes(traffic: Traffic, since: float) -> list[Publication]:
     """Likes are also watched while they are fresh, whatever was injected: the harmless wait is over within
-    seconds. First come those not seen yet, the oldest last; the others by how long they took."""
+    seconds. Last comes the oldest that was not seen yet, before it those that took longest."""
     likes = [p for p in list(traffic.publications) if p.tracked and p.accepted_at and p.at >= since]
     seen = sorted((p for p in likes if p.seen_at), key=lambda p: p.seen_at - p.at)
-    unseen = sorted((p for p in likes if not p.seen_at), key=lambda p: -p.at)
+    unseen = sorted((p for p in likes if not p.seen_at), key=lambda p: p.at)[:1]
     return [*seen, *unseen][-MAX_WATCHED:]
 
 
 def first_look(recorded: snapshot.Snapshot) -> datetime | None:
     """The last moment at which the recording knows the like from Redis only: right before it was asked
-    about again. A diagnosis at that moment must find everything else it needs."""
+    about again. A diagnosis at that moment must find everything else it needs, and one at the cutoff must
+    find the like stored."""
     asked = recorded.incident.subject
     [like] = [call for call in questions(asked, "likes") if call[0] == "get_like_consistency"]
     tries = sorted((r for r in recorded.readings if (r.tool, r.args) == like), key=lambda r: r.observed_at)
+    if not tries or not tries[-1].data or not tries[-1].data["viewer_stored"]:
+        return None
     for before, after in pairwise(tries):
         if before.data and before.data["viewer_cached"] and not before.data["viewer_stored"]:
             first = after.observed_at - timedelta(milliseconds=1)

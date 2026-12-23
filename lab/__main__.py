@@ -97,7 +97,11 @@ def build_streamhub() -> None:
             f"{STREAMHUB} is at {head}, the lab needs {INVENTORY.commit}:"
             " run destroy, delete that directory, then run up"
         )
-    if not all(services.jar(name).exists() for name in SERVICE_PORTS):
+    built = STATE / "built-commit"  # jars of another commit would be used without a word
+    known = built.read_text(encoding="utf-8") if built.exists() else ""
+    if known != head or not all(services.jar(name).exists() for name in SERVICE_PORTS):
+        for name in SERVICE_PORTS:  # a running service must not lose its jar
+            services.stop(name)
         subprocess.run(
             [
                 "mvn",
@@ -107,12 +111,14 @@ def build_streamhub() -> None:
                 "-pl",
                 "streamhub-api,streamhub-worker,streamhub-transcoder",
                 "-am",
+                "clean",
                 "package",
             ],
             cwd=STREAMHUB,
             env=os.environ | {"JAVA_HOME": services.java_home()},
             check=True,
         )
+        built.write_text(head, encoding="utf-8")
 
 
 def create_accounts() -> None:
