@@ -227,7 +227,8 @@ def _about_the_video(f: Facts) -> list[Any]:
 
 
 def _follow_is_through(f: Facts) -> bool:
-    """It was sent, is not in the queue, and the set still lacks the author after that."""
+    """It was sent, is not in the queue, the set still lacks the author after that, and the follow still holds
+    after that."""
     follows = f.about_complaint("check_follow_relation")
     if not follows or any(not d.following or d.events_unsent != 0 for d in follows):
         return False
@@ -243,7 +244,8 @@ def _follow_is_through(f: Facts) -> bool:
     if not sets:
         return False
     last, read_at = max(sets, key=lambda seen: seen[1])
-    return not last.present and read_at >= min(at for _, at in states)
+    holds_at = max(at for _, at in f.complaint_seen("check_follow_relation"))
+    return not last.present and min(at for _, at in states) <= read_at <= holds_at
 
 
 def _where(d: Any) -> tuple[int, int, int, int] | None:
@@ -406,8 +408,8 @@ def _likes_agree(f: Facts) -> bool:
 
 
 def _none_waits_to_be_sent(f: Facts) -> bool:
-    seen = f.about_complaint("get_compensation_status")
-    return any(d.viewer_waits is not None and _waiting_since(f, d) is None for d in seen)
+    """An earlier like that was withdrawn since does not count as none: how the latest fared is not known."""
+    return any(d.viewer_waits is False for d in f.about_complaint("get_compensation_status"))
 
 
 def _waiting_since(f: Facts, d: Any) -> datetime | None:

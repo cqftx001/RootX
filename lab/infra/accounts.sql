@@ -49,6 +49,17 @@ BEGIN
     END IF;
 END
 //
+DROP PROCEDURE IF EXISTS rootcause.latest_unsent_like
+//
+-- The latest like, or withdrawal of one, of this user that waits to be sent.
+CREATE DEFINER = 'rootcause_explain'@'localhost' PROCEDURE rootcause.latest_unsent_like(
+    IN video BIGINT, IN liker BIGINT)
+    READS SQL DATA SQL SECURITY DEFINER
+    SELECT delta, occurred_at FROM streamhub.interaction_like_compensation
+    WHERE video_id = video AND user_id = liker ORDER BY occurred_at DESC LIMIT 1
+//
+GRANT EXECUTE ON PROCEDURE rootcause.latest_unsent_like TO 'rootcause_explain'@'localhost'
+//
 DROP PROCEDURE IF EXISTS rootcause.count_unsent_follows
 //
 -- How many events about this one pair were not sent yet, without a way to list the others.
@@ -80,10 +91,12 @@ GRANT SELECT (video_id, user_id, shard, status, event_at)
 GRANT SELECT (video_id, like_count, like_updated_at)
     ON streamhub.interaction_video_counter TO 'rootcause_ro'@'%'
 //
-GRANT SELECT (video_id, user_id, delta, occurred_at, next_attempt_at)
+GRANT SELECT (video_id, occurred_at, next_attempt_at)
     ON streamhub.interaction_like_compensation TO 'rootcause_ro'@'%'
 //
 GRANT EXECUTE ON PROCEDURE rootcause.count_unsent_follows TO 'rootcause_ro'@'%'
+//
+GRANT EXECUTE ON PROCEDURE rootcause.latest_unsent_like TO 'rootcause_ro'@'%'
 //
 GRANT SELECT (schema_name, digest, digest_text, count_star, sum_timer_wait, max_timer_wait,
               sum_rows_examined, sum_rows_sent, first_seen)

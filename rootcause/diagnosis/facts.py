@@ -191,7 +191,8 @@ def follow_not_held_up(case: Casebook) -> Fact:
         return UNKNOWN
     if group.data.event_waits:
         return Fact(False, ids_of(relation, group))
-    if pull is None or _seen_at(case, pull) < _seen_at(case, group):  # it may have come through in between
+    # Read in another order, it may have come through in between, or have been taken back.
+    if pull is None or not _seen_at(case, group) <= _seen_at(case, pull) <= _seen_at(case, relation):
         return UNKNOWN
     return Fact(True, ids_of(relation, group))
 

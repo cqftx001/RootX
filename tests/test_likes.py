@@ -154,8 +154,9 @@ def test_what_waits_may_have_been_withdrawn_since(make_like: Make) -> None:
     assert not judge(refused, run(reference.right(refused), refused)).correct
     down = make_like("like_worker_down", *readings)
     [claim] = solve(down).root_causes
-    assert (claim.type, claim.confidence) == (WORKER_DOWN, "high")
-    assert judge(down, run(reference.right(down), down)).correct
+    assert (claim.type, claim.confidence) == (WORKER_DOWN, "medium")
+    judged = judge(down, run(reference.right(down), down))
+    assert judged.correct and judged.excluded == (0, 1)  # nothing shows that the new like got to Kafka
 
 
 def test_a_report_about_another_path_is_wrong(make_like: Make) -> None:

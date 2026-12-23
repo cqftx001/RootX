@@ -505,7 +505,9 @@ def test_an_unjudged_recording_does_not_hide_a_later_one(make: Make, monkeypatch
     unclear, clear = truth("observing", 10), truth("fault", 20)
     assert isinstance(samples._find(case, [unclear, clear]), Sample)
     assert samples._find(case, [unclear]) == "1 runs, none usable: observing"
-    old = truth("fault", 5, questions=1)  # it cannot tell where the video is in the queue
+    old = truth(
+        "fault", 5, questions=recorder.QUESTIONS - 1
+    )  # it cannot tell where the video is in the queue
     assert samples._find(case, [old]) == "1 runs, none usable: fault"
 
 

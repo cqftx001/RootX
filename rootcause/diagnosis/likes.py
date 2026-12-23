@@ -171,9 +171,11 @@ def queue_moves(case: Casebook) -> Fact:
 
 
 def none_waits_too(case: Casebook) -> Fact:
-    """Otherwise the like may never have reached the queue."""
-    none = none_waiting(case)
-    return none if none.holds else UNKNOWN
+    """Otherwise the like may never have reached the queue. An earlier one that was withdrawn since shows that
+    Kafka refused this user's changes, and says nothing about how the latest one fared."""
+    none, (waiting, *_) = none_waiting(case), _waiting(case)
+    withdrawn = waiting is not None and none.holds and waiting.data.viewer_waits
+    return none if none.holds and not withdrawn else UNKNOWN
 
 
 def seen_lately(case: Casebook) -> Fact:

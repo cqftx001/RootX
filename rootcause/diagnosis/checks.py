@@ -34,6 +34,7 @@ def delivery(case: Casebook) -> None:
     if all(judge(case).holds for judge in (f.waits_in_outbox, f.pull_entry_missing, f.not_in_inbox)):
         f.ask_follow(case)
         case.renew("check_pull_follow", **pair)  # the follow may have come through just before
+        case.renew("check_follow_relation", **pair)  # or have been taken back
 
 
 def _rates(metric: str, target: str) -> Callable[[Casebook], object]:

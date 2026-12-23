@@ -153,11 +153,11 @@ def test_a_video_that_is_gone_or_was_never_sent_does_not_wait(
     assert not run(lambda i, box: diagnose(i, box), sample).report.root_causes
 
 
-def test_a_set_that_was_read_before_the_queue_proves_nothing(make: Make) -> None:
+@pytest.mark.parametrize("early", ["check_pull_follow", "check_follow_relation"])
+def test_what_was_read_in_the_wrong_order_proves_nothing(make: Make, early: str) -> None:
+    """The follow may have come through after the look at the set, or have been taken back before it."""
     old = [
-        r.model_copy(update={"observed_at": at(58), "available_at": at(58)})
-        if r.tool == "check_pull_follow"
-        else r
+        r.model_copy(update={"observed_at": at(58), "available_at": at(58)}) if r.tool == early else r
         for r in scene("pull_relation_gap")
     ]
     sample = make("pull_relation_gap", old)

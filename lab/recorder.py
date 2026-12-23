@@ -45,8 +45,8 @@ UNREACHABLE = (ErrorCode.SOURCE_UNAVAILABLE, ErrorCode.TIMEOUT)
 FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
 
 # Raised when the recorder asks something new. 2: where the event of the complaint is, and whether the like of
-# its user waits to be sent.
-QUESTIONS = 2
+# its user waits to be sent. 3: the set and the follow once more, after the queue.
+QUESTIONS = 3
 LIKE_SPAN = timedelta(seconds=10)  # what lasts longer than this is no restart
 LIKE_METRICS = (("service_up", "streamhub-worker"), ("group_lag", LIKE_GROUP), ("group_members", LIKE_GROUP))
 
@@ -180,15 +180,17 @@ class Recorder:
         # Where an event is can only be asked once the time of it is known, so with what was just read.
         for job in [self._pool.submit(self._read, *call) for call in self._events()]:
             job.result()
-        # That a follow has left the queue only means something for a set that was read afterwards.
-        for job in [self._pool.submit(self._read, *call) for call in self._pull_sets()]:
-            job.result()
+        # That a follow has left the queue only means something for a set that was read afterwards, and the
+        # gap in the set only for a follow that holds after that.
+        for tool in ("check_pull_follow", "check_follow_relation"):
+            for job in [self._pool.submit(self._read, tool, pair) for pair in self._pairs()]:
+                job.result()
 
-    def _pull_sets(self) -> list[Call]:
+    def _pairs(self) -> list[dict[str, Any]]:
         if self._path == "likes":
             return []
         pairs = {(subject.viewer_id, subject.author_id) for subject in self.watched}
-        return [("check_pull_follow", {"viewer_id": v, "author_id": a}) for v, a in sorted(pairs)]
+        return [{"viewer_id": viewer, "author_id": author} for viewer, author in sorted(pairs)]
 
     def _events(self) -> list[Call]:
         if self._path == "likes":

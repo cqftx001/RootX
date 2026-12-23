@@ -108,6 +108,8 @@ def mysql() -> Iterator[pymysql.cursors.Cursor]:
         "SELECT query_sample_text FROM performance_schema.events_statements_summary_by_digest",
         "SELECT * FROM auth_account",
         "SELECT event_id FROM interaction_like_compensation",
+        "SELECT user_id FROM interaction_like_compensation",
+        "SELECT delta FROM interaction_like_compensation",
         "SELECT payload FROM user_event_outbox",
         "SELECT partition_key FROM user_event_outbox",
         "DELETE FROM interaction_like_record",

@@ -283,8 +283,7 @@ class _Call:
                 (args.video_id,),
             ),
             (
-                f"SELECT delta, occurred_at FROM {table} WHERE video_id = %s AND user_id = %s"
-                " ORDER BY occurred_at DESC LIMIT 1",
+                "CALL rootcause.latest_unsent_like(%s, %s)",
                 (args.video_id, args.viewer_id),  # without a user no row matches
             ),
         )
