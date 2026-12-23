@@ -1,0 +1,246 @@
+"""Rules, search and planner on small recordings. No model is called: a script plays its part."""
+
+import json
+from typing import Any
+
+import pytest
+from scenes import CAUSES, WHO, Make, at, author_mode, reading, scene, series, statements
+
+from eval.compare import attempt, strategies
+from eval.facts import TOPIC, WORKER
+from eval.oracle import LIMIT, judge
+from eval.runner import run
+from eval.samples import Sample
+from rootcause.contracts.diagnosis import RootCauseReport
+from rootcause.contracts.snapshot import SnapshotReading
+from rootcause.diagnosis.engine import Escalation, diagnose
+from rootcause.diagnosis.planner import Completion, ModelFailure, plan_with
+from rootcause.diagnosis.search import search
+
+PEAK = {"rule_out": (("traffic.surge", TOPIC),)}
+BLIND = {"hidden": ("prometheus",), "top_confidence": "medium"}
+
+
+def solve(sample: Sample, escalate: Escalation | None = None) -> RootCauseReport:
+    return run(lambda incident, box: diagnose(incident, box, escalate), sample).report
+
+
+def without(scenario: str, *names: str) -> list[SnapshotReading]:
+    return [r for r in scene(scenario) if not {r.tool, r.args.get("metric")} & set(names)]
+
+
+def with_peak() -> list[SnapshotReading]:
+    return [*without("missing_index", "produce_rate"), series("produce_rate", TOPIC, 5, 12)]
+
+
+# ---- rules ----
+
+
+@pytest.mark.parametrize("scenario", [*CAUSES, "pull_author"])
+def test_the_rules_solve_the_simple_cases_alone(make: Make, scenario: str) -> None:
+    sample = make(scenario)
+    result = run(lambda incident, box: diagnose(incident, box), sample)
+    assert judge(sample, result).passed and result.report.route == "rules"
+
+
+def test_a_delivered_video_is_normal(make: Make) -> None:
+    assert solve(make("no_fault")).verdict == "normal"
+
+
+def test_a_video_that_just_came_out_is_still_expected(make: Make) -> None:
+    fresh = {"exists": True, "author_id": "2", "status": "PUBLISHED", "published_at": at(57).isoformat()}
+    readings = [
+        *without("missing_index", "get_video_state"),
+        reading("get_video_state", {"video_id": "3"}, 60, fresh),
+    ]
+    report = solve(make("missing_index", readings))
+    assert report.verdict == "observing" and report.recheck_at == at(62)
+
+
+def test_a_missing_inbox_answer_is_not_a_missing_video(make: Make) -> None:
+    report = solve(make("missing_index", without("missing_index", "check_inbox_membership")))
+    assert report.verdict == "unknown"
+
+
+def test_a_video_older_than_the_inbox_may_have_been_trimmed(make: Make) -> None:
+    trimmed = {"present": False, "size": 1000, "oldest_at": at(50).isoformat()}
+    readings = [
+        *without("missing_index", "check_inbox_membership"),
+        reading("check_inbox_membership", {"viewer_id": "1", "video_id": "3"}, 60, trimmed),
+    ]
+    assert solve(make("missing_index", readings)).verdict == "unknown"
+
+
+def test_two_modes_at_once_are_no_mode(make: Make) -> None:
+    changing = author_mode("PULL") | {"cached_mode": "PUSH"}
+    readings = [
+        *without("pull_author", "get_fanout_mode"),
+        reading("get_fanout_mode", {"author_id": "2"}, 60, changing),
+    ]
+    assert solve(make("pull_author", readings)).verdict == "unknown"
+
+
+def test_a_pull_author_whose_set_lacks_the_viewer_is_not_normal(make: Make) -> None:
+    readings = [
+        *without("pull_author", "check_pull_follow"),
+        reading("check_pull_follow", WHO, 60, {"present": False, "size": 1}),
+    ]
+    assert solve(make("pull_author", readings)).verdict == "unknown"
+
+
+def test_the_rules_admit_what_they_cannot_decide(make: Make) -> None:
+    report = solve(make("missing_index", with_peak()))
+    assert (report.verdict, report.route) == ("unknown", "rules")
+    assert "traffic.surge" in report.unknown_reason
+
+
+# ---- search ----
+
+
+def test_the_search_goes_on_where_the_rules_were_refuted(make: Make) -> None:
+    sample = make("missing_index", with_peak(), **PEAK)
+    result = run(lambda incident, box: diagnose(incident, box, search), sample)
+    assert judge(sample, result).passed
+    assert [r.kind for r in result.report.escalation_reasons] == ["rule_refuted"]
+
+
+def test_the_search_works_without_the_metrics_and_is_less_sure(make: Make) -> None:
+    sample = make("missing_index", **BLIND)
+    result = run(lambda incident, box: diagnose(incident, box, search), sample)
+    assert judge(sample, result).passed
+    [claim] = result.report.root_causes
+    assert claim.confidence == "medium"
+    assert [r.kind for r in result.report.escalation_reasons] == ["missing_data"]
+    # A source that failed once is left alone.
+    assert sum(call.tool == "prom_query_range" for call in result.calls) == 1
+
+
+def test_nothing_is_confirmed_when_the_deciding_source_is_gone(make: Make) -> None:
+    sample = make("missing_index", hidden=("prometheus", "mysql"))
+    report = solve(sample, search)
+    assert report.verdict == "unknown" and not report.root_causes
+
+
+def test_a_missing_index_that_slows_nothing_is_not_the_cause(make: Make) -> None:
+    """As with the PULL authors: the index is gone, but the page costs what it always did."""
+    readings = [
+        *without("missing_index", "mysql_top_digests"),
+        statements(-1, 100, 50_000),
+        statements(29, 200, 100_000),
+        statements(59, 300, 150_000),
+    ]
+    report = solve(make("missing_index", readings), search)
+    assert report.verdict == "unknown"
+    assert "mysql.missing_index" in {entry.type for entry in report.ruled_out}
+
+
+def test_a_worker_that_still_reports_is_not_down(make: Make) -> None:
+    """No members, but the process is up: something else is wrong with it."""
+    readings = [*without("worker_down", "service_up"), series("service_up", WORKER, 1, 1)]
+    assert solve(make("worker_down", readings), search).verdict == "unknown"
+
+
+def test_half_a_surge_explains_nothing(make: Make) -> None:
+    readings = [*without("publish_surge", "produce_rate"), series("produce_rate", TOPIC, 5, 7)]
+    assert solve(make("publish_surge", readings), search).verdict == "unknown"
+
+
+# ---- planner ----
+
+
+class Script:
+    def __init__(self, *answers: Any, tokens: int = 100) -> None:
+        self.answers = list(answers)
+        self.questions: list[str] = []
+        self._tokens = tokens
+
+    def complete(self, system: str, user: str, timeout: float) -> Completion:
+        self.questions.append(user)
+        answer = self.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return Completion(answer if isinstance(answer, str) else json.dumps(answer), self._tokens)
+
+
+def step(*checks: str, cause: str | None = None, done: bool = False) -> dict[str, Any]:
+    causes = [{"type": cause, "explanation": "because"}] if cause else []
+    return {"checks": list(checks), "causes": causes, "done": done}
+
+
+DATABASE = step("statements", "indexes")
+FOUND = step(cause="mysql.missing_index", done=True)
+
+
+def test_the_model_chooses_and_the_code_confirms(make: Make) -> None:
+    sample = make("missing_index", with_peak(), **PEAK)
+    model = Script(DATABASE, FOUND)
+    result = run(lambda incident, box: diagnose(incident, box, plan_with(model)), sample)
+    assert judge(sample, result).passed
+    assert result.report.cost.tokens == 200
+    assert result.report.root_causes[0].explanation == "because"
+
+
+@pytest.mark.parametrize("cause", ["mysql.missing_index", "kafka.consumer_down", "traffic.surge"])
+def test_a_claim_without_evidence_is_dropped(make: Make, cause: str) -> None:
+    sample = make("missing_index", with_peak())
+    report = solve(sample, plan_with(Script(step(cause=cause, done=True))))
+    assert report.verdict == "unknown" and not report.root_causes
+
+
+def test_a_cause_the_model_does_not_name_is_not_added(make: Make) -> None:
+    report = solve(make("missing_index", with_peak()), plan_with(Script(DATABASE, step(done=True))))
+    assert report.verdict == "unknown"
+
+
+@pytest.mark.parametrize(
+    "nonsense",
+    ["no json", step("drop_table"), step("arrivals", cause="made.up"), step("follower_plan"), {"checks": []}],
+)
+def test_an_invalid_answer_is_explained_and_may_be_corrected(make: Make, nonsense: Any) -> None:
+    sample = make("missing_index", with_peak(), **PEAK)
+    model = Script(nonsense, DATABASE, FOUND)
+    result = run(lambda incident, box: diagnose(incident, box, plan_with(model)), sample)
+    assert "上一次输出无效" in model.questions[1] and "上一次输出无效" not in model.questions[2]
+    assert judge(sample, result).passed
+
+
+def test_a_model_that_never_makes_sense_or_never_answers_ends_as_unknown(make: Make) -> None:
+    sample = make("missing_index", with_peak())
+    for answers in (["?"] * 3, [ModelFailure("timeout")]):
+        model = Script(*answers)
+        assert solve(sample, plan_with(model)).verdict == "unknown" and not model.answers
+
+
+def test_the_token_limit_ends_the_run(make: Make) -> None:
+    model = Script(DATABASE, FOUND, tokens=LIMIT.tokens)
+    assert solve(make("missing_index", with_peak()), plan_with(model)).verdict == "unknown"
+    assert len(model.questions) == 1
+
+
+def test_the_model_is_not_told_the_answer(make: Make) -> None:
+    model = Script(DATABASE, FOUND)
+    solve(make("missing_index", with_peak(), **PEAK), plan_with(model))
+    for question in model.questions:
+        assert not any(word in question for word in ("T-1", "S1", "missing_index scenario", "rule_out"))
+
+
+# ---- comparison ----
+
+
+def test_the_model_is_counted_from_outside_and_a_crash_is_a_failed_sample(make: Make) -> None:
+    sample = make("missing_index", with_peak(), **PEAK)
+
+    def play(*answers: Any) -> Any:
+        model = Script(*answers)
+        return attempt("D", strategies(model)["D"], sample, 1, model)
+
+    good = play(DATABASE, FOUND)
+    assert (good.passed, good.model_calls, good.tokens, good.route) == (True, 2, 200, "model")
+    crashed = play(RuntimeError("boom"))
+    assert not crashed.passed and crashed.judgement is None and "boom" in crashed.error
+
+
+def test_the_simple_cases_never_reach_the_model(make: Make) -> None:
+    model = Script()
+    result = attempt("D", strategies(model)["D"], make("worker_down"), 1, model)
+    assert result.passed and result.model_calls == 0
