@@ -41,6 +41,9 @@ SERIES_TOOL = "prom_query_range"  # asked again after a failure, and checked by 
 UNREACHABLE = (ErrorCode.SOURCE_UNAVAILABLE, ErrorCode.TIMEOUT)
 FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
 
+LIKE_SPAN = timedelta(seconds=10)  # what lasts longer than this is no restart
+LIKE_METRICS = (("service_up", "streamhub-worker"), ("group_lag", LIKE_GROUP), ("group_members", LIKE_GROUP))
+
 type Call = tuple[str, dict[str, Any]]
 
 
@@ -337,6 +340,19 @@ def _answer(backend: Backend, call: Call) -> dict[str, Any]:
         }
     except ToolFailure as failure:
         return {"error": failure.code.value, "no_data": failure.no_data}
+
+
+def metrics_end(recorded: snapshot.Snapshot, as_of: datetime) -> datetime | None:
+    """The end of the latest ten seconds for which a replay at this moment has all metrics about likes. The
+    recorder asks for them every few seconds only, so the last ones are not in yet."""
+    replay = ReplayBackend(recorded, as_of=as_of)
+    end = on_grid(as_of)
+    while end - LIKE_SPAN >= recorded.incident.window.start and as_of - end < LIKE_SPAN:
+        calls = series_calls(TimeWindow(start=end - LIKE_SPAN, end=end), LIKE_METRICS)
+        if all(_answer(replay, call).get("complete") for call in calls):
+            return end
+        end -= timedelta(seconds=METRIC_GRID)
+    return None
 
 
 def answers_all(recorded: snapshot.Snapshot, calls: Sequence[Call], as_of: datetime) -> bool:

@@ -7,6 +7,7 @@ from pydantic import BaseModel
 
 from rootcause.contracts.base import ErrorCode, TimeWindow
 from rootcause.contracts.incident import Incident
+from rootcause.tools import models as m
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.toolbox import Toolbox
 
@@ -31,7 +32,9 @@ class Casebook:
 
     def ask(self, tool: str, **args: object) -> Reading:
         """Never asks the same twice, and leaves a source alone once it has failed."""
-        parsed = TOOLS[tool].args.model_validate(args)
+        parsed = _parse(tool, args)
+        if parsed is None:
+            return Reading(tool, args, None, ())
         if known := self._find(tool, parsed):
             return known
         source = TOOLS[tool].source
@@ -47,7 +50,8 @@ class Casebook:
 
     def look(self, tool: str, **args: object) -> Reading | None:
         """An answer that is already there. Costs nothing."""
-        found = self._find(tool, TOOLS[tool].args.model_validate(args))
+        parsed = _parse(tool, args)
+        found = self._find(tool, parsed) if parsed else None
         return found if found and found.data is not None else None
 
     def _answered(self, failure: Reading) -> bool:
@@ -64,6 +68,14 @@ class Casebook:
 
     def _find(self, tool: str, args: BaseModel) -> Reading | None:
         return next((r for r in self.readings if r.tool == tool and r.args == args), None)
+
+
+def _parse(tool: str, args: dict[str, object]) -> BaseModel | None:
+    """None: a metric is wanted for a window so short that it was never read in there."""
+    window = args.get("window")
+    if isinstance(window, TimeWindow) and tool == "prom_query_range" and not m.grid(window, m.METRIC_GRID):
+        return None
+    return TOOLS[tool].args.model_validate(args)
 
 
 def windows(incident: Incident) -> tuple[TimeWindow, TimeWindow]:

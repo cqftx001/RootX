@@ -1,12 +1,13 @@
 """Small recordings written by hand, one for each scenario of the prototype."""
 
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from eval.cases import Case
-from eval.facts import FOLLOWER_PAGE, GROUP, TOPIC, WORKER
+from eval.facts import FOLLOWER_PAGE, GROUP, LIKE_GROUP, TOPIC, WORKER
 from eval.samples import Sample, expected
 from rootcause.contracts.base import TimeWindow
 from rootcause.contracts.incident import Incident, Scope, Subject
@@ -119,12 +120,67 @@ def scene(scenario: str) -> list[SnapshotReading]:
     ]
 
 
+LIKE_CAUSES = {
+    "like_dispatch_pending": ("like.dispatch_pending", "interaction.like"),
+    "like_worker_down": ("kafka.consumer_down", WORKER),
+}
+LIKE_VERDICTS = {"like_on_its_way": "observing", "like_stored": "normal"}
+
+
+def likes(stored: int = 4, viewer_stored: bool | None = False, **changes: Any) -> SnapshotReading:
+    """Ten likes in Redis, with that of the viewer among them."""
+    counts = {"loaded_shards": 7, "cached": 10, "stored_in_loaded": stored, "stored": stored}
+    viewer = {"viewer_cached": True, "viewer_stored": viewer_stored}
+    data = counts | {"counter": stored} | viewer | changes
+    return reading("get_like_consistency", {"video_id": "3", "viewer_id": "1"}, 60, data)
+
+
+def waiting(pending: int, since: float = 35) -> SnapshotReading:
+    oldest = at(since).isoformat() if pending else None
+    return reading(
+        "get_compensation_status", {"video_id": "3"}, 60, {"pending": pending, "oldest_at": oldest}
+    )
+
+
+def writers(members: int, lag: int = 0) -> SnapshotReading:
+    partitions = [{"partition": 0, "start": 0, "end": 100, "committed": 100 - lag}]
+    return reading("kafka_group_describe", {"group": LIKE_GROUP}, 60, group(members, partitions))
+
+
+def like_scene(scenario: str) -> list[SnapshotReading]:
+    refused, down = scenario == "like_dispatch_pending", scenario == "like_worker_down"
+    video = {"exists": True, "author_id": "2", "status": "PUBLISHED", "published_at": at(-60).isoformat()}
+    return [
+        reading("get_video_state", {"video_id": "3"}, 60, video),
+        likes(10, True) if scenario == "like_stored" else likes(),
+        waiting(6 if refused else 0),
+        writers(0, 50) if down else writers(1),
+        series("service_up", WORKER, 1, 0 if down else 1),
+        series("group_lag", LIKE_GROUP, 0, 1 if down else 0),
+        series("group_members", LIKE_GROUP, 1, 0 if down else 1),
+    ]
+
+
+def record_like(tmp_path: Path, scenario: str, *replaced: SnapshotReading, **case: Any) -> Sample:
+    """``replaced`` readings take the place of those that answer the same question."""
+
+    def question(r: SnapshotReading) -> tuple[str, Any, Any]:
+        return r.tool, r.args.get("metric"), r.args.get("group")
+
+    new = {question(r) for r in replaced}
+    kept = [r for r in like_scene(scenario) if question(r) not in new]
+    sample = record(tmp_path, scenario, [*kept, *replaced], symptom="like_gap", **case)
+    causes = frozenset({LIKE_CAUSES[scenario]} if scenario in LIKE_CAUSES else ())
+    return replace(sample, truth=expected(sample.case, LIKE_VERDICTS.get(scenario, "fault"), causes))
+
+
 def author_mode(mode: str) -> dict[str, Any]:
     return {"stored_mode": mode, "cached_mode": mode, "upgrade_requested": False, "follower_count": 9}
 
 
-def group(members: int) -> dict[str, Any]:
-    return {"state": "STABLE" if members else "EMPTY", "members": members, "partitions": []}
+def group(members: int, partitions: list[dict[str, int]] | None = None) -> dict[str, Any]:
+    state = "STABLE" if members else "EMPTY"
+    return {"state": state, "members": members, "partitions": partitions or []}
 
 
 def record(
@@ -132,6 +188,7 @@ def record(
     scenario: str,
     readings: list[SnapshotReading] | None = None,
     cursor: str | None = None,
+    symptom: Any = "feed_missing",
     **case: Any,
 ) -> Sample:
     recorded = store.save(
@@ -139,7 +196,7 @@ def record(
         incident=Incident(
             incident_id="i",
             entry="complaint",
-            symptom="feed_missing",
+            symptom=symptom,
             observed_at=at(60),
             subject=Subject(viewer_id="1", author_id="2", video_id="3"),
             context={"refresh": cursor is None, "cursor": cursor},

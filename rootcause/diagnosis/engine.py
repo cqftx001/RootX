@@ -5,7 +5,7 @@ from collections.abc import Callable
 from rootcause.contracts.base import Budget
 from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
 from rootcause.contracts.incident import Incident
-from rootcause.diagnosis import report, rules
+from rootcause.diagnosis import like_rules, report, rules
 from rootcause.diagnosis.casebook import Casebook
 from rootcause.tools.toolbox import Toolbox
 
@@ -16,10 +16,11 @@ def diagnose(incident: Incident, tools: Toolbox, escalate: Escalation | None = N
     """Without ``escalate`` the rules stand alone and say so when they do not know."""
     limit = tools.budget.left()
     case = Casebook(incident, tools)
-    outcome = rules.diagnose(case, limit)
+    likes = incident.symptom == "like_gap"
+    outcome = like_rules.diagnose(case, limit) if likes else rules.diagnose(case, limit)
     if isinstance(outcome, RootCauseReport):
         return outcome
-    if escalate:
+    if escalate and not likes:  # the rules for likes have asked all there is to ask
         return escalate(case, limit, outcome)
     return report.write(
         case,

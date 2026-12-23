@@ -1,16 +1,23 @@
 """Pairs each registered case with its recording and its ground truth."""
 
+import hashlib
 import json
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from typing import Any
 
 from eval.cases import CASES, Case
 from lab.experiment import Params, truth_dir
-from lab.recorder import snapshot_dir
+from lab.recorder import metrics_end, snapshot_dir
+from rootcause.contracts.base import TimeWindow
 from rootcause.tools import snapshot
 from rootcause.tools.snapshot import Snapshot
 
 JUDGED = ("fault", "normal")  # the verdicts the oracle has rules for
+
+
+class TooEarly(Exception):
+    """The recording cannot answer yet at the moment that was asked for."""
 
 
 @dataclass(frozen=True)
@@ -40,21 +47,51 @@ def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
     usable = [
         truth
         for truth in runs
-        if (truth["recording"] or {}).get("usable") and truth["expected_verdict_at_cutoff"] in JUDGED
+        if (truth["recording"] or {}).get("usable")
+        and truth["expected_verdict_at_cutoff"] in JUDGED
+        # Older recordings of it name an early moment at which the like was already stored.
+        and (case.scenario != "like_window" or "stored_by" in truth["recording"]["first_look"])
     ]
     if not usable:
         return f"{len(runs)} runs, none usable: {', '.join(t['reason'] for t in runs)}" if runs else "not run"
     first = min(usable, key=lambda truth: truth["recording"]["as_of"])  # never the best one
-    return pair(case, first, snapshot.load(snapshot_dir() / first["incident_id"]))
+    try:
+        return pair(case, first, snapshot.load(snapshot_dir() / first["incident_id"]))
+    except TooEarly as error:
+        return str(error)
 
 
 def pair(case: Case, truth: dict[str, Any], recorded: Snapshot) -> Sample:
     if recorded.manifest.snapshot_id != truth["recording"]["snapshot_id"]:
         raise ValueError(f"{case.name}: the truth belongs to another recording")
+    if case.first_look:
+        first = truth["recording"]["first_look"]
+        seen = earlier(recorded, datetime.fromisoformat(first["as_of"]))
+        return Sample(case, seen, expected(case, first["expected_verdict"], frozenset()))
     if truth["expected_verdict_at_cutoff"] not in JUDGED:
         raise ValueError(f"{case.name}: the oracle has no rules for this verdict yet")
     causes = frozenset((cause["type"], cause["target"]) for cause in truth["effective_causes"])
     return Sample(case, recorded, expected(case, truth["expected_verdict_at_cutoff"], causes))
+
+
+def earlier(recorded: Snapshot, as_of: datetime) -> Snapshot:
+    """The same incident as it looked at an earlier moment. The window ends where the metrics did by then."""
+    if as_of > recorded.manifest.as_of:
+        raise ValueError("the recording ends before this moment")
+    readings = tuple(r for r in recorded.readings if max(r.observed_at, r.available_at) <= as_of)
+    end = metrics_end(recorded, as_of)
+    if end is None:
+        raise TooEarly("the metrics of the incident were not recorded by then")
+    window = TimeWindow(start=recorded.incident.window.start, end=end)
+    # It must not look different from any other: only the harmless waits are asked about early.
+    digest = hashlib.sha256(f"{recorded.manifest.snapshot_id} {as_of.isoformat()}".encode()).hexdigest()
+    name = {"snapshot_id": f"snap_{digest[:24]}"}
+    return replace(
+        recorded,
+        manifest=recorded.manifest.model_copy(update=name | {"as_of": as_of}),
+        incident=recorded.incident.model_copy(update=name | {"window": window, "observed_at": end}),
+        readings=readings,
+    )
 
 
 def expected(case: Case, verdict: str, causes: frozenset[tuple[str, str]]) -> Truth:

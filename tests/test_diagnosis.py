@@ -236,8 +236,11 @@ def test_the_search_works_without_the_metrics_and_is_less_sure(make: Make) -> No
 
 def test_nothing_is_confirmed_when_the_deciding_source_is_gone(make: Make) -> None:
     sample = make("missing_index", hidden=("prometheus", "mysql"))
-    report = solve(sample, search)
+    result = run(lambda incident, box: diagnose(incident, box, search), sample)
+    report = result.report
     assert report.verdict == "unknown" and not report.root_causes
+    gaps = {e.evidence_id for e in result.evidence if not e.complete}
+    assert gaps and gaps <= set(report.finding_evidence_ids)
 
 
 def test_a_missing_index_that_slows_nothing_is_not_the_cause(make: Make) -> None:

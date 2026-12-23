@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from typing import Literal
 
 from rootcause.diagnosis import facts as f
+from rootcause.diagnosis import likes
 from rootcause.diagnosis.casebook import Casebook
 
 
@@ -21,6 +22,7 @@ class Hypothesis:
     refuted_by: tuple[tuple[str, f.Judge], ...]
 
 
+# For a video that is missing from the feed.
 HYPOTHESES = {
     h.type: h
     for h in (
@@ -104,6 +106,52 @@ HYPOTHESES = {
 }
 
 
+# For a like that is missing from the user's list.
+LIKE_HYPOTHESES = {
+    h.type: h
+    for h in (
+        Hypothesis(
+            "like.dispatch_pending",
+            "interaction.like",
+            "点赞消息没有发进 Kafka，留在补偿表里等待重发",
+            needs=(("unstored", likes.unstored), ("waiting_too_long", likes.waiting_too_long)),
+            distinguishes=(
+                ("waiting_explains_all", likes.waiting_explains_all),
+                ("kafka_answers", likes.kafka_answers),
+                ("queue_moves", likes.queue_moves),
+            ),
+            refuted_by=(
+                ("none_waiting", likes.none_waiting),
+                ("stored", lambda case: _negated(likes.unstored(case))),
+            ),
+        ),
+        Hypothesis(
+            "kafka.consumer_down",
+            "streamhub-worker",
+            "点赞落库的消费组没有成员，worker 已停止",
+            needs=(
+                ("unstored", likes.unstored),
+                ("writer_gone", likes.writer_gone),
+                ("worker_stays_down", likes.worker_stays_down),
+                ("likes_queued", likes.likes_queued),
+            ),
+            distinguishes=(
+                ("kafka_answers", likes.kafka_answers),
+                ("none_waits_too", likes.none_waits_too),
+            ),
+            refuted_by=(
+                ("writer_present", lambda case: _negated(likes.writer_gone(case))),
+                ("stored", lambda case: _negated(likes.unstored(case))),
+            ),
+        ),
+    )
+}
+
+
+def hypotheses(case: Casebook) -> dict[str, Hypothesis]:
+    return LIKE_HYPOTHESES if case.incident.symptom == "like_gap" else HYPOTHESES
+
+
 def _negated(fact: f.Fact) -> f.Fact:
     return f.Fact(None if fact.holds is None else not fact.holds, fact.evidence_ids)
 
@@ -118,7 +166,7 @@ class Verdict:
 
 
 def verify(kind: str, case: Casebook) -> Verdict:
-    hypothesis = HYPOTHESES[kind]
+    hypothesis = hypotheses(case)[kind]
     against = [fact for _, judge in hypothesis.refuted_by if (fact := judge(case)).holds]
     if against:
         return Verdict("refuted", "high", _ids(against), ())

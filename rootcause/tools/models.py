@@ -112,10 +112,14 @@ class RangeArgs(ContractModel):
 
     @property
     def instants(self) -> list[datetime]:
-        """When the metric is read. Fixed instants, so that a recording can hold exactly the same ones."""
-        first = datetime.fromtimestamp(-(-self.window.start.timestamp() // METRIC_GRID) * METRIC_GRID, UTC)
-        count = (self.window.end - first) // timedelta(seconds=self.step_seconds) + 1
-        return [first + timedelta(seconds=self.step_seconds * i) for i in range(count)]
+        return grid(self.window, self.step_seconds)
+
+
+def grid(window: TimeWindow, step_seconds: int) -> list[datetime]:
+    """When a metric is read. Fixed instants, so that a recording can hold exactly the same ones."""
+    first = datetime.fromtimestamp(-(-window.start.timestamp() // METRIC_GRID) * METRIC_GRID, UTC)
+    count = (window.end - first) // timedelta(seconds=step_seconds) + 1
+    return [first + timedelta(seconds=step_seconds * i) for i in range(count)]
 
 
 # ---- results ----

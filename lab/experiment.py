@@ -14,7 +14,7 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, fields, replace
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime
 from itertools import pairwise
 from pathlib import Path
 from typing import Any, get_type_hints
@@ -41,6 +41,7 @@ from lab.recorder import (
     answers_all,
     compare,
     gaps,
+    metrics_end,
     moment,
     questions,
     snapshot_dir,
@@ -205,13 +206,14 @@ LIKE_EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
         "accepted": [
             {
                 "get_like_consistency": "the user's like is in Redis and not in MySQL",
-                "kafka_group_describe": "the write-behind group has no members",
-                "prom_query_range:service_up": "0 for streamhub-worker",
+                "kafka_group_describe": "the write-behind group has no members, and likes pile up",
+                "prom_query_range:service_up": "0 for streamhub-worker, for ten seconds at least",
             },
             {
                 "get_like_consistency": "the user's like is in Redis and not in MySQL",
-                "prom_query_range:group_members": "0 for the write-behind group",
-                "prom_query_range:service_up": "0 for streamhub-worker",
+                "prom_query_range:group_members": "0 for the write-behind group at the end",
+                "prom_query_range:service_up": "0 for streamhub-worker, for ten seconds at least",
+                "prom_query_range:group_lag": "above 0 for the write-behind group at the end",
             },
         ],
         "refutes_alternatives": [{"get_compensation_status": "no like of the video waits to be sent again"}],
@@ -220,13 +222,16 @@ LIKE_EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
         "accepted": [
             {
                 "get_like_consistency": "the user's like is in Redis and not in MySQL",
-                "get_compensation_status": "likes of the video wait to be sent again",
+                "get_compensation_status": "likes of the video wait to be sent again for ten seconds",
             }
         ],
         "refutes_alternatives": [{"kafka_group_describe": "the write-behind group has a member and no lag"}],
     },
 }
 FIRST_ALERT = {"feed": "following_feed_delivery_delay", "likes": "like_persistence_delay"}
+
+
+STORED_MARGIN = 0.5  # seconds; the load generator looks five times a second
 
 
 class EnvironmentFailure(Exception):
@@ -493,11 +498,17 @@ class Run:
         publication = next(p for p in list(traffic.publications) if subject(p) == asked)
         self.recording["unseen_at_cutoff"] = publication.seen_at is None or publication.seen_at > as_of
         if self.scenario == "like_window":
-            first = first_look(snapshot.load(snapshot_dir() / self.incident_id))
-            if first is None:
+            stored = publication.delivered_at
+            recorded = snapshot.load(snapshot_dir() / self.incident_id)
+            first = first_look(recorded, stored) if stored else None
+            if stored is None or first is None:
                 self.recording = None
                 raise EnvironmentFailure("no complete reading fell between the like and its storage")
-            self.recording["first_look"] = {"as_of": first.isoformat(), "expected_verdict": "observing"}
+            self.recording["first_look"] = {
+                "as_of": first.isoformat(),
+                "expected_verdict": "observing",
+                "stored_by": iso(stored),
+            }
 
     def _cut(self, recorder: Recorder, complaint: Subject | None, context: ObservationContext) -> float:
         """Ends the recording while the fault is still there, and compares it with the running system."""
@@ -741,10 +752,11 @@ def candidates_for_likes(traffic: Traffic, since: float) -> list[Publication]:
     return [*seen, *unseen][-MAX_WATCHED:]
 
 
-def first_look(recorded: snapshot.Snapshot) -> datetime | None:
-    """The last moment at which the recording knows the like from Redis only: right before it was asked
-    about again. A diagnosis at that moment must find everything else it needs, and one at the cutoff must
-    find the like stored."""
+def first_look(recorded: snapshot.Snapshot, stored_by: float) -> datetime | None:
+    """The first moment at which the recording knows the like from Redis only and has everything else that a
+    diagnosis needs. ``stored_by``: when the load generator found it in MySQL. The moment has to lie before
+    that, or the wait would be over in truth. At the cutoff, the recording must know the like as stored."""
+    limit = moment(stored_by - STORED_MARGIN)
     asked = recorded.incident.subject
     [like] = [call for call in questions(asked, "likes") if call[0] == "get_like_consistency"]
     tries = sorted((r for r in recorded.readings if (r.tool, r.args) == like), key=lambda r: r.observed_at)
@@ -752,10 +764,12 @@ def first_look(recorded: snapshot.Snapshot) -> datetime | None:
         return None
     for before, after in pairwise(tries):
         if before.data and before.data["viewer_cached"] and not before.data["viewer_stored"]:
-            first = after.observed_at - timedelta(milliseconds=1)
             calls = [*questions(asked, "likes"), ("kafka_group_describe", {"group": LIKE_GROUP})]
-            if answers_all(recorded, [*calls, ("change_log", {})], first):
-                return first
+            for at in sorted({r.available_at for r in recorded.readings}):
+                if not before.available_at <= at < min(after.observed_at, limit):
+                    continue
+                if answers_all(recorded, [*calls, ("change_log", {})], at) and metrics_end(recorded, at):
+                    return at
     return None
 
 

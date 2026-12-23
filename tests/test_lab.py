@@ -321,22 +321,30 @@ def test_only_selects_are_explained(box: Toolbox, mysql: pymysql.cursors.Cursor)
     assert box.call("mysql_explain", {"digest_id": "0" * 64}).error.code is ErrorCode.UNKNOWN_TARGET
 
 
-def follower_page_plan(box: Toolbox) -> Any:
-    digests = data(box.call("mysql_top_digests", {"limit": 20})).digests
-    page = next(row for row in digests if row.statement.startswith(FOLLOWER_PAGE))
-    return data(box.call("mysql_explain", {"digest_id": page.digest_id})).accesses[0]
+def follower_page_plan(box: Toolbox, mysql: pymysql.cursors.Cursor) -> Any:
+    mysql.execute(
+        "SELECT digest FROM performance_schema.events_statements_summary_by_digest"
+        " WHERE schema_name = 'streamhub' AND digest_text LIKE %s ORDER BY count_star DESC LIMIT 1",
+        (f"{FOLLOWER_PAGE}%",),
+    )
+    return data(box.call("mysql_explain", {"digest_id": mysql.fetchone()[0]})).accesses[0]
 
 
-def test_missing_index_is_visible_in_the_plan_and_the_index_list(box: Toolbox) -> None:
-    assert follower_page_plan(box).key == "idx_followers"
+def test_missing_index_is_visible_in_the_plan_and_the_index_list(
+    box: Toolbox, mysql: pymysql.cursors.Cursor
+) -> None:
     assert data(box.call("mysql_table_indexes", {"table": "user_follow"})).missing == []
     root = pymysql.connect(
         host="127.0.0.1", port=MYSQL_PORT, user="root", password="root", database="streamhub"
     )
     with root, root.cursor() as cursor:
+        # MySQL only knows it if something was fanned out since it started.
+        page = " AND follower_id > 0 ORDER BY follower_id LIMIT 500"
+        cursor.execute(f"SELECT follower_id FROM user_follow WHERE followee_id = 2000{page}")
+        assert follower_page_plan(box, mysql).key == "idx_followers"
         cursor.execute("ALTER TABLE user_follow DROP INDEX idx_followers")
         try:
-            assert follower_page_plan(box).key == "PRIMARY"
+            assert follower_page_plan(box, mysql).key == "PRIMARY"
             indexes = box.call("mysql_table_indexes", {"table": "user_follow"})
         finally:
             cursor.execute("ALTER TABLE user_follow ADD INDEX idx_followers (followee_id, follower_id)")

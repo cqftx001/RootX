@@ -70,6 +70,10 @@ class Toolbox:
         self._backend = backend
         self._calls = 0
 
+    def now(self) -> datetime:
+        """The present as the source has it. In a replay that is the cutoff."""
+        return self._backend.now()
+
     def call(self, tool: str, args: dict[str, JsonValue]) -> ToolResult[Any]:
         started = time.monotonic()
         self._calls += 1
