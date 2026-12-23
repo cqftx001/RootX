@@ -40,6 +40,7 @@ from lab.recorder import (
     RATE_LOOKBACK,
     Recorder,
     answers_all,
+    arrived,
     compare,
     gaps,
     metrics_end,
@@ -499,10 +500,11 @@ class Run:
         as_of = self._cut(recorder, None, ObservationContext(refresh=True))
         asked = Subject(**self.recording["complaint"])  # a video has many likes, so the user matters, too
         publication = next(p for p in list(traffic.publications) if subject(p) == asked)
-        self.recording["unseen_at_cutoff"] = publication.seen_at is None or publication.seen_at > as_of
+        recorded = snapshot.load(snapshot_dir() / self.incident_id)
+        unseen = publication.seen_at is None or publication.seen_at > as_of
+        self.recording["unseen_at_cutoff"] = unseen and not arrived(recorded)
         if self.scenario == "like_window":
             stored = publication.delivered_at
-            recorded = snapshot.load(snapshot_dir() / self.incident_id)
             first = first_look(recorded, stored) if stored else None
             if stored is None or first is None:
                 self.recording = None

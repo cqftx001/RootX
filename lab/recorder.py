@@ -306,6 +306,19 @@ class Recorder:
 # ---- is the recording of any use? ----
 
 
+def arrived(recorded: snapshot.Snapshot) -> bool:
+    """Whether the recording itself ends with the video in the inbox, or the like in MySQL. The load generator
+    looks a little later than the recorder, so it may still call something missing that has just arrived."""
+    asked = recorded.incident.subject
+    ends = {"check_inbox_membership": "present", "get_like_consistency": "viewer_stored"}
+    last = {
+        r.tool: r.data[ends[r.tool]]
+        for r in sorted(recorded.readings, key=lambda r: r.observed_at)
+        if r.tool in ends and r.data and r.args["video_id"] == asked.video_id
+    }
+    return any(last.values())
+
+
 def series_calls(window: TimeWindow, series: Sequence[tuple[str, str]] = SERIES) -> list[Call]:
     span = window.model_dump(mode="json")
     return [

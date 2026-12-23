@@ -511,6 +511,37 @@ def test_an_unjudged_recording_does_not_hide_a_later_one(make: Make, monkeypatch
     assert samples._find(case, [old]) == "1 runs, none usable: fault"
 
 
+def test_a_complaint_that_was_settled_before_the_cutoff_is_no_sample(
+    make: Make, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The label says missing, the last look of the recording says there: no answer would be right."""
+    late = make("worker_down").snapshot
+    assert not recorder.arrived(late)
+    looks = [r for r in late.readings if r.tool == "check_inbox_membership"]
+    there = looks[-1].model_copy(update={"data": looks[-1].data | {"present": True}})
+    settled = replace(late, readings=tuple(there if r is looks[-1] else r for r in late.readings))
+    assert recorder.arrived(settled)
+
+    truth = {
+        "scenario": "worker_down",
+        "params": asdict(Params(record=True)),
+        "reason": "",
+        "effective_causes": [],
+        "expected_verdict_at_cutoff": "fault",
+    }
+    recording = {
+        "usable": True,
+        "questions": recorder.QUESTIONS,
+        "snapshot_id": late.manifest.snapshot_id,
+    }
+    first = truth | {"incident_id": "settled", "recording": recording | {"as_of": "10:10"}}
+    second = truth | {"incident_id": "late", "recording": recording | {"as_of": "10:20"}}
+    monkeypatch.setattr(samples.snapshot, "load", lambda f: settled if f.name == "settled" else late)
+    case = Case("T-1", "worker_down")
+    assert samples._find(case, [first, second]).snapshot is late
+    assert "had arrived" in samples._find(case, [first])
+
+
 def test_a_truth_of_another_recording_is_refused(make: Make) -> None:
     sample = make("worker_down")
     truth = {"recording": {"snapshot_id": "snap_other"}, "effective_causes": []}
