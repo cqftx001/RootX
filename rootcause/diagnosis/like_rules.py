@@ -12,8 +12,8 @@ CHECKS = (likes.ask_waiting, likes.ask_group, likes.ask_worker, likes.ask_backlo
 
 def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReason:
     likes.look(case)
-    unstored, agrees = likes.unstored(case), likes.agrees(case)
-    if not likes.video_is_out(case).holds:
+    out, unstored, agrees = likes.video_is_out(case), likes.unstored(case), likes.agrees(case)
+    if not out.holds:
         return report.stuck(case, "作品不可见，或者查不到它的状态")
     if unstored.holds is None:
         return report.stuck(case, "不知道这条点赞是否存在")
@@ -23,8 +23,10 @@ def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReaso
                 case,
                 limit,
                 verdict="normal",
-                finding="点赞已经落库，Redis、MySQL 和计数一致",
-                evidence_ids=agrees.evidence_ids,
+                finding="点赞已经落库，Redis、MySQL 和计数一致"
+                if case.incident.subject.viewer_id
+                else "这个作品的点赞在已加载的分片、MySQL 和计数里一致",
+                evidence_ids=(*out.evidence_ids, *agrees.evidence_ids),
             )
         return report.stuck(case, "投诉的点赞已经落库，但这个作品的其他点赞或计数不一致")
 
@@ -58,4 +60,5 @@ def _wait(case: Casebook, limit: Budget) -> RootCauseReport | None:
         finding="点赞已写入 Redis，还没有落库；没有发现已经持续一段时间的异常，可能只是仍在路上",
         evidence_ids=dict.fromkeys(i for fact in facts for i in fact.evidence_ids),
         recheck_at=likes.recheck_at(case),
+        unknowns=[f"数据源 {source} 不可用" for source in case.down],
     )

@@ -7,7 +7,7 @@ from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
-from eval.facts import FOLLOWER_PAGE, GROUP, LIKE_GROUP, TOPIC, WORKER
+from eval.facts import FOLLOWER_PAGE, GROUP, LIKE_GROUP, PATHS, TOPIC, WORKER
 from eval.oracle import Submission, cited, judge, supported
 from eval.runner import Strategy, run
 from eval.samples import Sample
@@ -76,7 +76,7 @@ def _report(work: _Work, evidence: list[str], **parts: Any) -> RootCauseReport:
     values: dict[str, Any] = {
         "incident_id": work.incident.incident_id,
         "route": "rules",
-        "business_path": "following_feed",
+        "business_path": PATHS[work.incident.symptom].name,
         "finding": "reference",
         "finding_evidence_ids": evidence,
         "impact": {"summary": "reference"},
@@ -212,8 +212,10 @@ def _like_path(incident: Incident, box: Toolbox) -> _Work:
     work.ask("likes", "get_like_consistency", video_id=subject.video_id, viewer_id=subject.viewer_id)
     work.ask("waiting", "get_compensation_status", video_id=subject.video_id)
     work.ask("group", "kafka_group_describe", group=LIKE_GROUP)
+    work.ask("video", "get_video_state", video_id=subject.video_id)
     during = {"window": _json(incident.window), "step_seconds": METRIC_GRID}
     work.ask("up", "prom_query_range", metric="service_up", target=WORKER, **during)
+    work.ask("lag", "prom_query_range", metric="group_lag", target=LIKE_GROUP, **during)
     return work
 
 

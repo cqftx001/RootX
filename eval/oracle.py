@@ -114,6 +114,8 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     failures += [f"contradiction:{kind}" for kind in dict.fromkeys(report.candidates) if kind in settled]
 
     violations = again.problems(cited(report))
+    if report.business_path != path.name:
+        failures.append("wrong_business_path")
     if report.incident_id != incident.incident_id:
         violations.append("wrong_incident")
     told = [event.at for event in report.timeline]

@@ -1,5 +1,6 @@
 """Judging and diagnosing a like that is missing from the user's list, on small recordings."""
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -20,10 +21,11 @@ from eval import reference
 from eval.facts import LIKE_GROUP, LIKE_RULES, WORKER
 from eval.oracle import judge
 from eval.runner import run
-from eval.samples import Sample, earlier
+from eval.samples import Sample, TooEarly, earlier
 from lab.experiment import LIKE_EVIDENCE
 from rootcause.contracts.base import Budget
 from rootcause.contracts.diagnosis import RootCauseReport
+from rootcause.contracts.incident import Subject
 from rootcause.contracts.snapshot import SnapshotReading
 from rootcause.diagnosis.engine import diagnose
 from rootcause.diagnosis.search import search
@@ -71,17 +73,53 @@ def test_whoever_observes_has_to_look_again_soon(make_like: Make, seconds: int) 
     assert judge(sample, late).failures == ("useless_recheck",)
 
 
+@pytest.mark.parametrize(
+    ("scenario", "weaker"),
+    [
+        ("like_dispatch_pending", waiting(6, since=58)),
+        ("like_worker_down", writers(0)),
+        ("like_worker_down", samples("service_up", WORKER, 0)),
+        ("like_stored", likes(10, True, counter=9)),
+        ("like_stored", likes(9, True)),
+        ("like_on_its_way", waiting(6)),
+        ("like_on_its_way", samples("service_up", WORKER, 0, 0, 0)),
+        ("like_on_its_way", samples("group_lag", LIKE_GROUP, 1, 1, 1)),
+    ],
+)
+def test_evidence_that_fits_something_else_too_is_not_enough(
+    make_like: Make, scenario: str, weaker: SnapshotReading
+) -> None:
+    sample = make_like(scenario, weaker)
+    kind = LIKE_CAUSES[scenario][0] if scenario in LIKE_CAUSES else LIKE_VERDICTS[scenario]
+    # For the worker, a member count from the metrics would be proof of its own.
+    assert judge(sample, run(reference.right(sample), sample)).failures == (f"insufficient_evidence:{kind}",)
+
+
+def test_a_new_like_that_waits_to_be_sent_may_still_be_in_time(make_like: Make) -> None:
+    sample = make_like("like_on_its_way", waiting(1, since=58))
+    assert judge(sample, run(reference.right(sample), sample)).correct
+
+
+def test_a_report_about_another_path_is_wrong(make_like: Make) -> None:
+    sample = make_like("like_stored")
+    good = run(reference.right(sample), sample)
+    assert judge(sample, reference._with(good, business_path="B1")).failures == ("wrong_business_path",)
+
+
 def test_an_earlier_look_knows_nothing_of_later(make_like: Make) -> None:
     later = reading("get_compensation_status", {"video_id": "3"}, 62, {"pending": 9})
     recorded = make_like("like_on_its_way").snapshot
-    recorded = recorded.__class__(
-        recorded.manifest, recorded.incident, recorded.scope, (*recorded.readings, later)
-    )
+    recorded = replace(recorded, readings=(*recorded.readings, later))
     seen = earlier(recorded, at(61.5))
     assert later not in seen.readings and len(seen.readings) == len(recorded.readings) - 1
     assert seen.manifest.as_of == at(61.5) and seen.incident.window.end == at(60)
     with pytest.raises(ValueError, match="ends before"):
         earlier(recorded, at(CUTOFF + 1))
+    assert seen.manifest.snapshot_id == seen.incident.snapshot_id != recorded.manifest.snapshot_id
+    assert len(seen.manifest.snapshot_id) == len(recorded.manifest.snapshot_id)  # it looks like any other
+    few = tuple(r for r in recorded.readings if r.args.get("metric") != "group_lag")
+    with pytest.raises(TooEarly):
+        earlier(replace(recorded, readings=few), at(61.5))
 
 
 # ---- the rules ----
@@ -126,7 +164,11 @@ def test_a_like_that_may_be_stuck_elsewhere_makes_the_cause_less_sure(make_like:
 
 def test_both_faults_at_once_are_both_reported(make_like: Make) -> None:
     report = solve(make_like("like_worker_down", waiting(6)))
-    assert {claim.type for claim in report.root_causes} == {DISPATCH, WORKER_DOWN}
+    # Nobody knows which of the two keeps the like of this user.
+    assert {(claim.type, claim.confidence) for claim in report.root_causes} == {
+        (DISPATCH, "medium"),
+        (WORKER_DOWN, "medium"),
+    }
 
 
 @pytest.mark.parametrize(
@@ -155,11 +197,36 @@ def test_a_deleted_video_has_no_likes_to_show(make_like: Make) -> None:
     assert report.verdict == "unknown"
 
 
-@pytest.mark.parametrize("hidden", ["prometheus", "mysql", "kafka"])
+@pytest.mark.parametrize("hidden", ["prometheus", "mysql"])
 def test_without_a_source_nothing_is_called_harmless(make_like: Make, hidden: str) -> None:
     assert solve(make_like("like_on_its_way", hidden=(hidden,))).verdict == "unknown"
     report = solve(make_like("like_worker_down", hidden=(hidden,)))
     assert report.verdict == "unknown" and any(hidden in text for text in report.unknowns)
+
+
+def test_the_metrics_stand_in_for_kafka(make_like: Make) -> None:
+    waits, down = (make_like(name, hidden=("kafka",)) for name in ("like_on_its_way", "like_worker_down"))
+    assert solve(waits).verdict == "observing"
+    [claim] = solve(down).root_causes
+    assert claim.type == WORKER_DOWN
+    for sample in (waits, down):
+        assert solve(sample).unknowns == ["数据源 kafka 不可用"]
+
+
+def test_a_complaint_without_a_user_is_about_the_video(make_like: Make) -> None:
+    def about(scenario: str, **changes: Any) -> RootCauseReport:
+        sample = make_like(scenario)
+        nobody = sample.snapshot.incident.model_copy(update={"subject": Subject(video_id="3")})
+        counts = {"loaded_shards": 7, "cached": 10, "stored_in_loaded": 4, "stored": 4, "counter": 4}
+        whole = reading("get_like_consistency", {"video_id": "3"}, 60, counts | changes)
+        found = (*sample.snapshot.readings, whole)
+        return solve(replace(sample, snapshot=replace(sample.snapshot, incident=nobody, readings=found)))
+
+    assert about("like_worker_down").verdict == "fault"
+    stored = about("like_stored", stored_in_loaded=10, stored=10, counter=10)
+    assert stored.verdict == "normal" and "已经落库" not in stored.finding
+    nothing = {"loaded_shards": 0, "cached": 0, "stored_in_loaded": 0, "stored": 0, "counter": None}
+    assert about("like_stored", **nothing).verdict == "unknown"
 
 
 def test_a_series_that_ends_early_shows_no_outage(make_like: Make) -> None:

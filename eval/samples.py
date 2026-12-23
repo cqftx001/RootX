@@ -1,19 +1,25 @@
 """Pairs each registered case with its recording and its ground truth."""
 
+import hashlib
 import json
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from typing import Any
 
 from eval.cases import CASES, Case
+from eval.facts import LATE, LIKE_GROUP, WORKER
 from lab.experiment import Params, truth_dir
-from lab.recorder import snapshot_dir
+from lab.recorder import SERIES_TOOL, snapshot_dir
 from rootcause.contracts.base import TimeWindow
 from rootcause.tools import snapshot
 from rootcause.tools.models import RangeArgs
 from rootcause.tools.snapshot import Snapshot
 
 JUDGED = ("fault", "normal")  # the verdicts the oracle has rules for
+
+
+class TooEarly(Exception):
+    """The recording cannot answer yet at the moment that was asked for."""
 
 
 @dataclass(frozen=True)
@@ -48,7 +54,10 @@ def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
     if not usable:
         return f"{len(runs)} runs, none usable: {', '.join(t['reason'] for t in runs)}" if runs else "not run"
     first = min(usable, key=lambda truth: truth["recording"]["as_of"])  # never the best one
-    return pair(case, first, snapshot.load(snapshot_dir() / first["incident_id"]))
+    try:
+        return pair(case, first, snapshot.load(snapshot_dir() / first["incident_id"]))
+    except TooEarly as error:
+        return str(error)
 
 
 def pair(case: Case, truth: dict[str, Any], recorded: Snapshot) -> Sample:
@@ -70,15 +79,16 @@ def earlier(recorded: Snapshot, as_of: datetime) -> Snapshot:
     if as_of > recorded.manifest.as_of:
         raise ValueError("the recording ends before this moment")
     readings = tuple(r for r in recorded.readings if max(r.observed_at, r.available_at) <= as_of)
-    ends: dict[tuple[str, str], datetime] = {}
-    for reading in readings:
-        if reading.tool == "prom_query_range" and reading.error is None:
-            args = RangeArgs.model_validate(reading.args)
-            series = args.metric, args.target
-            ends[series] = max(args.window.end, ends.get(series, args.window.end))
-    end = min(ends.values())
+    asked = [RangeArgs.model_validate(r.args) for r in readings if r.tool == SERIES_TOOL and r.error is None]
+    needed = ("service_up", WORKER), ("group_lag", LIKE_GROUP), ("group_members", LIKE_GROUP)
+    ends = [[a.window.end for a in asked if (a.metric, a.target) == series] for series in needed]
+    end = min((max(found) for found in ends if found), default=None)
+    if end is None or not all(ends) or end - recorded.incident.window.start < LATE:
+        raise TooEarly("the metrics of the incident were not recorded by then")
     window = TimeWindow(start=recorded.incident.window.start, end=end)
-    name = {"snapshot_id": f"{recorded.manifest.snapshot_id}@{as_of.isoformat()}"}
+    # It must not look different from any other: only the harmless waits are asked about early.
+    digest = hashlib.sha256(f"{recorded.manifest.snapshot_id} {as_of.isoformat()}".encode()).hexdigest()
+    name = {"snapshot_id": f"snap_{digest[:24]}"}
     return replace(
         recorded,
         manifest=recorded.manifest.model_copy(update=name | {"as_of": as_of}),

@@ -117,7 +117,7 @@ LIKE_HYPOTHESES = {
             needs=(("unstored", likes.unstored), ("waiting_too_long", likes.waiting_too_long)),
             distinguishes=(
                 ("waiting_explains_all", likes.waiting_explains_all),
-                ("writer_checked", likes.writer_checked),
+                ("queue_moves", likes.queue_moves),
             ),
             refuted_by=(
                 ("none_waiting", likes.none_waiting),
@@ -134,7 +134,7 @@ LIKE_HYPOTHESES = {
                 ("worker_stays_down", likes.worker_stays_down),
                 ("likes_queued", likes.likes_queued),
             ),
-            distinguishes=(),
+            distinguishes=(("none_waits_too", likes.none_waits_too),),
             refuted_by=(
                 ("writer_present", lambda case: _negated(likes.writer_gone(case))),
                 ("stored", lambda case: _negated(likes.unstored(case))),

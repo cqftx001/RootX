@@ -25,7 +25,9 @@ def ask_waiting(case: Casebook) -> None:
 
 
 def ask_group(case: Casebook) -> None:
-    case.ask("kafka_group_describe", group=GROUP)
+    """The metrics know the members, too, if Kafka itself does not answer."""
+    if case.ask("kafka_group_describe", group=GROUP).data is None:
+        case.ask("prom_query_range", **series_args("group_members", GROUP, case.incident.window))
 
 
 def ask_worker(case: Casebook) -> None:
@@ -60,6 +62,8 @@ def unstored(case: Casebook) -> Fact:
     if likes is None:
         return UNKNOWN
     if case.incident.subject.viewer_id is None:
+        if not likes.data.cached:  # nothing in Redis to compare with, perhaps because nothing is loaded
+            return UNKNOWN
         return Fact(likes.data.cached > likes.data.stored_in_loaded, _ids(likes))
     if likes.data.viewer_stored:
         return Fact(False, _ids(likes))
@@ -97,8 +101,8 @@ def waiting_too_long(case: Casebook) -> Fact:
 
 
 def waiting_explains_all(case: Casebook) -> Fact:
-    """The table does not say whose likes wait. If as many wait as are missing, the user's is one of them.
-    With fewer, it may be stuck elsewhere."""
+    """The table does not say whose likes wait. With fewer than are missing, the user's may be stuck
+    elsewhere."""
     likes, waiting = _likes(case), _waiting(case)
     if likes is None or waiting is None:
         return UNKNOWN
@@ -111,19 +115,18 @@ def _group(case: Casebook) -> Reading | None:
 
 
 def writer_gone(case: Casebook) -> Fact:
-    group = _group(case)
-    return Fact(group.data.members == 0, _ids(group)) if group else UNKNOWN
-
-
-def writer_checked(case: Casebook) -> Fact:
-    gone = writer_gone(case)
-    return Fact(None if gone.holds is None else True, gone.evidence_ids)
+    if group := _group(case):
+        return Fact(group.data.members == 0, _ids(group))
+    series, members = _lately(case, "group_members", GROUP)
+    return Fact(members[-1] == 0, _ids(series)) if series else UNKNOWN
 
 
 def likes_queued(case: Casebook) -> Fact:
     """Without any, the consumer is not what the like waits for."""
-    group = _group(case)
-    return Fact(sum(p.lag for p in group.data.partitions) > 0, _ids(group)) if group else UNKNOWN
+    if group := _group(case):
+        return Fact(sum(p.lag for p in group.data.partitions) > 0, _ids(group))
+    series, lag = _lately(case, "group_lag", GROUP)
+    return Fact(lag[-1] > 0, _ids(series)) if series else UNKNOWN
 
 
 def _lately(case: Casebook, metric: str, target: str) -> tuple[Reading | None, list[float]]:
@@ -154,6 +157,18 @@ def backlog_stays(case: Casebook) -> Fact:
     """Likes pass through the queue in milliseconds. If it never empties, something holds them up."""
     series, lag = _lately(case, "group_lag", GROUP)
     return Fact(all(lag), _ids(series)) if series else UNKNOWN
+
+
+def queue_moves(case: Casebook) -> Fact:
+    """Otherwise the like may just as well be stuck in the queue."""
+    stays = backlog_stays(case)
+    return Fact(True, stays.evidence_ids) if stays.holds is False else UNKNOWN
+
+
+def none_waits_too(case: Casebook) -> Fact:
+    """Otherwise the like may never have reached the queue."""
+    none = none_waiting(case)
+    return none if none.holds else UNKNOWN
 
 
 def recheck_at(case: Casebook) -> datetime:
