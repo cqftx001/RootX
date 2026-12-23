@@ -4,6 +4,7 @@ tools, never the case, the truth or the recording itself."""
 import time
 import uuid
 from collections.abc import Callable
+from copy import deepcopy
 from typing import Any
 
 from pydantic import JsonValue
@@ -26,9 +27,10 @@ class TracedToolbox(Toolbox):
         self.calls: list[Call] = []
 
     def call(self, tool: str, args: dict[str, JsonValue]) -> ToolResult[Any]:
+        call = Call(tool, deepcopy(args))  # the strategy may go on to change them
         result = super().call(tool, args)
         if not (result.error and result.error.code is ErrorCode.BUDGET_EXCEEDED):  # that one never ran
-            self.calls.append(Call(tool, args))
+            self.calls.append(call)
         return result
 
 

@@ -99,7 +99,9 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     violations = again.problems(cited(report))
     if report.incident_id != incident.incident_id:
         violations.append("wrong_incident")
-    if any(event.at > sample.snapshot.manifest.as_of for event in report.timeline):
+    told = [event.at for event in report.timeline]
+    told += [report.impact.window.end] if report.impact.window else []
+    if any(moment > sample.snapshot.manifest.as_of for moment in told):
         violations.append("future_event")
     if submission.elapsed_ms > LIMIT.wall_ms:
         violations.append("too_slow")
@@ -157,7 +159,7 @@ def _unmet(sample: Sample, report: RootCauseReport, again: "_Repeated") -> Itera
         if only_unrelated_changes(claim.type, again.facts(claim.evidence_ids)):
             yield f"unrelated_change_cited:{claim.type}"
     for kind, target in case.rule_out:
-        entries = [r for r in report.ruled_out if r.type == kind and r.target in (None, target)]
+        entries = [r for r in report.ruled_out if r.type == kind and r.target == target]
         ids = [i for entry in entries for i in entry.evidence_ids]
         if not REFUTES[kind, target](again.facts(ids)):
             yield f"not_ruled_out:{kind}"

@@ -3,14 +3,14 @@ the real ones are too large for the repository, ``python -m eval`` checks those.
 
 import ast
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 import pytest
 
-from eval import reference
+from eval import reference, samples
 from eval.cases import CASES, Case
 from eval.facts import FOLLOWER_PAGE, GROUP, NORMAL, RULES, TOPIC, WORKER
 from eval.oracle import Call, Submission, judge
@@ -174,8 +174,9 @@ def test_the_escalated_cases_expect_more_than_the_cause(make: Make) -> None:
     assert judge(peak, silent).unmet == ("not_ruled_out:traffic.surge",)
     good = solved(peak)
     [entry] = good.report.ruled_out
-    elsewhere = reference._with(good, ruled_out=[entry.model_dump() | {"target": "interaction.like"}])
-    assert judge(peak, elsewhere).unmet == ("not_ruled_out:traffic.surge",)
+    for target in ("interaction.like", None):
+        elsewhere = reference._with(good, ruled_out=[entry.model_dump() | {"target": target}])
+        assert judge(peak, elsewhere).unmet == ("not_ruled_out:traffic.surge",)
 
     blind = make("missing_index", hidden=("prometheus",), top_confidence="medium")
     assert list(reference.problems(blind)) == []
@@ -211,6 +212,10 @@ def test_a_missing_index_alone_confirms_nothing(make: Make) -> None:
     index = named(good, "mysql_table_indexes")
     assert judge(sample, with_claim(good, index)).failures == ("insufficient_evidence:mysql.missing_index",)
     assert judge(sample, with_claim(good, index, named(good, "mysql_explain"))).correct
+    slow = sorted((e for e in good.evidence if e.kind == "slow_query"), key=lambda e: e.window.start)
+    before, during = (e.evidence_id for e in slow)
+    assert judge(sample, with_claim(good, index, before, during)).correct
+    assert not judge(sample, with_claim(good, index, during)).correct  # slow, but was it ever faster?
 
 
 def test_the_plan_of_another_statement_does_not_count(make: Make) -> None:
@@ -384,6 +389,35 @@ def test_nothing_can_have_happened_after_the_cutoff(make: Make) -> None:
     event = {"at": at(CUTOFF + 1), "subject": WORKER, "description": "down"}
     told = reference._with(good, timeline=[event | {"evidence_ids": good.report.finding_evidence_ids}])
     assert judge(sample, told).violations == ("future_event",)
+    window = {"start": at(CUTOFF + 1), "end": at(CUTOFF + 9)}
+    told = reference._with(good, impact={"summary": "later", "window": window})
+    assert judge(sample, told).violations == ("future_event",)
+
+
+@pytest.mark.parametrize(("before", "during", "enough"), [(0, [0, 100, 0], True), (100, [0, 15, 30], False)])
+def test_the_backlog_is_measured_from_peak_to_peak(
+    make: Make, before: float, during: list[float], enough: bool
+) -> None:
+    lag = series("group_lag", GROUP, 0, 0)
+    values = [before] * 7 + [value for value in during for _ in range(2)]
+    samples = [s | {"value": value} for s, value in zip(lag.data["samples"], values, strict=True)]
+    readings = [r for r in scene("publish_surge") if r.args.get("metric") != "group_lag"]
+    changed = lag.model_copy(update={"data": lag.data | {"samples": samples}})
+    sample = make("publish_surge", [*readings, changed])
+    assert judge(sample, solved(sample)).correct is enough
+
+
+def test_arguments_may_be_reused_by_the_strategy(make: Make) -> None:
+    sample = make("worker_down")
+
+    def strategy(incident: Incident, box: Any) -> Any:
+        report = reference._worker_down(incident, box)
+        args = {"table": "user_follow"}
+        box.call("mysql_table_indexes", args)
+        args["table"] = "video_info"
+        return report
+
+    assert run(strategy, sample).calls[-1].args == {"table": "user_follow"}
 
 
 def test_giving_up_is_wrong_but_not_a_misdiagnosis(make: Make) -> None:
@@ -419,6 +453,26 @@ def test_a_verdict_without_rules_is_refused(make: Make) -> None:
     truth = {"recording": {"snapshot_id": snapshot_id}, "effective_causes": []}
     with pytest.raises(ValueError, match="no rules"):
         pair(sample.case, truth | {"expected_verdict_at_cutoff": "unknown"}, sample.snapshot)
+
+
+def test_an_unjudged_recording_does_not_hide_a_later_one(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
+    sample = make("worker_down")
+    monkeypatch.setattr(samples.snapshot, "load", lambda folder: sample.snapshot)
+    case = Case("T-1", "worker_down")
+
+    def truth(verdict: str, minute: int) -> dict[str, Any]:
+        recording = {
+            "usable": True,
+            "as_of": f"10:{minute}",
+            "snapshot_id": sample.snapshot.manifest.snapshot_id,
+        }
+        params = asdict(Params(record=True))
+        found = {"scenario": "worker_down", "params": params, "reason": verdict, "incident_id": "i"}
+        return found | {"recording": recording, "expected_verdict_at_cutoff": verdict, "effective_causes": []}
+
+    unclear, clear = truth("observing", 10), truth("fault", 20)
+    assert isinstance(samples._find(case, [unclear, clear]), Sample)
+    assert samples._find(case, [unclear]) == "1 runs, none usable: observing"
 
 
 def test_a_truth_of_another_recording_is_refused(make: Make) -> None:

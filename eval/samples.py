@@ -10,6 +10,8 @@ from lab.recorder import snapshot_dir
 from rootcause.tools import snapshot
 from rootcause.tools.snapshot import Snapshot
 
+JUDGED = ("fault", "normal")  # the verdicts the oracle has rules for
+
 
 @dataclass(frozen=True)
 class Truth:
@@ -33,7 +35,11 @@ def load() -> dict[str, Sample | str]:
 def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
     wanted = (case.scenario, asdict(Params(**case.params, record=True)))
     runs = [truth for truth in truths if (truth["scenario"], truth["params"]) == wanted]
-    usable = [truth for truth in runs if (truth["recording"] or {}).get("usable")]
+    usable = [
+        truth
+        for truth in runs
+        if (truth["recording"] or {}).get("usable") and truth["expected_verdict_at_cutoff"] in JUDGED
+    ]
     if not usable:
         return f"{len(runs)} runs, none usable: {', '.join(t['reason'] for t in runs)}" if runs else "not run"
     first = min(usable, key=lambda truth: truth["recording"]["as_of"])  # never the best one
@@ -43,7 +49,7 @@ def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
 def pair(case: Case, truth: dict[str, Any], recorded: Snapshot) -> Sample:
     if recorded.manifest.snapshot_id != truth["recording"]["snapshot_id"]:
         raise ValueError(f"{case.name}: the truth belongs to another recording")
-    if truth["expected_verdict_at_cutoff"] not in ("fault", "normal"):
+    if truth["expected_verdict_at_cutoff"] not in JUDGED:
         raise ValueError(f"{case.name}: the oracle has no rules for this verdict yet")
     causes = frozenset((cause["type"], cause["target"]) for cause in truth["effective_causes"])
     return Sample(case, recorded, Truth(truth["expected_verdict_at_cutoff"], causes))

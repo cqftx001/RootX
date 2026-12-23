@@ -70,7 +70,7 @@ class Facts:
             for row in f.data.digests
             if row.statement.startswith(FOLLOWER_PAGE) and row.executions
         ]
-        most = max(rows, key=lambda row: row.executions, default=None)
+        most = max(rows, key=lambda row: (row.executions, row.rows_examined), default=None)
         return most.rows_examined / most.executions if most else None
 
     def page_growth(self) -> float | None:
@@ -144,13 +144,16 @@ def _ends_at_zero(metric: str, target: str) -> Check:
 
 def _lag_grows(f: Facts) -> bool:
     """By five seconds of normal traffic at least, as the lab demands of a surge."""
-    lag, before = f.during("group_lag", GROUP), f.before("produce_rate", TOPIC)
-    return len(lag) > 1 and bool(before) and lag[-1] - lag[0] >= 5 * fmean(before)
+    lag, normal = f.during("group_lag", GROUP), f.before("produce_rate", TOPIC)
+    if not lag or not normal:
+        return False
+    # Without the time before, the start of the incident has to do.
+    return max(lag) - max(f.before("group_lag", GROUP) or lag[:1]) >= 5 * fmean(normal)
 
 
 def _consumes_less(f: Facts) -> bool:
     ratio = f.ratio("consume_rate", GROUP)
-    return ratio is not None and 0 < ratio < 0.9
+    return ratio is not None and 0 < ratio < 1
 
 
 def _mode_is_pull(f: Facts) -> bool:
