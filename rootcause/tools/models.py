@@ -118,6 +118,10 @@ class TableArgs(ContractModel):
 
 
 Metric = Literal["produce_rate", "consume_rate", "group_lag", "group_members", "service_up"]
+RATES = ("produce_rate", "consume_rate")
+RATE_SECONDS = 30  # each value is the average of that long
+SCRAPE_SECONDS = 5  # so old may the state be that a metric shows
+
 METRIC_TARGETS: dict[str, object] = {
     "produce_rate": INVENTORY.topics,
     "consume_rate": INVENTORY.consumer_groups,

@@ -115,10 +115,28 @@ class RuledOut(ContractModel):
 
 
 class TimelineEvent(ContractModel):
+    """``at`` is exact, unless a metric showed it. Then it is the first sample that did, and the event itself
+    lies between ``after`` and ``at``, or with ``open_start`` nobody knows how long before."""
+
+    kind: Literal["business", "anomaly", "change"]
     at: UtcDatetime
+    after: UtcDatetime | None = None
+    open_start: bool = False
     subject: Text
     description: Text
+    # Only of a change, to the first anomaly. "after" cannot be the cause, "before" is no proof of one.
+    relation: Literal["before", "after", "unclear"] | None = None
     evidence_ids: list[Text] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.after and (self.after >= self.at or self.open_start):
+            raise ValueError("after has to lie before at, and excludes an open start")
+        if self.kind != "anomaly" and (self.after or self.open_start):
+            raise ValueError("only an anomaly begins between two samples")
+        if self.relation and self.kind != "change":
+            raise ValueError("only a change has a relation to the first anomaly")
+        return self
 
 
 class Impact(ContractModel):
@@ -184,6 +202,8 @@ class RootCauseReport(ContractModel):
             raise ValueError("root causes are required for a fault and forbidden otherwise")
         if self.verdict != "unknown" and not self.finding_evidence_ids:
             raise ValueError(f"a {self.verdict} verdict needs evidence for its finding")
+        if [event.at for event in self.timeline] != sorted(event.at for event in self.timeline):
+            raise ValueError("the timeline is not in order")
         if self.verdict == "observing" and self.recheck_at is None:
             raise ValueError("an observing verdict needs recheck_at")
         if self.verdict == "unknown" and not (self.unknown_reason and self.unknowns):

@@ -8,7 +8,7 @@ Free text (``finding``, ``explanation``) is not judged.
 from collections.abc import Collection, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any
 
 from pydantic import JsonValue
@@ -122,6 +122,7 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     told += [report.impact.window.end] if report.impact.window else []
     if any(moment > sample.snapshot.manifest.as_of for moment in told):
         violations.append("future_event")
+    violations += _misdated(report, again)
     if submission.elapsed_ms > sample.case.budget.wall_ms:
         violations.append("too_slow")
 
@@ -154,6 +155,20 @@ def supported(sample: Sample, submission: Submission) -> set[str]:
     facts = _Repeated(sample, submission).facts(e.evidence_id for e in submission.evidence)
     path = PATHS[sample.snapshot.incident.symptom]
     return {kind for kind, rules in path.causes.items() if confirmed(rules, facts)}
+
+
+def _misdated(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
+    """Each event has to happen when the evidence it cites says so, and a change must not be told to come
+    before an anomaly that it followed. Whether the report found the true start is measured in ``onsets``."""
+    started = min((e.at for e in report.timeline if e.kind == "anomaly"), default=None)
+    for event in report.timeline:
+        if event.at not in again.moments(event.evidence_ids, event.kind):
+            yield f"unfounded_event:{event.kind}"
+        if event.relation and started is None:
+            yield "unfounded_relation"
+        early = started is not None and event.at < started
+        if started and event.relation == ("after" if early else "before"):
+            yield "wrong_order"
 
 
 def _rejects(entry: RuledOut, claimed: Collection[tuple[str, str]]) -> bool:
@@ -236,6 +251,19 @@ class _Repeated:
         """Gaps and evidence that could not be repeated show nothing."""
         found = [self._facts[i] for i in ids if i in self._facts]
         return Facts(found, self._incident, self._as_of, self._statements)
+
+    def moments(self, ids: Iterable[str], kind: str) -> set[datetime]:
+        """The times that these pieces of evidence can date an event of this kind to."""
+        found: set[datetime] = set()
+        for fact in (self._facts[i] for i in ids if i in self._facts):
+            if kind == "anomaly":
+                found |= {s.at for s in fact.data.samples} if fact.tool == "prom_query_range" else set()
+            elif kind == "change":
+                found |= {c.at for c in fact.data.changes} if fact.tool == "change_log" else set()
+            elif fact.tool not in ("prom_query_range", "change_log"):
+                states = fact.data.model_dump().values()
+                found |= {fact.observed_at, *(v for v in states if isinstance(v, datetime))}
+        return found
 
     def gaps(self, ids: Iterable[str]) -> set[str]:
         """The sources that these pieces of evidence report as unavailable."""

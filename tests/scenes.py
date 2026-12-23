@@ -107,6 +107,14 @@ def followed(since: float = FOLLOWED, unsent: int | None = 0) -> SnapshotReading
     return reading("check_follow_relation", WHO, 60, data)
 
 
+def changed(*seconds: float) -> SnapshotReading:
+    """Entries that explain nothing."""
+    entry = {"service": "streamhub-web", "kind": "deploy", "summary": "static files"}
+    return reading(
+        "change_log", {"minutes": 120}, 55, {"changes": [entry | {"at": at(s).isoformat()} for s in seconds]}
+    )
+
+
 def scene(scenario: str) -> list[SnapshotReading]:
     gone, down = scenario in ("missing_index", TWO), scenario in ("worker_down", TWO)
     lost = scenario == "pull_relation_gap"
@@ -155,6 +163,7 @@ def scene(scenario: str) -> list[SnapshotReading]:
         series("group_lag", GROUP, 0, 1 if late else 0),
         series("group_members", GROUP, 1, 0 if down else 1),
         series("service_up", WORKER, 1, 0 if down else 1),
+        changed(-600),
     ]
 
 
@@ -197,6 +206,7 @@ def like_scene(scenario: str) -> list[SnapshotReading]:
         series("service_up", WORKER, 1, 0 if down else 1),
         series("group_lag", LIKE_GROUP, 0, 1 if down else 0),
         series("group_members", LIKE_GROUP, 1, 0 if down else 1),
+        changed(-600),
     ]
 
 

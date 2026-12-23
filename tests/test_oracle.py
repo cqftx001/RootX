@@ -408,9 +408,9 @@ def test_a_consumer_that_stands_still_refutes_a_surge(make: Make) -> None:
 def test_nothing_can_have_happened_after_the_cutoff(make: Make) -> None:
     sample = make("worker_down")
     good = solved(sample)
-    event = {"at": at(CUTOFF + 1), "subject": WORKER, "description": "down"}
+    event = {"kind": "business", "at": at(CUTOFF + 1), "subject": WORKER, "description": "down"}
     told = reference._with(good, timeline=[event | {"evidence_ids": good.report.finding_evidence_ids}])
-    assert judge(sample, told).violations == ("future_event",)
+    assert judge(sample, told).violations == ("future_event", "unfounded_event:business")
     window = {"start": at(CUTOFF + 1), "end": at(CUTOFF + 9)}
     told = reference._with(good, impact={"summary": "later", "window": window})
     assert judge(sample, told).violations == ("future_event",)

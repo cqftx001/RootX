@@ -6,6 +6,7 @@ from typing import Any, Literal
 
 from rootcause.contracts.base import Budget
 from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
+from rootcause.diagnosis import timeline
 from rootcause.diagnosis.casebook import Casebook
 from rootcause.diagnosis.verify import hypotheses, verify
 from rootcause.tools.registry import TOOLS
@@ -62,7 +63,6 @@ def conclude(
         if verdict.status == "refuted"
     ]
     gaps = [f"数据源 {source} 不可用" for source in case.down]
-    common = _common(case, limit, reason, tokens, route) | {"ruled_out": rejected}
     still = [kind for kind, v in verdicts.items() if v.status != "refuted" and kind not in confirmed]
     facts = [
         f"{kind} 已通过核验（置信度 {verdicts[kind].confidence}），但没有被提名为根因，"
@@ -71,6 +71,12 @@ def conclude(
         else f"{kind} 待确认：{', '.join(verdicts[kind].unknown) or '证据不足'}"
         for kind in still
     ]
+    # The conclusion stands. What is asked from here on only shows how it came about.
+    without = lost(case)
+    timeline.gather(case)
+    if case.look("change_log", minutes=60) is None:
+        gaps.append("没有查到变更记录，不知道故障前后改过什么")
+    common = _common(case, limit, reason, tokens, route) | {"ruled_out": rejected}
     if not confirmed:
         unnamed = [kind for kind in still if verdicts[kind].status == "confirmed"]
         return RootCauseReport.model_validate(
@@ -81,9 +87,7 @@ def conclude(
                 if unnamed
                 else "现有证据不足以确认根因",
                 "finding_evidence_ids": list(
-                    dict.fromkeys(
-                        [*(i for kind in unnamed for i in verdicts[kind].evidence_ids), *lost(case)]
-                    )
+                    dict.fromkeys([*(i for kind in unnamed for i in verdicts[kind].evidence_ids), *without])
                 ),
                 "candidates": still,
                 "unknown_reason": reason.note if reason else "没有根因通过核验",
@@ -100,9 +104,7 @@ def conclude(
         }
         for kind in confirmed
     ]
-    ids = dict.fromkeys(i for kind in confirmed for i in verdicts[kind].evidence_ids) | dict.fromkeys(
-        lost(case)
-    )
+    ids = dict.fromkeys(i for kind in confirmed for i in verdicts[kind].evidence_ids) | dict.fromkeys(without)
     return RootCauseReport.model_validate(
         common
         | {
@@ -111,7 +113,7 @@ def conclude(
             "finding_evidence_ids": list(ids),
             "root_causes": claims,
             "candidates": still,
-            "unknowns": [*gaps, *facts, *notes],
+            "unknowns": [*gaps, *facts, *notes, *timeline.unexplained(case, confirmed)],
         }
     )
 
@@ -148,6 +150,7 @@ def _common(
         "escalation_reasons": [reason] if reason else [],
         "business_path": path,
         "impact": {"summary": impact},
+        "timeline": timeline.events(case),
         "cost": {
             "calls": limit.calls - left.calls,
             "heavy_calls": limit.heavy_calls - left.heavy_calls,

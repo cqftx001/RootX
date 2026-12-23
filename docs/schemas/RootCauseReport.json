@@ -389,11 +389,39 @@
     },
     "TimelineEvent": {
       "additionalProperties": false,
+      "description": "``at`` is exact, unless a metric showed it. Then it is the first sample that did, and the event itself\nlies between ``after`` and ``at``, or with ``open_start`` nobody knows how long before.",
       "properties": {
+        "kind": {
+          "enum": [
+            "business",
+            "anomaly",
+            "change"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
         "at": {
           "format": "date-time",
           "title": "At",
           "type": "string"
+        },
+        "after": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "After"
+        },
+        "open_start": {
+          "default": false,
+          "title": "Open Start",
+          "type": "boolean"
         },
         "subject": {
           "minLength": 1,
@@ -404,6 +432,23 @@
           "minLength": 1,
           "title": "Description",
           "type": "string"
+        },
+        "relation": {
+          "anyOf": [
+            {
+              "enum": [
+                "before",
+                "after",
+                "unclear"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Relation"
         },
         "evidence_ids": {
           "items": {
@@ -416,6 +461,7 @@
         }
       },
       "required": [
+        "kind",
         "at",
         "subject",
         "description",

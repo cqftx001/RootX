@@ -112,7 +112,8 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
         unknowns=[f"{source} is not available" for source in sample.case.hidden],
         timeline=[
             {
-                "at": incident.window.end,
+                "kind": "business",
+                "at": box.evidence[work.cite("group")[0]].observed_at,
                 "subject": GROUP,
                 "description": "reference",
                 "evidence_ids": work.cite("group", "consumed"),
