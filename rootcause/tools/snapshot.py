@@ -27,14 +27,16 @@ class Snapshot:
     readings: tuple[SnapshotReading, ...]
 
 
-def _identity(readings: str, incident: Incident, scope: Scope, as_of: datetime, commit: str) -> str:
-    """Covers everything an answer or a diagnosis depends on."""
+def _identity(manifest: SnapshotManifest, described: SnapshotIncident) -> str:
+    """Covers all three files except for the id itself."""
+    scope = {
+        name: sorted(v) if isinstance(v, list) else v
+        for name, v in described.scope.model_dump(mode="json").items()
+    }
     parts = (
-        readings,
-        as_of.isoformat(),
-        commit,
-        incident.model_dump(mode="json", exclude={"snapshot_id"}),
-        {name: sorted(v) if isinstance(v, list) else v for name, v in scope.model_dump(mode="json").items()},
+        manifest.model_dump(mode="json", exclude={"snapshot_id"}),
+        described.incident.model_dump(mode="json", exclude={"snapshot_id"}),
+        scope,
     )
     canonical = json.dumps(parts, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     return f"snap_{hashlib.sha256(canonical.encode()).hexdigest()[:24]}"
@@ -54,22 +56,21 @@ def save(
     if any(max(r.observed_at, r.available_at) > as_of for r in readings):
         raise SnapshotError("a reading is later than the cutoff")
     lines = "".join(reading.model_dump_json(exclude_defaults=True) + "\n" for reading in readings).encode()
-    digest = hashlib.sha256(lines).hexdigest()
-    snapshot_id = _identity(digest, incident, scope, as_of, streamhub_commit)
-    named = incident.model_copy(update={"snapshot_id": snapshot_id})
-    text = SnapshotIncident(incident=named, scope=scope).model_dump_json(indent=2).encode()
     manifest = SnapshotManifest(
-        snapshot_id=snapshot_id,
+        snapshot_id="unnamed",
         as_of=as_of,
         streamhub_commit=streamhub_commit,
-        readings_sha256=digest,
+        readings_sha256=hashlib.sha256(lines).hexdigest(),
         sampling=sampling,
     )
+    name = {"snapshot_id": _identity(manifest, SnapshotIncident(incident=incident, scope=scope))}
+    manifest = manifest.model_copy(update=name)
+    described = SnapshotIncident(incident=incident.model_copy(update=name), scope=scope)
     folder.mkdir(parents=True)  # an existing one is an error
     # The manifest comes last: without it, a half-written recording does not load.
     for name, content in (
         (READINGS, lines),
-        (INCIDENT, text),
+        (INCIDENT, described.model_dump_json(indent=2).encode()),
         (MANIFEST, manifest.model_dump_json(indent=2).encode()),
     ):
         (folder / name).write_bytes(content)
@@ -82,13 +83,9 @@ def load(folder: Path) -> Snapshot:
         manifest = SnapshotManifest.model_validate_json((folder / MANIFEST).read_bytes())
         described = SnapshotIncident.model_validate_json((folder / INCIDENT).read_bytes())
         lines = (folder / READINGS).read_bytes()
-        digest = hashlib.sha256(lines).hexdigest()
-        identity = _identity(
-            digest, described.incident, described.scope, manifest.as_of, manifest.streamhub_commit
-        )
-        if digest != manifest.readings_sha256:
+        if hashlib.sha256(lines).hexdigest() != manifest.readings_sha256:
             raise SnapshotError(f"{READINGS} was changed")
-        if not identity == manifest.snapshot_id == described.incident.snapshot_id:
+        if not _identity(manifest, described) == manifest.snapshot_id == described.incident.snapshot_id:
             raise SnapshotError(f"{INCIDENT} or {MANIFEST} was changed")
         readings = tuple(SnapshotReading.model_validate_json(line) for line in lines.splitlines())
     except OSError as error:

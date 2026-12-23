@@ -4,7 +4,7 @@ There is no way from here to a live source: a question the recording cannot answ
 """
 
 from collections.abc import Collection, Iterable
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from rootcause.contracts.base import ErrorCode, TimeWindow
@@ -15,13 +15,6 @@ from rootcause.tools.errors import ToolFailure
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.snapshot import Snapshot
 from rootcause.tools.toolbox import Observation
-
-SERIES_GRID = 5  # seconds; metrics are recorded at multiples of this, which is also the scrape interval
-
-
-def on_grid(at: datetime) -> datetime:
-    """The recorded instant that was current at this time: the last one, never the nearest."""
-    return datetime.fromtimestamp(at.timestamp() // SERIES_GRID * SERIES_GRID, UTC)
 
 
 def _later(reading: SnapshotReading) -> tuple[datetime, datetime]:
@@ -100,45 +93,46 @@ class ReplayBackend:
             rows = between(m.DigestList.model_validate(start.data), after)
             known = sorted((r for r in rows.values() if r is not None), key=lambda r: -r.total_ms)
             unknown = [digest for digest, row in rows.items() if row is None]
-            data = m.DigestList(digests=known[: args.limit], unknown=unknown)
+            covers = TimeWindow(start=start.observed_at, end=end.observed_at)
+            data = m.DigestList(digests=known[: args.limit], unknown=unknown, covers=covers)
         return Observation(data, end.observed_at, end.available_at, end.complete)
 
     def _changes(self, args: m.ChangeLogArgs) -> Observation:
         latest = self._latest("change_log", self._readings.get("change_log", []), self._as_of)
-        since = self._as_of - timedelta(minutes=args.minutes)
+        # Counted from the reading, not from the cutoff: what was logged in between is not known.
+        since = latest.observed_at - timedelta(minutes=args.minutes)
         recorded = m.ChangeLog.model_validate(latest.data)
-        data = m.ChangeLog(changes=[c for c in recorded.changes if since <= c.at <= self._as_of])
+        data = m.ChangeLog(changes=[c for c in recorded.changes if since <= c.at])
         return Observation(data, latest.observed_at, latest.available_at, latest.complete)
 
     def _series(self, args: m.RangeArgs) -> Observation:
-        """A recorded reading covers a stretch of the grid. Inside it, a missing sample is a gap that the
-        source had; outside, nobody asked, and that is not the same."""
-        asked: dict[datetime, SnapshotReading] = {}
+        """Three kinds of missing: the source had no sample, the source did not answer, nobody asked."""
+        answered: dict[datetime, SnapshotReading] = {}
+        failed: dict[datetime, SnapshotReading] = {}
         values: dict[datetime, float] = {}
         for reading in sorted(self._readings.get("prom_query_range", []), key=_later):
             query = m.RangeArgs.model_validate(reading.args)
-            answered = reading.error is None or reading.no_data
-            if (query.metric, query.target) != (args.metric, args.target) or not answered:
+            if (query.metric, query.target) != (args.metric, args.target):
                 continue
-            instant = on_grid(query.window.start)
-            while instant <= query.window.end:
-                asked[instant] = reading
+            if reading.error is not None and not reading.no_data:
+                failed |= dict.fromkeys(query.instants, reading)
+                continue
+            for instant in query.instants:
+                answered[instant] = reading
                 values.pop(instant, None)
-                instant += timedelta(seconds=SERIES_GRID)
             if reading.error is None:
-                samples = m.Series.model_validate(reading.data).samples
-                values |= {on_grid(sample.at): sample.value for sample in samples}
+                values |= {s.at: s.value for s in m.Series.model_validate(reading.data).samples}
 
-        steps = int((args.window.end - args.window.start).total_seconds() // args.step_seconds)
-        wanted = [
-            on_grid(args.window.start + timedelta(seconds=args.step_seconds * i)) for i in range(steps + 1)
-        ]
+        wanted = args.instants
         samples = [m.Sample(at=instant, value=values[instant]) for instant in wanted if instant in values]
         if not samples:
-            if all(instant in asked for instant in wanted):
+            unanswered = [instant for instant in wanted if instant not in answered]
+            if not unanswered:
                 message = "prometheus has no samples in this window"
                 raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, message, no_data=True)
+            if error := next((failed[i] for i in unanswered if i in failed), None):
+                raise ToolFailure(error.error, error.message)
             raise ToolFailure(ErrorCode.NOT_IN_SNAPSHOT, "this window was not recorded")
         data = m.Series(metric=args.metric, target=args.target, samples=samples)
-        available_at = max(asked[sample.at].available_at for sample in samples)
+        available_at = max(answered[sample.at].available_at for sample in samples)
         return Observation(data, samples[-1].at, available_at, complete=len(samples) == len(wanted))

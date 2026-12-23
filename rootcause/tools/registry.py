@@ -110,7 +110,9 @@ def _changes(a: m.ChangeLogArgs, d: m.ChangeLog) -> Finding:
         f"change_{number}": f"{change.at.isoformat()} {change.service} {change.kind}: {change.summary}"
         for number, change in enumerate(d.changes, start=1)
     }
-    return Finding("change_log", f"{len(d.changes)} changes in the last {a.minutes} minutes", values)
+    return Finding(
+        "change_log", f"{len(d.changes)} changes in the {a.minutes} minutes before this reading", values
+    )
 
 
 def _explain(a: m.ExplainArgs, d: m.ExplainPlan) -> Finding:

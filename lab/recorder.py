@@ -22,9 +22,9 @@ from rootcause.contracts.snapshot import SamplingCost, SnapshotReading
 from rootcause.resources import INVENTORY
 from rootcause.tools import snapshot
 from rootcause.tools.errors import ToolFailure
-from rootcause.tools.models import METRIC_TARGETS, DigestList
+from rootcause.tools.models import METRIC_GRID, METRIC_TARGETS, DigestList
 from rootcause.tools.registry import TOOLS
-from rootcause.tools.replay import SERIES_GRID, ReplayBackend, on_grid
+from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Backend
 
 TICK = 5  # seconds
@@ -35,6 +35,8 @@ MAX_WATCHED = 3
 WORKERS = 4  # few enough not to be a load of their own
 TIMEOUT = 5.0
 
+GROUP, TOPIC = "streamhub-feed-fanout", "video.published"
+
 type Call = tuple[str, dict[str, Any]]
 
 
@@ -44,6 +46,10 @@ def snapshot_dir() -> Path:
 
 def moment(at: float) -> datetime:
     return datetime.fromtimestamp(at, UTC)
+
+
+def on_grid(at: datetime) -> datetime:
+    return datetime.fromtimestamp(at.timestamp() // METRIC_GRID * METRIC_GRID, UTC)
 
 
 def questions(subject: Subject) -> list[Call]:
@@ -157,11 +163,11 @@ class Recorder:
         if until < start:
             return
         # A window has two ends, so a single new instant is asked for together with the one before it.
-        window = {"start": min(start, until - timedelta(seconds=SERIES_GRID)), "end": until}
-        args = {"metric": metric, "target": target, "window": window, "step_seconds": SERIES_GRID}
+        window = {"start": min(start, until - timedelta(seconds=METRIC_GRID)), "end": until}
+        args = {"metric": metric, "target": target, "window": window, "step_seconds": METRIC_GRID}
         reading = self._read("prom_query_range", args)
         if reading.error is None or reading.no_data:
-            self._series_from[metric, target] = until + timedelta(seconds=SERIES_GRID)
+            self._series_from[metric, target] = until + timedelta(seconds=METRIC_GRID)
 
     def cut(self, complaint: Subject | None = None) -> tuple[Subject, datetime, datetime]:
         """Reads everything once more and ends the recording. Returns the object of the complaint, the end of
@@ -236,13 +242,57 @@ class Recorder:
         )
 
 
+# ---- is the recording of any use? ----
+
+
+def series_calls(window: TimeWindow, series: Sequence[tuple[str, str]] = SERIES) -> list[Call]:
+    span = window.model_dump(mode="json")
+    return [
+        (
+            "prom_query_range",
+            {"metric": metric, "target": target, "window": span, "step_seconds": METRIC_GRID},
+        )
+        for metric, target in series
+    ]
+
+
+def gaps(recorded: snapshot.Snapshot) -> list[str]:
+    """What the diagnosis of any of the scenarios needs and this recording cannot answer.
+
+    Without this, a recording of a dead data source would pass, since every question was asked."""
+    needed = [
+        ("produce_rate", TOPIC),
+        ("consume_rate", GROUP),
+        ("group_lag", GROUP),
+        ("group_members", GROUP),
+    ]
+    needed += [("service_up", service) for service in sorted(INVENTORY.services)]
+    calls = [
+        *questions(recorded.incident.subject),
+        ("kafka_group_describe", {"group": GROUP}),
+        ("mysql_table_indexes", {"table": "user_follow"}),
+        ("change_log", {}),
+    ]
+    for window in (recorded.incident.baseline, recorded.incident.window):
+        calls.append(("mysql_top_digests", {"limit": 20, "window": window.model_dump(mode="json")}))
+        calls += series_calls(window, needed)
+    replay = ReplayBackend(recorded)
+    failed = [(call, answer) for call in calls if "error" in (answer := _answer(replay, call))]
+    return [f"{tool} {args.get('metric', '')}: {answer['error']}" for (tool, args), answer in failed]
+
+
 # ---- live against replay ----
 
 
 def _answer(backend: Backend, call: Call) -> dict[str, Any]:
     tool, args = call
     try:
-        return backend.run(tool, TOOLS[tool].args.model_validate(args), TIMEOUT).data.model_dump(mode="json")
+        seen = backend.run(tool, TOOLS[tool].args.model_validate(args), TIMEOUT)
+        return {
+            "complete": seen.complete,
+            "observed_at": seen.observed_at,
+            **seen.data.model_dump(mode="json"),
+        }
     except ToolFailure as failure:
         return {"error": failure.code.value}
 
@@ -257,18 +307,18 @@ def compare(recorded: snapshot.Snapshot, live: Backend) -> list[dict[str, Any]]:
         if r.tool != "prom_query_range"
     ]
     for window in (recorded.incident.window, recorded.incident.baseline):
-        start = on_grid(window.start) + timedelta(seconds=SERIES_GRID)
-        for metric, target in SERIES:
-            span = {"start": start, "end": on_grid(window.end)}
-            args = {"metric": metric, "target": target, "window": span, "step_seconds": SERIES_GRID}
-            calls.append(("prom_query_range", args))
+        calls += series_calls(window)
     with ThreadPoolExecutor(WORKERS) as pool:
         answers = list(pool.map(lambda call: _answer(live, call), calls))
     result = []
     for (tool, args), now_live in zip(calls, answers, strict=True):
         then = _answer(replay, (tool, args))
-        shown = {k: str(v) for k, v in args.items() if k != "window"}
-        errors = {"live": now_live.get("error"), "replay": then.get("error")}
-        fields = sorted(k for k in then.keys() & now_live.keys() if then[k] != now_live[k])
-        result.append({"tool": tool, "args": shown, "errors": errors, "differs_in": fields})
+        sides = {"live": now_live, "replay": then}
+        about = {
+            name: {side: str(a[name]) if name in a else None for side, a in sides.items()}
+            for name in ("error", "observed_at", "complete")
+        }
+        # The times differ by design. That a side is incomplete is a difference like any other.
+        fields = sorted(k for k in then.keys() & now_live.keys() - {"observed_at"} if then[k] != now_live[k])
+        result.append({"tool": tool, "args": args, **about, "differs_in": fields})
     return result

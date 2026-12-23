@@ -676,3 +676,21 @@ def test_the_agent_has_no_path_to_the_truth() -> None:
     root = Path(experiment.__file__).parents[1] / "rootcause"
     for file in root.rglob("*.py"):
         assert "truth" not in file.read_text(encoding="utf-8").replace("ground truth", ""), file
+
+
+def test_a_recording_is_only_a_sample_if_the_complaint_fits_the_label(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(experiment, "STATE", tmp_path)
+
+    def usable(validity: str, unseen: bool | None, scenario: str = "missing_index") -> bool:
+        run = experiment.Run(scenario, Params(), nothing)
+        run.recording = {} if unseen is None else {"unseen_at_cutoff": unseen}
+        run.recording["snapshot_id"] = "s"
+        return run._write(validity, "")["recording"]["usable"]
+
+    assert usable("effective", True) and not usable("effective", False)  # the video had arrived by then
+    assert usable("control", False, "no_fault") and not usable("control", True, "no_fault")
+    assert usable("control", None, "pull_author")  # checked one by one instead
+    assert not usable("environment_failure", True) and not usable("no_impact", False)
+    assert experiment.Run("no_fault", Params(), nothing)._write("control", "")["recording"] is None

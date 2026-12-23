@@ -97,8 +97,7 @@ class LiveBackend:
         complete = True
         if isinstance(data, m.Series):
             observed_at = data.samples[-1].at
-            steps = (args.window.end - args.window.start).total_seconds() // args.step_seconds
-            complete = len(data.samples) > steps
+            complete = len(data.samples) == len(args.instants)
         elif isinstance(data, m.ChangeLog):
             complete = len(data.changes) < _MAX_CHANGES
         available_at = max(observed_at, datetime.now(UTC))
@@ -349,8 +348,8 @@ class _Call:
             raise ToolFailure(ErrorCode.QUERY_REJECTED, "the window ends in the future")
         params = {
             "query": promql(args.metric, args.target),
-            "start": args.window.start.timestamp(),
-            "end": args.window.end.timestamp(),
+            "start": args.instants[0].timestamp(),
+            "end": args.instants[-1].timestamp(),
             "step": args.step_seconds,
         }
         url = f"{self._settings.prometheus_url}/api/v1/query_range"

@@ -1,5 +1,6 @@
 """Arguments and results of the atomic tools for the following feed (B1)."""
 
+from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, Self
 
 from pydantic import AfterValidator, Field, StringConstraints, model_validator
@@ -9,6 +10,9 @@ from rootcause.contracts.base import ContractModel, EntityId, Text, TimeWindow, 
 from rootcause.resources import INVENTORY
 
 UNKNOWN_TARGET = "unknown_target"
+METRIC_GRID = (
+    5  # seconds, also the scrape interval. Metrics are read at multiples of this, live and replayed.
+)
 
 
 def _registered(names: object, label: str) -> AfterValidator:
@@ -91,13 +95,22 @@ class RangeArgs(ContractModel):
     metric: Metric
     target: str
     window: TimeWindow
-    step_seconds: int = Field(default=15, ge=5, le=300)
+    step_seconds: int = Field(default=15, ge=METRIC_GRID, le=300, multiple_of=METRIC_GRID)
 
     @model_validator(mode="after")
     def _check(self) -> Self:
         if self.target not in METRIC_TARGETS[self.metric]:  # type: ignore[operator]
             raise PydanticCustomError(UNKNOWN_TARGET, "metric target is not in the resource list")
+        if not self.instants:
+            raise ValueError(f"the window holds no multiple of {METRIC_GRID} seconds")
         return self
+
+    @property
+    def instants(self) -> list[datetime]:
+        """When the metric is read. Fixed instants, so that a recording can hold exactly the same ones."""
+        first = datetime.fromtimestamp(-(-self.window.start.timestamp() // METRIC_GRID) * METRIC_GRID, UTC)
+        count = (self.window.end - first) // timedelta(seconds=self.step_seconds) + 1
+        return [first + timedelta(seconds=self.step_seconds * i) for i in range(count)]
 
 
 # ---- results ----
@@ -184,8 +197,9 @@ class DigestStat(ContractModel):
 
 class DigestList(ContractModel):
     digests: list[DigestStat]
-    # Only with a window: seen at its end, but what they did inside it cannot be told, see ``digests``.
+    # Only with a window: listed at one of its ends, but what they did inside cannot be told, see ``digests``.
     unknown: list[DigestId] = []
+    covers: TimeWindow | None = None  # between the two readings used, which is not exactly the window
 
 
 class TableAccess(ContractModel):

@@ -49,7 +49,7 @@ class SnapshotIncident(ContractModel):
 
 class SnapshotManifest(ContractModel):
     format_version: Literal["1"] = "1"
-    snapshot_id: Text  # derived from the readings, the incident and the cutoff, so it changes with them
+    snapshot_id: Text  # derived from everything else in the recording, so it changes with it
     as_of: UtcDatetime  # the diagnosis cutoff: nothing later is in here
     streamhub_commit: Text
     readings_sha256: Text

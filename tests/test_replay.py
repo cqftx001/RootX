@@ -12,13 +12,13 @@ import pytest
 from lab import recorder as rec
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
 from rootcause.contracts.incident import Incident, Scope, Subject
-from rootcause.contracts.snapshot import SnapshotReading
+from rootcause.contracts.snapshot import SamplingCost, SnapshotReading
 from rootcause.tools import models as m
 from rootcause.tools import snapshot as store
 from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.errors import ToolFailure
 from rootcause.tools.registry import TOOLS
-from rootcause.tools.replay import ReplayBackend, on_grid
+from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.snapshot import Snapshot, SnapshotError
 from rootcause.tools.toolbox import Observation, Toolbox
 
@@ -91,7 +91,7 @@ def record(tmp_path: Path) -> Record:
             readings=readings,
             as_of=at(cutoff),
             streamhub_commit="c",
-            sampling={},
+            sampling={"t": SamplingCost(period_seconds=5, readings=3, failed=2, total_ms=9, max_ms=4)},
         )
 
     return write
@@ -165,8 +165,10 @@ def test_the_cutoff_only_moves_back(record: Record) -> None:
 
 def test_a_window_is_cut_from_the_recorded_grid(record: Record) -> None:
     replay = ReplayBackend(record(series(0, 10, {0: 0, 5: 1, 10: 2}), series(15, 25, {15: 3, 20: 4, 25: 5})))
-    seen = ask(replay, *lag(3, 23, 10))
+    seen = ask(replay, *lag(-3, 23, 10))
     assert [(s.at, s.value) for s in seen.data.samples] == [(at(0), 0), (at(10), 2), (at(20), 4)]
+    inside = ask(replay, *lag(3, 13)).data.samples
+    assert [s.at for s in inside] == [at(5), at(10)]  # nothing from before the window
     assert seen.complete and seen.available_at == at(27)
 
 
@@ -191,7 +193,7 @@ def test_a_failed_metric_request_can_be_made_up_for(record: Record) -> None:
     failed = series(0, 10, None, error=ErrorCode.TIMEOUT, message="prometheus timed out")
     snapshot = record(failed, series(0, 15, {0: 1, 5: 2, 10: 3, 15: 4}))
     assert ask(ReplayBackend(snapshot), *lag(0, 15)).complete
-    assert refused(ReplayBackend(snapshot, as_of=at(13)), *lag(0, 10)).code is ErrorCode.NOT_IN_SNAPSHOT
+    assert refused(ReplayBackend(snapshot, as_of=at(13)), *lag(0, 10)).code is ErrorCode.TIMEOUT
 
 
 # ---- statement statistics ----
@@ -224,6 +226,10 @@ def test_statement_statistics_of_a_window_know_about_resets(record: Record) -> N
     window = ask(replay, "mysql_top_digests", {"window": span(30, 60)}).data
     assert [(r.digest_id, r.executions, r.total_ms) for r in window.digests] == [(b, 20, 40)]
     assert window.unknown == [a, c]  # a was reset, c is new: neither is 0
+    assert (window.covers.start, window.covers.end) == (at(29), at(58))  # and that is what the evidence says
+    box = toolbox(replay)
+    box.call("mysql_top_digests", {"window": span(30, 60)})
+    assert [e.window for e in box.evidence.values()] == [window.covers]
     total = ask(replay, "mysql_top_digests", {"limit": 1}).data
     assert [r.executions for r in total.digests] == [3]
     assert (
@@ -236,7 +242,9 @@ def test_statement_statistics_of_a_window_know_about_resets(record: Record) -> N
 def test_changes_are_cut_at_both_ends(record: Record) -> None:
     changes = [{"at": at(t).isoformat(), "service": "s", "kind": "k", "summary": str(t)} for t in (50, -1000)]
     replay = ReplayBackend(record(reading("change_log", {"minutes": 120}, 55, {"changes": changes})))
-    assert [c.summary for c in ask(replay, "change_log", {"minutes": 5}).data.changes] == ["50"]
+    seen = ask(replay, "change_log", {"minutes": 5})
+    assert [c.summary for c in seen.data.changes] == ["50"]
+    assert seen.observed_at == at(55)  # nothing is said about the ten seconds before the cutoff
     assert len(ask(replay, "change_log", {}).data.changes) == 2
 
 
@@ -314,10 +322,16 @@ def test_a_recording_is_written_once_and_checked(record: Record, tmp_path: Path)
     assert snapshot.incident.snapshot_id == snapshot.manifest.snapshot_id
     with pytest.raises(FileExistsError):
         record(members(60, 2))
-    for name in (store.READINGS, store.INCIDENT, store.MANIFEST):
+    for name, old, new in (
+        (store.READINGS, b"2026", b"2025"),
+        (store.INCIDENT, b"2026", b"2025"),
+        (store.MANIFEST, b"2026", b"2025"),
+        (store.MANIFEST, b'"failed": 2', b'"failed": 0'),
+    ):
         original = (folder / name).read_bytes()
+        assert old in original
         (folder / name).chmod(0o644)
-        (folder / name).write_bytes(original.replace(b"2026", b"2025"))
+        (folder / name).write_bytes(original.replace(old, new))
         with pytest.raises(SnapshotError, match="was changed"):
             store.load(folder)
         (folder / name).write_bytes(original)
@@ -376,7 +390,7 @@ def test_a_recording_answers_like_the_live_system(monkeypatch: pytest.MonkeyPatc
     monkeypatch.setattr(rec, "SETTLED", 0)
     live, late = FakeLive(), Subject(viewer_id="7", author_id="8", video_id="9")
     live.fail_series = 3
-    started = on_grid(datetime.now(UTC))
+    started = rec.on_grid(datetime.now(UTC))
     with rec.Recorder(live, lambda: [late]) as recorder:
         while len(recorder.readings) < 150:
             assert recorder.broken is None
@@ -413,6 +427,14 @@ def test_the_complaint_is_about_something_that_was_watched() -> None:
     candidates.clear()
     recorder._choose()
     assert recorder.watched == []
+
+
+def test_a_recording_of_a_dead_source_is_noticed(record: Record) -> None:
+    """Every question was asked, and prometheus had nothing: no reason to call that a scene."""
+    empty = series(0, 60, None, error=ErrorCode.SOURCE_UNAVAILABLE, message="no samples", no_data=True)
+    missing = rec.gaps(record(empty, members(60, 1)))
+    assert "prom_query_range group_lag: E_SOURCE_UNAVAILABLE" in missing
+    assert not any(gap.startswith("kafka_group_describe") for gap in missing)
 
 
 def test_a_broken_recorder_does_not_end_as_a_recording() -> None:

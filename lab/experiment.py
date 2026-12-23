@@ -23,7 +23,7 @@ from lab.clock import now
 from lab.config import AGENT_ENV, STATE
 from lab.faults import Fault, MissingIndex, NotConfirmed, PublishSurge, WorkerDown, wait_for_members
 from lab.probe import Probe
-from lab.recorder import RATE_LOOKBACK, Recorder, compare, moment
+from lab.recorder import RATE_LOOKBACK, Recorder, compare, gaps, moment
 from lab.stages import HEALTHY_SECONDS, LATE_SECONDS, Stage, judge, summarize, undecided
 from lab.traffic import Publication, Read, Traffic
 from rootcause.config import ReadOnlySettings
@@ -394,6 +394,8 @@ class Run:
             window=TimeWindow(start=moment(symptom.start), end=end),
             as_of=as_of,
         )
+        if missing := gaps(recorded):
+            raise EnvironmentFailure(f"the recording lacks {'; '.join(missing)}")
         compared = compare(recorded, LiveBackend(agent_settings()))
         write_json(self.folder / "live_check.json", compared)
         self.recording = {
@@ -403,8 +405,8 @@ class Run:
             "live_check": {
                 "asked": len(compared),
                 "different_values": sum(bool(c["differs_in"]) for c in compared),
-                "only_live": sum(bool(c["errors"]["replay"]) > bool(c["errors"]["live"]) for c in compared),
-                "only_replay": sum(bool(c["errors"]["live"]) > bool(c["errors"]["replay"]) for c in compared),
+                "only_live": sum(bool(c["error"]["replay"]) > bool(c["error"]["live"]) for c in compared),
+                "only_replay": sum(bool(c["error"]["live"]) > bool(c["error"]["replay"]) for c in compared),
             },
         }
         return as_of.timestamp()
@@ -518,6 +520,10 @@ class Run:
         verdict = {"effective": "fault", "control": "normal", "indistinguishable": "unknown"}.get(validity)
         if self.scenario == "publish_surge" and validity == "no_impact":
             verdict = "observing"
+        # The complaint has to fit the label: late if there is an impact, delivered if there is none.
+        unseen = (self.recording or {}).get("unseen_at_cutoff")
+        fits = unseen is None or unseen == (validity in ("effective", "indistinguishable"))
+        usable = bool(self.recording) and verdict is not None and fits
         window = next((stage for stage in self.stages if stage.name == "symptom"), None)
         truth = self._record() | {
             "streamhub_commit": INVENTORY.commit,
@@ -531,7 +537,7 @@ class Run:
             "expected_first_alert": "following_feed_delivery_delay" if effective else None,
             "affected": self.late,  # the tracked ones; others were late, too
             "evidence": EVIDENCE.get(self.scenario),
-            "recording": self.recording,  # null: nothing was recorded
+            "recording": self.recording and self.recording | {"usable": usable},  # null: nothing recorded
             "symptom_window": [iso(window.start), iso(window.end)] if window else None,
             "change_log": self.changes,
             "injection_confirmed": self.injected,
@@ -558,10 +564,10 @@ def subject(publication: Publication) -> Subject:
 
 
 def candidates(traffic: Traffic) -> list[Publication]:
-    """What a fan could ask about, latest last: publications that are overdue, or without any, older ones."""
+    """What a fan could ask about, latest last: publications that are overdue, or without any, recent ones."""
     due = now() - LATE_SECONDS
     old = [p for p in list(traffic.publications) if p.tracked and p.accepted_at and p.at <= due]
-    return [p for p in old if p.seen_at is None] or old
+    return [p for p in old if p.seen_at is None] or old[-3:]
 
 
 def check_generator(traffic: Traffic) -> None:

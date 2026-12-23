@@ -162,7 +162,7 @@ class Toolbox:
             source_id=spec.source,
             kind=spec.kind,
             subject=finding.subject,
-            window=getattr(args, "window", None) or self._window,
+            window=getattr(observation.data, "covers", None) or getattr(args, "window", None) or self._window,
             summary=finding.summary,
             values=finding.values,
             anomalous=finding.anomalous,
