@@ -5,6 +5,7 @@ fault. It ends at the cutoff, while the fault is still in place. The recovery an
 in here.
 """
 
+import json
 import threading
 import time
 from collections import Counter
@@ -17,7 +18,7 @@ from typing import Any, Self
 from lab.clock import now
 from lab.config import STATE
 from lab.probe import GROUP, TOPIC
-from rootcause.contracts.base import TimeWindow
+from rootcause.contracts.base import ErrorCode, TimeWindow
 from rootcause.contracts.incident import Incident, ObservationContext, Scope, Subject
 from rootcause.contracts.snapshot import SamplingCost, SnapshotReading
 from rootcause.resources import INVENTORY
@@ -36,6 +37,8 @@ MAX_WATCHED = 3
 WORKERS = 4  # few enough not to be a load of their own
 TIMEOUT = 5.0
 
+SERIES_TOOL = "prom_query_range"  # asked again after a failure, and checked by its answers
+UNREACHABLE = (ErrorCode.SOURCE_UNAVAILABLE, ErrorCode.TIMEOUT)
 FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
 
 type Call = tuple[str, dict[str, Any]]
@@ -283,6 +286,18 @@ def gaps(recorded: snapshot.Snapshot, fan_out: bool = True) -> list[str]:
     replay = ReplayBackend(recorded)
     failed = [(call, answer) for call in calls if "error" in (answer := _answer(replay, call))]
     missing = [f"{tool} {args.get('metric', '')}: {answer['error']}" for (tool, args), answer in failed]
+    # A source that could not be reached at the cutoff was the lab's own trouble, not part of the incident.
+    # Left in, it would tell the scenarios apart. Sources are only hidden on purpose, by the replay.
+    last = {(r.tool, json.dumps(r.args, sort_keys=True)): r for r in recorded.readings}
+    lost = {
+        r.tool
+        for r in last.values()
+        if r.error in UNREACHABLE
+        and not r.no_data
+        and r.tool != SERIES_TOOL
+        and recorded.manifest.as_of - r.observed_at <= timedelta(seconds=TOOLS[r.tool].ttl_seconds)
+    }
+    missing += [f"{tool}: the source was unreachable at the cutoff" for tool in sorted(lost)]
     if fan_out:
         spans = [w.model_dump(mode="json") for w in (recorded.incident.baseline, recorded.incident.window)]
         before, during = (_answer(replay, ("mysql_top_digests", {"limit": 20, "window": w})) for w in spans)

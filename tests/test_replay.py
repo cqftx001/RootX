@@ -492,6 +492,16 @@ def test_a_follower_query_without_a_history_is_noticed(record: Record) -> None:
     assert "mysql_explain: no plan of the follower query from the window" in missing
 
 
+def test_a_source_that_was_unreachable_at_the_cutoff_is_noticed(record: Record) -> None:
+    def lost(second: float) -> SnapshotReading:
+        call = ("get_video_state", {"video_id": "4"})
+        return reading(*call, second, error=ErrorCode.SOURCE_UNAVAILABLE, message="mysql is unavailable")
+
+    said = "get_video_state: the source was unreachable at the cutoff"
+    assert said in rec.gaps(record(members(60, 1), lost(59)))
+    assert said not in rec.gaps(record(members(60, 1), lost(1)))  # stale by then: nobody asks any more
+
+
 def test_a_broken_recorder_does_not_end_as_a_recording() -> None:
     def fail() -> list[Subject]:
         raise KeyError("no traffic")

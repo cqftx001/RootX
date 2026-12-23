@@ -1,5 +1,6 @@
 """How an experiment is judged, undone and counted. No Docker needed."""
 
+import errno
 import json
 import os
 import signal
@@ -13,6 +14,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, ClassVar
 
+import pymysql
 import pytest
 from confluent_kafka import KafkaError, TopicPartition
 
@@ -737,3 +739,20 @@ def test_a_failed_recording_does_not_cut_the_recovery_short(
     assert truth["validity"] == "environment_failure" and "lacks everything" in truth["reason"]
     assert truth["recording"] is None and truth["recovery_confirmed"]
     assert not experiment.active_file().exists() and not experiment.quarantine_file().exists()
+
+
+def test_a_lack_of_free_ports_is_waited_out_and_nothing_else(monkeypatch: pytest.MonkeyPatch) -> None:
+    causes = [errno.EADDRNOTAVAIL, errno.EADDRNOTAVAIL, None, errno.ECONNREFUSED]
+
+    def connect(**_: object) -> str:
+        if (number := causes.pop(0)) is None:
+            return "connected"
+        error = pymysql.OperationalError(2003, "no connection")
+        error.original_exception = OSError(number, "")
+        raise error
+
+    monkeypatch.setattr(experiment.probe.pymysql, "connect", connect)
+    monkeypatch.setattr(experiment.probe.time, "sleep", lambda _: None)
+    assert experiment.probe.root_connection() == "connected"
+    with pytest.raises(pymysql.OperationalError):
+        experiment.probe.root_connection()
