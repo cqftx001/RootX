@@ -86,13 +86,40 @@ def test_own_volumes_pass(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def test_changes_need_the_labs_own_containers(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        control, "docker", lambda what, *_: "" if what == "volume" else "kafka\nredis-cluster"
+        control, "docker", lambda what, *_: "" if what == "volume" else "kafka 1\nredis-cluster 2"
     )
     monkeypatch.setattr(control.seed, "seed", lambda: pytest.fail("wrote to an unknown database"))
-    monkeypatch.setattr(control.experiment, "Run", lambda *_: pytest.fail("injected into an unknown lab"))
+    monkeypatch.setattr(
+        control.experiment.Run, "execute", lambda _: pytest.fail("injected into an unknown lab")
+    )
     for command in (control.load_seed, lambda: control.run_experiment("worker_down")):
         with pytest.raises(SystemExit, match="not running: mysql"):
             command()
+
+
+def test_another_mysql_on_the_labs_port_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Elsewhere:
+        """Connection and cursor of a server that is not the container Docker listed."""
+
+        def __enter__(self) -> "Elsewhere":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def cursor(self) -> "Elsewhere":
+            return self
+
+        def execute(self, _: str) -> None:
+            pass
+
+        def fetchone(self) -> tuple[str]:
+            return ("another-host",)
+
+    monkeypatch.setattr(control, "docker", lambda *_: "mysql abc\nkafka 1\nredis-cluster 2")
+    monkeypatch.setattr(control.probe, "root_connection", Elsewhere)
+    with pytest.raises(SystemExit, match="served by another-host"):
+        control.check_running()
 
 
 def test_one_failed_step_does_not_stop_the_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:

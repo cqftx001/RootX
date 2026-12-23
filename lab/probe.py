@@ -1,7 +1,6 @@
 """What the experimenter reads, with write-capable accounts and without the agent's tools."""
 
 import json
-import time
 from dataclasses import asdict, dataclass
 
 import pymysql
@@ -9,6 +8,7 @@ from confluent_kafka import ConsumerGroupTopicPartitions, TopicPartition
 from confluent_kafka.admin import AdminClient, OffsetSpec
 
 from lab import services
+from lab.clock import now
 from lab.config import KAFKA_BOOTSTRAP, MYSQL_PORT
 from rootcause.resources import INVENTORY
 
@@ -26,6 +26,15 @@ class Reading:
     @property
     def lag(self) -> int:
         return self.produced - self.consumed
+
+
+@dataclass(frozen=True)
+class QueryCost:
+    """Cumulative cost of the fan-out's follower query."""
+
+    calls: int
+    ms: float
+    rows: int
 
 
 def root_connection() -> pymysql.Connection:
@@ -47,14 +56,24 @@ class Probe:
         self._partitions = [TopicPartition(TOPIC, number) for number in partitions]
 
     def reading(self) -> Reading:
-        """Consumed before produced, so that the lag is never negative."""
+        """Consumed before produced, so that the lag is never negative. Raises rather than guess an offset."""
         request = [ConsumerGroupTopicPartitions(GROUP, self._partitions)]
         committed = self._admin.list_consumer_group_offsets(request)[GROUP].result(10).topic_partitions
         ends = self._admin.list_offsets({p: OffsetSpec.latest() for p in self._partitions})
         produced = sum(future.result(10).offset for future in ends.values())
         group = self._admin.describe_consumer_groups([GROUP])[GROUP].result(10)
-        consumed = sum(max(0, partition.offset) for partition in committed)
-        return Reading(time.time(), produced, consumed, len(group.members))
+        return Reading(now(), produced, self._consumed(committed), len(group.members))
+
+    def _consumed(self, committed: list[TopicPartition]) -> int:
+        if failed := [p for p in committed if p.error]:
+            raise RuntimeError(f"no offset for partition {failed[0].partition}: {failed[0].error}")
+        if len(committed) != len(self._partitions):
+            raise RuntimeError(f"offsets of {len(committed)} partitions, expected {len(self._partitions)}")
+        never = [TopicPartition(TOPIC, p.partition) for p in committed if p.offset < 0]
+        # The group starts reading at the oldest event, so that is where an uncommitted partition stands.
+        oldest = self._admin.list_offsets({p: OffsetSpec.earliest() for p in never}) if never else {}
+        known = sum(p.offset for p in committed if p.offset >= 0)
+        return known + sum(future.result(10).offset for future in oldest.values())
 
 
 def missing_indexes(table: str = "user_follow") -> list[str]:
@@ -68,8 +87,8 @@ def missing_indexes(table: str = "user_follow") -> list[str]:
     return sorted(set(INVENTORY.tables[table]) - present)
 
 
-def follower_page() -> dict[str, float]:
-    """Cumulative cost of the fan-out's follower query since MySQL started."""
+def follower_page() -> QueryCost | None:
+    """None: MySQL has no statistics on it, for example because it never ran."""
     with root_connection() as connection, connection.cursor() as cursor:
         cursor.execute(
             "SELECT SUM(count_star), SUM(sum_timer_wait) / 1e9, SUM(sum_rows_examined)"
@@ -78,7 +97,7 @@ def follower_page() -> dict[str, float]:
             (FOLLOWER_PAGE,),
         )
         calls, ms, rows = cursor.fetchone()
-    return {"calls": int(calls or 0), "ms": float(ms or 0), "rows": int(rows or 0)}
+    return None if calls is None else QueryCost(int(calls), float(ms), int(rows))
 
 
 def follower_plan(author: int) -> dict[str, object]:

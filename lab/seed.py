@@ -30,7 +30,7 @@ LOAD_FANS_PER_AUTHOR = 2_000
 PUSH_AUTHORS = range(2_000, 2_200)
 PULL_AUTHORS = range(2_200, 2_220)
 QUIET_AUTHORS = range(10_000, 10_080)
-READERS = LOAD_FANS[:20]
+READERS = LOAD_FANS[-10:]  # the fan-out goes by id, so each of these is the last one some authors reach
 
 MEDIA_MD5 = "0" * 32  # known media, so that an upload publishes at once and needs no object storage
 MEDIA_SIZE = 1

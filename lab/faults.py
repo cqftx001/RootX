@@ -18,6 +18,7 @@ class NotConfirmed(Exception):
 class Fault(ABC):
     type: ClassVar[str]
     target: ClassVar[str]
+    recovery: ClassVar[str]  # what recover() does, for the record
 
     @abstractmethod
     def inject(self, traffic: Traffic) -> None: ...
@@ -49,6 +50,7 @@ def slow_follower_query(baseline: Stage, symptom: Stage) -> bool:
 class MissingIndex(Fault):
     type = "mysql.missing_index"
     target = "user_follow.idx_followers"
+    recovery = "ALTER TABLE user_follow ADD INDEX idx_followers (followee_id, follower_id)"
     table, index = target.split(".")
 
     def inject(self, traffic: Traffic) -> None:
@@ -78,13 +80,15 @@ class MissingIndex(Fault):
         return {
             "follower_query_examines_10x_rows": slow_follower_query(baseline, symptom),
             "consumer_is_alive": symptom.min_members > 0,
-            "consumer_is_slower_than_arrivals": symptom.consume_rate < 0.8 * symptom.produce_rate,
+            # Not just slower than the arrivals: a harmless peak on top would look like that, too.
+            "consumer_is_slower_than_before": symptom.consume_rate < 0.8 * baseline.consume_rate,
         }
 
 
 class WorkerDown(Fault):
     type = "kafka.consumer_down"
     target = "streamhub-worker"
+    recovery = "start the worker process"
 
     def inject(self, traffic: Traffic) -> None:
         services.stop("worker")
@@ -115,6 +119,7 @@ class WorkerDown(Fault):
 class PublishSurge(Fault):
     type = "traffic.surge"
     target = "video.published"
+    recovery = "authors publish at the normal rate again"
 
     def __init__(self, rate: float) -> None:
         self.rate = rate
@@ -148,7 +153,9 @@ class PublishSurge(Fault):
         return {
             "arrivals_doubled": symptom.produce_rate >= 2 * baseline.produce_rate,
             "consumer_is_not_slower_than_before": symptom.consume_rate >= baseline.consume_rate,
-            "follower_query_is_unchanged": not slow_follower_query(baseline, symptom),
+            "follower_query_is_unchanged": symptom.rows_per_query is not None
+            and baseline.rows_per_query is not None
+            and not slow_follower_query(baseline, symptom),
         }
 
 

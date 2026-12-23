@@ -1,47 +1,56 @@
 """Fixed business load through StreamHub's own API: authors publish, fans read their following feed.
 
-Both run open loop: a slow server does not slow the arrivals down, so it cannot hide its own delay.
+Both run open loop: a slow server does not slow the arrivals down, so it cannot hide its own delay. If the
+generator itself cannot keep up, it says so in `broken` and the run is void.
 """
 
 import itertools
+import random
 import threading
-import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Literal, Self
+from typing import Any, Literal, Self
 
 import httpx
 
 from lab import seed
+from lab.clock import now
 from lab.config import SERVICE_PORTS
 
 API = f"http://127.0.0.1:{SERVICE_PORTS['api']}/api/v1"
 Mode = Literal["PUSH", "PULL"]
+WORKERS = 16
+MAX_WAITING = 100  # requests per kind; about two seconds of the largest rate used
+FEED_PAGE = 50
+FEED_PAGES = 5
 
 
 @dataclass
 class Publication:
     author: int
-    at: float  # when the request was due; all times are epoch seconds
-    tracked: bool  # the probe follows about five per second to the last fan
+    fan: int  # the last one the fan-out serves
+    at: float  # when the request was due; all times are lab.clock seconds
+    tracked: bool  # about five per second are followed to the fan's screen
     video: str | None = None  # None: not answered yet, or rejected
     rejected: bool = False
-    visible_at: float | None = None
+    delivered_at: float | None = None  # in the fan's inbox (PUSH) or the author's outbox (PULL)
+    seen_at: float | None = None  # in a feed response the fan got
 
 
 @dataclass
 class Read:
     at: float
-    ms: float
-    ok: bool
+    ms: float | None = None  # None: no answer yet
+    ok: bool = False
 
 
 class Client:
     """One signed-in lab account per user."""
 
     def __init__(self, users: list[int]) -> None:
-        self._http = httpx.Client(base_url=API, timeout=10, limits=httpx.Limits(max_connections=40))
+        limits = httpx.Limits(max_connections=2 * WORKERS)
+        self._http = httpx.Client(base_url=API, timeout=10, limits=limits)
         with ThreadPoolExecutor(8) as pool:
             self._tokens = dict(zip(users, pool.map(self._sign_in, users), strict=True))
 
@@ -60,7 +69,7 @@ class Client:
         response.raise_for_status()
         return response.json()["data"]["videoId"]
 
-    def feed(self, user: int, cursor: str | None = None, size: int = 10) -> dict:
+    def feed(self, user: int, cursor: str | None = None, size: int = 10) -> dict[str, Any]:
         params = {"size": size} | ({"cursor": cursor} if cursor else {})
         response = self._http.get("/feed/following", params=params, headers=self._headers(user))
         response.raise_for_status()
@@ -68,6 +77,14 @@ class Client:
 
     def close(self) -> None:
         self._http.close()
+
+
+def refreshes(readers: Sequence[int]) -> Iterator[int]:
+    """Everybody once per round, in changing order. A fixed order would keep step with the authors, and every
+    publication would wait equally long for its reader."""
+    order = random.Random(0)
+    while True:
+        yield from order.sample(readers, len(readers))
 
 
 class Traffic:
@@ -79,21 +96,35 @@ class Traffic:
         self.read_rate = read_rate
         self.publications: list[Publication] = []
         self.reads: list[Read] = []
-        self.broken: list[str] = []  # why a generator stopped; the measurements are worthless then
+        self.broken: list[str] = []  # why the generator is no longer trustworthy
+        self._tracked: list[Publication] = []
         self._authors = list(seed.PUSH_AUTHORS if mode == "PUSH" else seed.PULL_AUTHORS)
+        self._last_fan = {author: max(seed.fans_of(author)) for author in self._authors}
         self._stop = threading.Event()
         self._threads: list[threading.Thread] = []
 
     def __enter__(self) -> Self:
         self._client = Client([*self._authors, *seed.READERS])
-        self._pool = ThreadPoolExecutor(32)
-        authors, readers = itertools.cycle(self._authors), itertools.cycle(seed.READERS)
-        for target, args in (
-            (self._arrivals, (lambda: self.publish_rate, lambda due: self._publish(next(authors), due))),
-            (self._arrivals, (lambda: self.read_rate, lambda due: self._read(next(readers), due))),
-            (self._probe, ()),
-        ):
-            thread = threading.Thread(target=self._guard, args=(target, *args), daemon=True)
+        # Separate workers: slow reads must not delay the publications, or the other way round.
+        self._pools = [ThreadPoolExecutor(WORKERS) for _ in range(2)]
+        authors, readers = itertools.cycle(self._authors), refreshes(seed.READERS)
+        jobs: list[tuple[Any, ...]] = [
+            (
+                self._arrivals,
+                self._pools[0],
+                lambda: self.publish_rate,
+                lambda at: self._publish(next(authors), at),
+            ),
+            (
+                self._arrivals,
+                self._pools[1],
+                lambda: self.read_rate,
+                lambda at: self._read(next(readers), at),
+            ),
+            (self._probe,),
+        ]
+        for job in jobs:
+            thread = threading.Thread(target=self._watched, args=job, daemon=True)
             thread.start()
             self._threads.append(thread)
         return self
@@ -102,26 +133,47 @@ class Traffic:
         self._stop.set()
         for thread in self._threads:
             thread.join(10)
-        self._pool.shutdown(cancel_futures=True)
+        for pool in self._pools:
+            pool.shutdown(cancel_futures=True)
         self._client.close()
 
-    def _guard(self, target: Callable[..., None], *args: object) -> None:
+    def _watched(self, job: Callable[..., None], *args: Any) -> None:
+        """A dead generator must not look like a quiet system."""
         try:
-            target(*args)
-        except Exception as error:  # a dead generator must not look like a quiet system
+            job(*args)
+        except Exception as error:
             self.broken.append(f"{type(error).__name__}: {error}")
 
-    def _arrivals(self, rate: Callable[[], float], arrive: Callable[[float], None]) -> None:
-        due = time.time()
-        while not self._stop.is_set():
-            arrive(due)
-            due += 1 / rate()
-            self._stop.wait(max(0, due - time.time()))
+    def _arrivals(
+        self,
+        pool: ThreadPoolExecutor,
+        rate: Callable[[], float],
+        arrive: Callable[[float], Callable[[], None]],
+    ) -> None:
+        waiting = threading.BoundedSemaphore(MAX_WAITING)
 
-    def _publish(self, author: int, due: float) -> None:
-        last = next((p.at for p in reversed(self.publications) if p.tracked), 0)
-        publication = Publication(author, due, tracked=due - last >= 0.2)
+        def work(request: Callable[[], None]) -> None:
+            try:
+                self._watched(request)
+            finally:
+                waiting.release()
+
+        due = now()
+        while not self._stop.is_set():
+            if not waiting.acquire(blocking=False):
+                raise RuntimeError(
+                    f"{MAX_WAITING} requests are waiting, the load is no longer the planned one"
+                )
+            pool.submit(work, arrive(due))
+            due += 1 / rate()
+            self._stop.wait(max(0, due - now()))
+
+    def _publish(self, author: int, at: float) -> Callable[[], None]:
+        tracked = not self._tracked or at - self._tracked[-1].at >= 0.2 - 1e-6
+        publication = Publication(author, self._last_fan[author], at, tracked)
         self.publications.append(publication)
+        if tracked:
+            self._tracked.append(publication)
 
         def send() -> None:
             try:
@@ -129,32 +181,46 @@ class Traffic:
             except httpx.HTTPError:
                 publication.rejected = True
 
-        self._pool.submit(send)
+        return send
 
-    def _read(self, user: int, due: float) -> None:
+    def _read(self, user: int, at: float) -> Callable[[], None]:
+        read = Read(at)
+        self.reads.append(read)
+
         def send() -> None:
+            mine = [p for p in list(self._tracked) if p.fan == user and p.seen_at is None]
+            cursor = None
             try:
-                self._client.feed(user)
-                ok = True
+                for _ in range(FEED_PAGES):
+                    page = self._client.feed(user, cursor, FEED_PAGE)
+                    answered = now()
+                    if read.ms is None:
+                        read.ms = (answered - at) * 1000
+                    videos = {item["videoId"] for item in page["items"]}
+                    for p in mine:
+                        if p.video in videos and p.seen_at is None:
+                            p.seen_at = answered
+                    cursor = page["nextCursor"]
+                    # Go on only for a video that was delivered and is not on the pages so far.
+                    if cursor is None or all(p.seen_at or not p.delivered_at for p in mine):
+                        break
+                read.ok = True
             except httpx.HTTPError:
-                ok = False
-            self.reads.append(Read(due, (time.time() - due) * 1000, ok))
+                read.ms = read.ms or (now() - at) * 1000
 
-        self._pool.submit(send)
+        return send
 
     def _probe(self) -> None:
-        """PUSH: in the inbox of the fan served last. PULL: in the author's outbox, which fans merge."""
         redis = seed.app_redis()
-        last_fan = {author: max(seed.fans_of(author)) for author in self._authors}
         while not self._stop.wait(0.2):
-            pending = [p for p in list(self.publications) if p.tracked and p.video and p.visible_at is None]
+            pending = [p for p in list(self._tracked) if p.video and p.delivered_at is None]
             if not pending:
                 continue
             pipeline = redis.pipeline()
             for p in pending:
-                key = f"inbox:{last_fan[p.author]}" if self.mode == "PUSH" else f"outbox:{p.author}"
-                pipeline.zscore(key, p.video)
-            now = time.time()
-            for p, score in zip(pending, pipeline.execute(), strict=True):
+                pipeline.zscore(f"inbox:{p.fan}" if self.mode == "PUSH" else f"outbox:{p.author}", p.video)
+            scores = pipeline.execute()
+            answered = now()
+            for p, score in zip(pending, scores, strict=True):
                 if score is not None:
-                    p.visible_at = now
+                    p.delivered_at = answered

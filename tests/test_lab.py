@@ -352,9 +352,8 @@ def test_a_stopped_experiment_leaves_no_fault_behind(number: signal.Signals) -> 
         time.sleep(1)
         process.send_signal(number)
         assert process.wait(30) != 0
-        if number is signal.SIGKILL:
-            assert probe.missing_indexes() == ["idx_followers"]
-            subprocess.run([sys.executable, "-m", "lab", "seed"], cwd=ROOT, check=True)
+        assert probe.missing_indexes() == (["idx_followers"] if number is signal.SIGKILL else [])
+        subprocess.run([sys.executable, "-m", "lab", "seed"], cwd=ROOT, check=True)
         assert probe.missing_indexes() == []
         assert not experiment.active_file().exists() and not experiment.quarantine_file().exists()
     finally:

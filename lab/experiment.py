@@ -18,10 +18,11 @@ from pathlib import Path
 from typing import Any, get_type_hints
 
 from lab import normal, probe, seed, services
+from lab.clock import now
 from lab.config import STATE
 from lab.faults import Fault, MissingIndex, NotConfirmed, PublishSurge, WorkerDown, wait_for_members
 from lab.probe import Probe
-from lab.stages import HEALTHY_SECONDS, LATE_SECONDS, Stage, judge, summarize
+from lab.stages import HEALTHY_SECONDS, LATE_SECONDS, Stage, judge, open_publications, summarize
 from lab.traffic import Traffic
 from rootcause.resources import INVENTORY
 
@@ -30,7 +31,7 @@ from rootcause.resources import INVENTORY
 class Params:
     mode: str = "PUSH"  # of the authors who publish; PULL is the control that has no fan-out
     publish_rate: float = 5  # per second, all authors together
-    read_rate: float = 5
+    read_rate: float = 10  # each of the ten readers refreshes once a second
     baseline: float = 60  # seconds; also the start offset of the fault
     hold: float = 60
     settle: float = 30  # healthy seconds required after the recovery
@@ -74,31 +75,59 @@ FAULTS: dict[str, Callable[[Params], Fault]] = {
 }
 SCENARIOS = (*FAULTS, "no_fault", "pull_author")
 
-# Which observations suffice, and which ones exclude the look-alikes (plan 11.4). Several sets are fine.
-EVIDENCE: dict[str, dict[str, list[list[str]]]] = {
+# Which observations suffice, and which exclude the look-alikes (plan 11.4). Any one of the sets is enough.
+# All of them have to come from the symptom window; "before" is the baseline window.
+EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
     "missing_index": {
-        "accepted": [["mysql_table_indexes", "mysql_explain"], ["mysql_table_indexes", "mysql_top_digests"]],
-        "refutes_alternatives": [["kafka_group_describe"], ["prom_query_range:consume_rate"]],
+        "accepted": [
+            {
+                "mysql_table_indexes": "user_follow lacks idx_followers",
+                "mysql_explain": "the follower page does not use idx_followers",
+            },
+            {
+                "mysql_table_indexes": "user_follow lacks idx_followers",
+                "mysql_top_digests": "the follower page examines at least ten times the rows of before",
+            },
+        ],
+        "refutes_alternatives": [
+            {"kafka_group_describe": "the fan-out group has a member"},
+            {"prom_query_range:consume_rate": "above zero, and below the rate of before"},
+        ],
     },
     "worker_down": {
         "accepted": [
-            ["kafka_group_describe", "prom_query_range:service_up"],
-            ["prom_query_range:group_members", "prom_query_range:service_up"],
+            {
+                "kafka_group_describe": "the fan-out group has no members",
+                "prom_query_range:service_up": "0 for streamhub-worker",
+            },
+            {
+                "prom_query_range:group_members": "0 for the fan-out group",
+                "prom_query_range:service_up": "0 for streamhub-worker",
+            },
         ],
-        "refutes_alternatives": [["prom_query_range:produce_rate"]],
+        "refutes_alternatives": [{"prom_query_range:produce_rate": "as before"}],
     },
     "publish_surge": {
-        "accepted": [["prom_query_range:produce_rate", "prom_query_range:consume_rate"]],
-        "refutes_alternatives": [["mysql_table_indexes"], ["mysql_top_digests"], ["kafka_group_describe"]],
+        "accepted": [
+            {
+                "prom_query_range:produce_rate": "at least twice the rate of before",
+                "prom_query_range:consume_rate": "not below the rate of before",
+            }
+        ],
+        "refutes_alternatives": [
+            {"mysql_table_indexes": "no index is missing"},
+            {"mysql_top_digests": "the follower page examines as many rows as before"},
+            {"kafka_group_describe": "the fan-out group has a member"},
+        ],
     },
     "pull_author": {
         "accepted": [
-            [
-                "get_fanout_mode",
-                "check_follow_relation",
-                "check_pull_follow",
-                "check_outbox_membership",
-            ]
+            {
+                "get_fanout_mode": "PULL",
+                "check_follow_relation": "following",
+                "check_pull_follow": "present",
+                "check_outbox_membership": "present",
+            }
         ],
         "refutes_alternatives": [],
     },
@@ -170,7 +199,10 @@ def uninterrupted() -> Iterator[None]:
 
 
 def undo(fault: Fault, guard: Callable[[], None]) -> dict[str, Any]:
-    """Recovers and confirms it. If that fails, no further experiment may use this lab."""
+    """Recovers and confirms it. If that fails, no further experiment may use this lab.
+
+    The journal stays: the caller removes it once the business is back to normal as well.
+    """
     try:
         guard()
         fault.recover()
@@ -178,12 +210,11 @@ def undo(fault: Fault, guard: Callable[[], None]) -> dict[str, Any]:
     except (Exception, SystemExit) as error:
         quarantine(f"{fault.type} was not recovered: {error}")
         raise EnvironmentFailure(f"recovery failed, the lab is quarantined: {error}") from error
-    active_file().unlink(missing_ok=True)
     return confirmed
 
 
 def quarantine(reason: str) -> None:
-    write_json(quarantine_file(), {"at": iso(time.time()), "reason": reason})
+    write_json(quarantine_file(), {"at": iso(now()), "reason": reason})
 
 
 def recover_leftover(guard: Callable[[], None]) -> None:
@@ -194,6 +225,8 @@ def recover_leftover(guard: Callable[[], None]) -> None:
     print(f"undoing {record['scenario']} of the interrupted run {record['incident_id']}")
     with uninterrupted():
         undo(FAULTS[record["scenario"]](Params(**record["params"])), guard)
+        # The next experiment starts with a baseline under load and injects nothing unless that is healthy.
+        active_file().unlink()
 
 
 # ---- the run ----
@@ -201,12 +234,15 @@ def recover_leftover(guard: Callable[[], None]) -> None:
 
 class Run:
     def __init__(self, scenario: str, params: Params, guard: Callable[[], None]) -> None:
+        if scenario == "publish_surge" and params.peak_rate:
+            raise ValueError("publish_surge sets the rate itself, peak_rate would replace it")
         self.scenario = scenario
         self.params = params
         self.guard = guard  # proves that this is the isolated lab; called before every change
         self.incident_id = str(uuid.uuid4())
         self.stages: list[Stage] = []
-        self.raw: dict[str, list[dict[str, float]]] = {}
+        self.plans: dict[str, dict[str, object]] = {}
+        self.late: list[dict[str, str]] = []
         self.injected: dict[str, Any] | None = None
         self.recovered: dict[str, Any] | None = None
         self.observed: dict[str, Any] = {}
@@ -230,18 +266,16 @@ class Run:
         params = self.params
         baseline_seconds = params.baseline
         self.guard()
-        check_ready()
+        check_ready(params.mode)
         probe_source = Probe()
         clear_change_log()
         if params.restart_worker:
-            services.stop("worker")
-            services.start("worker")
-            wait_for_members(1)
-            self._log_change(time.time(), "streamhub-worker", "restart", "worker 例行重启")
+            self._restart_worker()
+            self._log_change(now(), "streamhub-worker", "restart", "worker 例行重启")
             baseline_seconds = max(baseline_seconds, 120)
         chosen = random.Random(params.seed)
         for change in chosen.sample(UNRELATED, params.unrelated_changes):
-            self._log_change(time.time() - chosen.uniform(60, 1500), *change)
+            self._log_change(now() - chosen.uniform(60, 1500), *change)
 
         with Traffic(params.mode, params.publish_rate, params.read_rate) as traffic:
             time.sleep(5)  # the first requests open connections and fill caches
@@ -255,28 +289,43 @@ class Run:
                 symptom = self._hold(probe_source, traffic)
                 return judge(symptom, None)
             fault = FAULTS[self.scenario](params)
+            self.guard()
+            self._open_journal(self.scenario)
             try:
-                self.guard()
-                write_json(active_file(), self._journal())
-                self.started_at = iso(time.time())
+                self.started_at = iso(now())
                 fault.inject(traffic)
                 if self.scenario == "missing_index" and params.log_change:
-                    self._log_change(time.time(), "mysql", "schema", "user_follow 表结构变更")
+                    self._log_change(now(), "mysql", "schema", "user_follow 表结构变更")
                 self.injected = fault.verify_injected()
                 symptom = self._hold(probe_source, traffic)
             finally:
                 with uninterrupted():
                     self.recovered = undo(fault, self.guard)
-                    self.stopped_at = iso(time.time())
-            verdict = judge(symptom, fault.signature(baseline, symptom))
-            self.observed = {"signature": fault.signature(baseline, symptom)}
+                    self.stopped_at = iso(now())
+            signature = fault.signature(baseline, symptom)
+            self.observed = {"signature": signature}
             self._drain(probe_source)
             # The same load has to be served as well as before, not merely the cause be gone.
             after = self._stage("recovered", params.settle, probe_source, traffic)
             if not after.healthy:
                 quarantine(f"p95 delay {after.delay_p95} after the recovery")
                 raise EnvironmentFailure("not healthy after the recovery, the lab is quarantined")
-            return verdict
+            active_file().unlink()
+            return judge(symptom, signature)
+
+    def _restart_worker(self) -> None:
+        """Between stop and start this is the same state as worker_down, so it is undone the same way."""
+        self._open_journal("worker_down")
+        try:
+            services.stop("worker")
+        finally:
+            with uninterrupted():
+                undo(WorkerDown(), self.guard)
+        active_file().unlink()
+
+    def _open_journal(self, scenario: str) -> None:
+        """Before the change, so that there is no moment in which a crash leaves an unknown fault."""
+        write_json(active_file(), self._record() | {"scenario": scenario})
 
     def _hold(self, source: Probe, traffic: Traffic) -> Stage:
         normal_rate = traffic.publish_rate
@@ -288,23 +337,59 @@ class Run:
             traffic.publish_rate = normal_rate
 
     def _stage(self, name: str, seconds: float, source: Probe, traffic: Traffic) -> Stage:
-        queries = probe.follower_page()
+        costs = [probe.follower_page()]
         readings = [source.reading()]
-        while readings[-1].at - readings[0].at < seconds:
-            time.sleep(1)
-            if traffic.broken:
-                raise EnvironmentFailure(f"the load generator stopped: {traffic.broken[0]}")
-            readings.append(source.reading())
+        try:
+            if traffic.mode == "PUSH":
+                self.plans[name] = probe.follower_plan(seed.PUSH_AUTHORS[0])
+            while readings[-1].at - readings[0].at < seconds:
+                self._wait(traffic)
+                readings.append(source.reading())
+            costs.append(probe.follower_page())
+            start, end = readings[0].at, readings[-1].at
+            # The load and the fault go on until each publication was seen or is certainly late.
+            while open_publications(traffic.publications, start, end) and now() < end + LATE_SECONDS:
+                self._wait(traffic)
+        finally:  # an interrupted stage keeps what it has
+            self._save_raw(name, readings, costs, traffic)
         stage = summarize(
             name,
             readings,
             list(traffic.publications),
             list(traffic.reads),
-            (queries, probe.follower_page()),
+            (costs[0], costs[1]),
+            decided=now(),
         )
+        if name == "symptom":
+            self.late = [
+                {"video_id": p.video, "author_id": str(p.author), "viewer_id": str(p.fan)}
+                for p in traffic.publications
+                if p.tracked
+                and p.video
+                and start <= p.at < end
+                and (p.seen_at or stage.decided) - p.at >= LATE_SECONDS
+            ]
         self.stages.append(stage)
-        self.raw[name] = [probe.as_record(reading) for reading in readings]
         return stage
+
+    def _wait(self, traffic: Traffic) -> None:
+        time.sleep(1)
+        if traffic.broken:
+            raise EnvironmentFailure(f"the load generator failed: {traffic.broken[0]}")
+
+    def _save_raw(
+        self, name: str, readings: list[probe.Reading], costs: list[probe.QueryCost | None], traffic: Traffic
+    ) -> None:
+        start = readings[0].at
+        write_json(
+            self.folder / f"{name}.json",
+            {
+                "readings": [probe.as_record(reading) for reading in readings],
+                "follower_query_totals": [cost and asdict(cost) for cost in costs],
+                "publications": [asdict(p) for p in list(traffic.publications) if p.at >= start],
+                "reads": [asdict(r) for r in list(traffic.reads) if r.at >= start],
+            },
+        )
 
     def _drain(self, source: Probe, timeout: float = 180) -> None:
         deadline = time.monotonic() + timeout
@@ -315,7 +400,7 @@ class Run:
                 raise EnvironmentFailure("the backlog did not drain, the lab is quarantined")
             time.sleep(1)
             drained.append(source.reading())
-        self.raw["draining"] = [probe.as_record(reading) for reading in drained]
+        write_json(self.folder / "draining.json", [probe.as_record(reading) for reading in drained])
 
     def _log_change(self, at: float, service: str, kind: str, summary: str) -> None:
         moment = datetime.fromtimestamp(at, UTC)
@@ -327,17 +412,22 @@ class Run:
             )
         self.changes.append({"at": iso(at), "service": service, "kind": kind, "summary": summary})
 
-    def _journal(self) -> dict[str, Any]:
+    @property
+    def folder(self) -> Path:
+        return truth_dir() / self.incident_id
+
+    def _record(self) -> dict[str, Any]:
         return {"incident_id": self.incident_id, "scenario": self.scenario, "params": asdict(self.params)}
 
     def _write(self, validity: str, reason: str) -> dict[str, Any]:
         fault = FAULTS[self.scenario](self.params) if self.scenario in FAULTS else None
         cause = {"type": fault.type, "target": fault.target} if fault else None
         effective = validity == "effective"
-        verdict = {"effective": "fault", "control": "normal"}.get(validity)
+        verdict = {"effective": "fault", "control": "normal", "indistinguishable": "unknown"}.get(validity)
         if self.scenario == "publish_surge" and validity == "no_impact":
             verdict = "observing"
-        truth = self._journal() | {
+        window = next((stage for stage in self.stages if stage.name == "symptom"), None)
+        truth = self._record() | {
             "streamhub_commit": INVENTORY.commit,
             "validity": validity,
             "reason": reason,
@@ -347,25 +437,22 @@ class Run:
             "effective_causes": [cause] if cause and effective else [],
             "expected_verdict_at_cutoff": verdict,  # null: not usable as a sample
             "expected_first_alert": "following_feed_delivery_delay" if effective else None,
-            "affected": self._affected() if effective else None,
+            "affected": self.late if effective else [],  # the tracked ones; others were late, too
             "evidence": EVIDENCE.get(self.scenario),
+            "symptom_window": [iso(window.start), iso(window.end)] if window else None,
             "change_log": self.changes,
             "injection_confirmed": self.injected,
+            "recovery_method": fault.recovery if fault else None,
             "recovery_confirmed": self.recovered,
+            "follower_plans": self.plans,
             "observed": self.observed,
             "thresholds": {"late_seconds": LATE_SECONDS, "healthy_seconds": HEALTHY_SECONDS},
             "stages": [
                 asdict(stage) | {"start": iso(stage.start), "end": iso(stage.end)} for stage in self.stages
             ],
         }
-        folder = truth_dir() / self.incident_id
-        write_json(folder / "readings.json", self.raw)
-        write_json(folder / "truth.json", truth)
+        write_json(self.folder / "truth.json", truth)
         return truth
-
-    def _affected(self) -> dict[str, Any]:
-        authors = seed.PUSH_AUTHORS if self.params.mode == "PUSH" else seed.PULL_AUTHORS
-        return {"author_ids": [str(author) for author in authors], "consumer_group": probe.GROUP}
 
 
 def clear_change_log() -> None:
@@ -373,7 +460,29 @@ def clear_change_log() -> None:
         cursor.execute("DELETE FROM rootcause.change_log")
 
 
-def check_ready(timeout: float = 120) -> None:
+def wrong_authors(mode: str) -> list[int]:
+    """Authors of the load whose fans or fan-out mode differ from what the experiment assumes."""
+    authors = seed.PUSH_AUTHORS if mode == "PUSH" else seed.PULL_AUTHORS
+    with probe.root_connection() as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT user_id, fanout_mode, upgrade_requested,"
+            " (SELECT COUNT(*) FROM user_follow WHERE followee_id = user_id) FROM user_stat"
+            " WHERE user_id BETWEEN %s AND %s",
+            (authors[0], authors[-1]),
+        )
+        stored = {user: tuple(rest) for user, *rest in cursor.fetchall()}
+    redis = seed.app_redis()
+    wrong = []
+    for author in authors:
+        as_seeded = stored.get(author) == (mode, 0, seed.LOAD_FANS_PER_AUTHOR)
+        cached = redis.get(f"fanout_mode:{author}")
+        pulled = redis.sismember(f"pull_follow:{max(seed.fans_of(author))}", author)
+        if not as_seeded or cached not in (None, mode) or bool(pulled) != (mode == "PULL"):
+            wrong.append(author)
+    return wrong
+
+
+def check_ready(mode: str, timeout: float = 120) -> None:
     """The baseline conditions that need no traffic."""
     if quarantine_file().exists():
         reason = json.loads(quarantine_file().read_text(encoding="utf-8"))["reason"]
@@ -382,10 +491,8 @@ def check_ready(timeout: float = 120) -> None:
         raise EnvironmentFailure(f"not healthy: {', '.join(down)}")
     if missing := probe.missing_indexes():
         raise EnvironmentFailure(f"missing indexes: {missing}")
-    with probe.root_connection() as connection, connection.cursor() as cursor:
-        cursor.execute("SELECT COUNT(*) FROM user_follow WHERE followee_id = %s", (seed.PUSH_AUTHORS[-1],))
-        if cursor.fetchone()[0] != seed.LOAD_FANS_PER_AUTHOR:
-            raise EnvironmentFailure("the load data is missing, run seed")
+    if wrong := wrong_authors(mode):
+        raise EnvironmentFailure(f"the load data of {len(wrong)} {mode} authors is not as seeded, run seed")
     wait_for_members(1)
     source, deadline = Probe(), time.monotonic() + timeout
     while lag := source.reading().lag:

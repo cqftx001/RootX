@@ -21,7 +21,7 @@ from functools import partial
 import httpx
 import pymysql
 
-from lab import experiment, seed, services
+from lab import experiment, probe, seed, services
 from lab.config import (
     AGENT_ENV,
     COMPOSE_FILE,
@@ -68,10 +68,16 @@ def check_running() -> None:
         "--filter",
         f"label=com.docker.compose.project={PROJECT}",
         "--format",
-        '{{.Label "com.docker.compose.service"}}',
+        '{{.Label "com.docker.compose.service"}} {{.ID}}',
     )
-    if missing := {"mysql", "redis-cluster", "kafka"} - set(listing.split()):
+    containers = dict(line.split() for line in listing.splitlines())
+    if missing := {"mysql", "redis-cluster", "kafka"} - set(containers):
         raise SystemExit(f"the lab is not running: {', '.join(sorted(missing))}")
+    # The Docker CLI may point at another machine. What answers on our port has to be that container.
+    with probe.root_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT @@hostname")
+        if (host := cursor.fetchone()[0]) != containers["mysql"]:
+            raise SystemExit(f"port {MYSQL_PORT} is served by {host}, not by the lab's MySQL")
 
 
 def build_streamhub() -> None:
@@ -139,12 +145,12 @@ def run_experiment(scenario: str = "", *arguments: str) -> None:
     if scenario not in experiment.SCENARIOS:
         raise SystemExit(f"choose one of {', '.join(experiment.SCENARIOS)}")
     try:
-        params = experiment.Params.parse(list(arguments))
+        run = experiment.Run(scenario, experiment.Params.parse(list(arguments)), guard)
     except ValueError as error:
         raise SystemExit(str(error)) from None
     guard()
     experiment.recover_leftover(guard)
-    truth = experiment.Run(scenario, params, guard).execute()
+    truth = run.execute()
     experiment.show(truth)
     if truth["validity"] == "environment_failure":
         raise SystemExit(1)
@@ -172,8 +178,22 @@ def status() -> None:
 
 
 def env() -> None:
+    """During an experiment this is how an agent gets to the fault. Afterwards there must be none left."""
+    if experiment.quarantine_file().exists():
+        raise SystemExit("the lab is quarantined; run destroy and up")
+    if experiment.active_file().exists() and not lab_is_busy():
+        raise SystemExit("an interrupted experiment left its fault behind; run seed")
     for key, value in AGENT_ENV.items():
         print(f"export {key}={value}")
+
+
+def lab_is_busy() -> bool:
+    with LOCK_FILE.open("w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return True
+    return False
 
 
 def down(*args: str) -> None:
