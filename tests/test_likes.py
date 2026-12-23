@@ -23,7 +23,7 @@ from eval.oracle import judge
 from eval.runner import run
 from eval.samples import Sample, TooEarly, earlier
 from lab.experiment import LIKE_EVIDENCE
-from rootcause.contracts.base import Budget
+from rootcause.contracts.base import Budget, TimeWindow
 from rootcause.contracts.diagnosis import RootCauseReport
 from rootcause.contracts.incident import Incident, Subject
 from rootcause.contracts.snapshot import SnapshotReading
@@ -128,16 +128,17 @@ def test_the_metrics_have_to_show_what_waits_for_the_worker(make_like: Make) -> 
         assert judge(sample, run(by_members, sample)).correct is enough
 
 
-def test_an_old_look_is_no_evidence_of_waiting(make_like: Make) -> None:
-    sample = make_like("like_on_its_way")
+@pytest.mark.parametrize("scenario", [*LIKE_CAUSES, "like_on_its_way"])
+def test_an_old_look_does_not_show_that_the_like_is_still_missing(make_like: Make, scenario: str) -> None:
+    sample = make_like(scenario)
     old = tuple(
-        r.model_copy(update={"observed_at": at(48)}) if r.tool == "get_like_consistency" else r
+        r.model_copy(update={"observed_at": at(CUTOFF - 10)}) if r.tool == "get_like_consistency" else r
         for r in sample.snapshot.readings
     )
     sample = replace(sample, snapshot=replace(sample.snapshot, readings=old))
-    assert judge(sample, run(reference.right(sample), sample)).failures == (
-        "insufficient_evidence:observing",
-    )
+    [failure] = judge(sample, run(reference.right(sample), sample)).failures
+    assert failure.startswith("insufficient_evidence")
+    assert solve(sample).verdict == "unknown"
 
 
 def test_a_new_like_that_waits_to_be_sent_may_still_be_in_time(make_like: Make) -> None:
@@ -208,15 +209,6 @@ def test_only_what_lasts_is_a_fault(make_like: Make, replaced: list[Any], verdic
     assert report.recheck_at == (at(CUTOFF + 10) if verdict == "observing" else None)
 
 
-def test_an_old_look_does_not_make_a_like_harmless(make_like: Make) -> None:
-    sample = make_like("like_on_its_way")
-    old = tuple(
-        r.model_copy(update={"observed_at": at(51)}) if r.tool == "get_like_consistency" else r
-        for r in sample.snapshot.readings
-    )
-    assert solve(replace(sample, snapshot=replace(sample.snapshot, readings=old))).verdict == "unknown"
-
-
 def test_a_like_that_may_be_stuck_elsewhere_makes_the_cause_less_sure(make_like: Make) -> None:
     [claim] = solve(make_like("like_dispatch_pending", waiting(5))).root_causes
     assert (claim.type, claim.confidence) == (DISPATCH, "medium")
@@ -277,6 +269,38 @@ def test_the_metrics_stand_in_for_kafka(make_like: Make) -> None:
         assert result.report.unknowns[0] == "数据源 kafka 不可用"
         judged = judge(replace(sample, case=replace(sample.case, top_confidence="medium")), result)
         assert judged.passed  # which includes evidence that Kafka did not answer
+
+
+def test_the_last_member_count_is_what_counts(make_like: Make) -> None:
+    left = samples("group_members", LIKE_GROUP, 1, 0, 0)
+    sample = make_like("like_worker_down", left, hidden=("kafka",))
+    result = run(lambda incident, box: diagnose(incident, box), sample)
+    assert judge(sample, result).correct
+
+
+@pytest.mark.parametrize(
+    ("scenario", "verdict"), [("like_worker_down", "fault"), ("like_on_its_way", "observing")]
+)
+def test_a_question_without_an_answer_is_cited(make_like: Make, scenario: str, verdict: str) -> None:
+    """Kafka was not down, the group is just not in the recording."""
+    sample = make_like(scenario)
+    rest = tuple(r for r in sample.snapshot.readings if r.tool != "kafka_group_describe")
+    result = run(
+        lambda incident, box: diagnose(incident, box),
+        replace(sample, snapshot=replace(sample.snapshot, readings=rest)),
+    )
+    [gap] = [e.evidence_id for e in result.evidence if not e.complete]
+    assert result.report.verdict == verdict and gap in result.report.finding_evidence_ids
+
+
+@pytest.mark.parametrize(
+    ("scenario", "verdict"), [("like_dispatch_pending", "fault"), ("like_worker_down", "unknown")]
+)
+def test_a_window_between_two_samples_has_no_metrics(make_like: Make, scenario: str, verdict: str) -> None:
+    sample = make_like(scenario)
+    window = TimeWindow(start=at(56), end=at(57))
+    incident = sample.snapshot.incident.model_copy(update={"window": window, "observed_at": at(57)})
+    assert solve(replace(sample, snapshot=replace(sample.snapshot, incident=incident))).verdict == verdict
 
 
 def test_a_complaint_without_a_user_is_about_the_video(make_like: Make) -> None:

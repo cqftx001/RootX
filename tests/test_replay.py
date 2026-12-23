@@ -3,6 +3,7 @@
 import json
 import socket
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -506,6 +507,14 @@ def test_a_source_that_was_unreachable_at_the_cutoff_is_noticed(
     assert ("get_video_state: the source was unreachable at the cutoff" in missing) == noticed
 
 
+def scraped(metric: str, target: str, start: int, end: int, lost: int | None = None) -> SnapshotReading:
+    """Of two answers, the narrower one came in later."""
+    args = {"metric": metric, "target": target, "window": span(start, end), "step_seconds": 5}
+    samples = [{"at": at(t).isoformat(), "value": 1} for t in range(start, end + 1, 5) if t != lost]
+    data = {"metric": metric, "target": target, "samples": samples}
+    return reading("prom_query_range", args, end, data, available=end + 2 + start / 100)
+
+
 def like(observed: float, stored: bool | None) -> SnapshotReading:
     """None: the question failed."""
     args = {"video_id": "3", "viewer_id": "1"}
@@ -526,17 +535,25 @@ def like(observed: float, stored: bool | None) -> SnapshotReading:
 @pytest.mark.parametrize("next_try", [True, None])
 def test_the_first_look_knows_the_like_from_redis_only(record: Record, next_try: bool | None) -> None:
     others = [
-        reading("get_video_state", {"video_id": "3"}, 20, {"exists": True}),
-        reading("get_compensation_status", {"video_id": "3"}, 20.2, {"pending": 0}),
-        reading("kafka_group_describe", {"group": rec.LIKE_GROUP}, 20, group(0)),
-        reading("change_log", {"minutes": 120}, 20, {"changes": []}),
+        reading("get_video_state", {"video_id": "3"}, 50, {"exists": True}),
+        reading("get_compensation_status", {"video_id": "3"}, 50.2, {"pending": 0}),
+        reading("kafka_group_describe", {"group": rec.LIKE_GROUP}, 50, group(0)),
+        reading("change_log", {"minutes": 120}, 50, {"changes": []}),
     ]
-    snapshot = record(*others, like(20, False), like(25, next_try), like(30, True))
-    first = first_look(snapshot, at(21).timestamp())
-    assert first == at(20.2)  # as soon as everything is in
+    looks = [like(50, False), like(55, next_try), like(60, True)]
+    metrics = [scraped(*series, 30, 45) for series in rec.LIKE_METRICS]
+    snapshot = record(*others, *looks, *metrics)
+    first = first_look(snapshot, at(51).timestamp())
+    assert first == at(50.2)  # as soon as everything is in
     # Stored before that, or too shortly after it to be sure: the wait was over.
-    assert first_look(snapshot, at(20.6).timestamp()) is None
-    early, late = (ReplayBackend(snapshot, as_of=moment) for moment in (first, at(30)))
+    assert first_look(snapshot, at(50.6).timestamp()) is None
+
+    # Without the metrics there is nothing to diagnose, nor if a later answer took one of them back.
+    holed = scraped(*rec.LIKE_METRICS[0], 35, 45, lost=40)
+    for some in (metrics[1:], [*metrics, holed]):
+        lacking = replace(snapshot, readings=(*others, *looks, *some))
+        assert first_look(lacking, at(51).timestamp()) is None
+    early, late = (ReplayBackend(snapshot, as_of=moment) for moment in (first, at(60)))
     question = ("get_like_consistency", {"video_id": "3", "viewer_id": "1"})
     assert not ask(early, *question).data.viewer_stored and ask(late, *question).data.viewer_stored
 

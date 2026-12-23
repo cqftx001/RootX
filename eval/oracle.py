@@ -234,7 +234,8 @@ class _Repeated:
 
     def facts(self, ids: Iterable[str]) -> Facts:
         """Gaps and evidence that could not be repeated show nothing."""
-        return Facts([self._facts[i] for i in ids if i in self._facts], self._incident, self._statements)
+        found = [self._facts[i] for i in ids if i in self._facts]
+        return Facts(found, self._incident, self._as_of, self._statements)
 
     def gaps(self, ids: Iterable[str]) -> set[str]:
         """The sources that these pieces of evidence report as unavailable."""

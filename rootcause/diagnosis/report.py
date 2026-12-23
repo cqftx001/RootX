@@ -78,7 +78,11 @@ def conclude(
                 "finding": f"{'、'.join(unnamed)} 已通过核验，但没有被提名，因此不下结论"
                 if unnamed
                 else "现有证据不足以确认根因",
-                "finding_evidence_ids": [i for kind in unnamed for i in verdicts[kind].evidence_ids],
+                "finding_evidence_ids": list(
+                    dict.fromkeys(
+                        [*(i for kind in unnamed for i in verdicts[kind].evidence_ids), *lost(case)]
+                    )
+                ),
                 "candidates": still,
                 "unknown_reason": reason.note if reason else "没有根因通过核验",
                 "unknowns": gaps + facts or ["没有剩余的候选原因"],
@@ -125,8 +129,8 @@ def stuck(case: Casebook, note: str, candidates: Iterable[str] = ()) -> Escalati
 
 
 def lost(case: Casebook) -> list[str]:
-    """Evidence of the sources that did not answer."""
-    return [i for reading in case.down.values() for i in reading.evidence_ids]
+    """Evidence of the questions that got no answer."""
+    return [i for reading in case.readings if reading.data is None for i in reading.evidence_ids]
 
 
 def _common(case: Casebook, limit: Budget, reason: EscalationReason | None, tokens: int) -> dict[str, Any]:

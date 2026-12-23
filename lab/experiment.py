@@ -41,6 +41,7 @@ from lab.recorder import (
     answers_all,
     compare,
     gaps,
+    metrics_end,
     moment,
     questions,
     snapshot_dir,
@@ -210,9 +211,9 @@ LIKE_EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
             },
             {
                 "get_like_consistency": "the user's like is in Redis and not in MySQL",
-                "prom_query_range:group_members": "0 for the write-behind group, for ten seconds at least",
+                "prom_query_range:group_members": "0 for the write-behind group at the end",
                 "prom_query_range:service_up": "0 for streamhub-worker, for ten seconds at least",
-                "prom_query_range:group_lag": "above 0 for the write-behind group",
+                "prom_query_range:group_lag": "above 0 for the write-behind group at the end",
             },
         ],
         "refutes_alternatives": [{"get_compensation_status": "no like of the video waits to be sent again"}],
@@ -767,7 +768,7 @@ def first_look(recorded: snapshot.Snapshot, stored_by: float) -> datetime | None
             for at in sorted({r.available_at for r in recorded.readings}):
                 if not before.available_at <= at < min(after.observed_at, limit):
                     continue
-                if answers_all(recorded, [*calls, ("change_log", {})], at):
+                if answers_all(recorded, [*calls, ("change_log", {})], at) and metrics_end(recorded, at):
                     return at
     return None
 

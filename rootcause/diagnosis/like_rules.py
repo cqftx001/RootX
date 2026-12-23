@@ -31,6 +31,9 @@ def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReaso
             )
         return report.stuck(case, "没有发现缺失的点赞，但这个作品的点赞关系、分片或计数不一致")
 
+    if not likes.seen_lately(case).holds:
+        return report.stuck(case, "点赞的读数太旧，不知道它现在是否已经落库")
+
     left = case.tools.budget.left()
     if left.calls < LONGEST:
         return EscalationReason(

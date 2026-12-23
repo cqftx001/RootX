@@ -30,8 +30,11 @@ class Fact:
 class Facts:
     """The facts behind some evidence ids, seen from one incident."""
 
-    def __init__(self, facts: Iterable[Fact], incident: Incident, statements: dict[str, str]) -> None:
+    def __init__(
+        self, facts: Iterable[Fact], incident: Incident, as_of: datetime, statements: dict[str, str]
+    ) -> None:
         self._facts = list(facts)
+        self._as_of = as_of
         self._incident = incident
         self._statements = statements
 
@@ -64,7 +67,8 @@ class Facts:
         return self.values(metric, target, self._incident.window)
 
     def lately(self, metric: str, target: str) -> list[float]:
-        """The samples of the last ten seconds of the window. Nothing, unless every one of them is there."""
+        """The samples of the last ten seconds of the window, the latest one first. Nothing, unless every one
+        of them is there."""
         samples = {
             sample.at: sample.value
             for f in self._facts
@@ -79,9 +83,9 @@ class Facts:
 
     @property
     def looked_lately(self) -> bool:
-        """At the like, seen from the latest moment that is in evidence."""
+        """At the like. An older look does not show that it is still missing."""
         seen = [at for _, at in self.complaint_seen("get_like_consistency")]
-        return bool(seen) and max(f.observed_at for f in self._facts) - max(seen) < LATE
+        return bool(seen) and self._as_of - max(seen) < LATE
 
     def last(self, metric: str, target: str) -> float | None:
         """The value at the end of the window. None if that very sample is missing."""
@@ -356,6 +360,16 @@ def _lasts(metric: str, target: str, at_zero: bool, lasts: bool = True) -> Check
     return check
 
 
+def _ends(metric: str, target: str, at_zero: bool) -> Check:
+    """What the last sample says, which stands for the present."""
+
+    def check(f: Facts) -> bool:
+        found = f.lately(metric, target)
+        return bool(found) and (found[0] == 0) is at_zero
+
+    return check
+
+
 def _likes_pile_up(f: Facts) -> bool:
     groups = f.of("kafka_group_describe", group=LIKE_GROUP)
     return any(d.members == 0 and sum(p.lag for p in d.partitions) for d in groups)
@@ -367,11 +381,13 @@ def _writer_keeps_up(f: Facts) -> bool:
 
 
 _waits = _like(viewer_cached=True, viewer_stored=False)
-_WAITS = {"get_like_consistency": _waits}
 
 
 def _still_waits(f: Facts) -> bool:
     return _waits(f) and f.looked_lately
+
+
+_WAITS = {"get_like_consistency": _still_waits}
 
 
 LIKE_RULES: dict[str, Rules] = {
@@ -381,8 +397,8 @@ LIKE_RULES: dict[str, Rules] = {
             for shown in (
                 {"kafka_group_describe": _likes_pile_up},
                 {
-                    "prom_query_range:group_members": _lasts("group_members", LIKE_GROUP, at_zero=True),
-                    "prom_query_range:group_lag": lambda f: (f.last("group_lag", LIKE_GROUP) or 0) > 0,
+                    "prom_query_range:group_members": _ends("group_members", LIKE_GROUP, at_zero=True),
+                    "prom_query_range:group_lag": _ends("group_lag", LIKE_GROUP, at_zero=False),
                 },
             )
         ),

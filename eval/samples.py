@@ -3,16 +3,14 @@
 import hashlib
 import json
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from eval.cases import CASES, Case
-from eval.facts import LATE, LIKE_GROUP, WORKER
 from lab.experiment import Params, truth_dir
-from lab.recorder import SERIES_TOOL, snapshot_dir
+from lab.recorder import metrics_end, snapshot_dir
 from rootcause.contracts.base import TimeWindow
 from rootcause.tools import snapshot
-from rootcause.tools.models import METRIC_GRID, Series
 from rootcause.tools.snapshot import Snapshot
 
 JUDGED = ("fault", "normal")  # the verdicts the oracle has rules for
@@ -77,21 +75,12 @@ def pair(case: Case, truth: dict[str, Any], recorded: Snapshot) -> Sample:
 
 
 def earlier(recorded: Snapshot, as_of: datetime) -> Snapshot:
-    """The same incident as it looked at an earlier moment. The window ends where the metrics did by then: the
-    recorder asks for them every few seconds only, and the last ones were not in yet."""
+    """The same incident as it looked at an earlier moment. The window ends where the metrics did by then."""
     if as_of > recorded.manifest.as_of:
         raise ValueError("the recording ends before this moment")
     readings = tuple(r for r in recorded.readings if max(r.observed_at, r.available_at) <= as_of)
-    answers = [Series.model_validate(r.data) for r in readings if r.tool == SERIES_TOOL and r.error is None]
-    there = [
-        {s.at for a in answers if (a.metric, a.target) == series for s in a.samples}
-        for series in (("service_up", WORKER), ("group_lag", LIKE_GROUP), ("group_members", LIKE_GROUP))
-    ]
-    end = max(set.intersection(*there), default=recorded.incident.window.start)
-    lately = [end - timedelta(seconds=s) for s in range(0, int(LATE.total_seconds()) + 1, METRIC_GRID)]
-    if min(lately) < recorded.incident.window.start or not all(
-        at in found for found in there for at in lately
-    ):
+    end = metrics_end(recorded, as_of)
+    if end is None:
         raise TooEarly("the metrics of the incident were not recorded by then")
     window = TimeWindow(start=recorded.incident.window.start, end=end)
     # It must not look different from any other: only the harmless waits are asked about early.
