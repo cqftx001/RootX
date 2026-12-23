@@ -7,6 +7,7 @@ from rootcause.diagnosis import report
 from rootcause.diagnosis.casebook import Casebook
 from rootcause.diagnosis.checks import CHECKS, delivery
 from rootcause.diagnosis.verify import verify
+from rootcause.tools.registry import TOOLS
 
 
 def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReason:
@@ -75,11 +76,12 @@ def _settle(case: Casebook, limit: Budget, kind: str) -> RootCauseReport | Escal
 
 
 def _stuck(case: Casebook, note: str) -> EscalationReason:
-    if case.down:
+    if gaps := case.gaps():
+        sources = sorted({TOOLS[reading.tool].source for reading in gaps})
         return EscalationReason(
             kind="missing_data",
-            evidence_ids=[i for reading in case.down.values() for i in reading.evidence_ids],
-            missing_sources=sorted(case.down),
-            note=f"{note}；数据源不可用：{', '.join(sorted(case.down))}",
+            evidence_ids=[i for reading in gaps for i in reading.evidence_ids],
+            missing_sources=sources,
+            note=f"{note}；缺少数据：{', '.join(sources)}",
         )
     return EscalationReason(kind="no_rule", note=note)

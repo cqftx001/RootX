@@ -2,7 +2,8 @@ from dataclasses import replace
 
 import pytest
 
-from eval.gate import KINDS, Attempt, broken_conditions, decide
+from eval.cases import CASES
+from eval.gate import ESCALATED, Attempt, broken_conditions, decide, solved
 from eval.oracle import Judgement
 
 GOOD = Judgement(
@@ -25,16 +26,15 @@ GOOD = Judgement(
     denied_calls=0,
 )
 BAD = replace(GOOD, failures=("wrong_verdict:unknown",))
-HARD = [f"{kind}-{n}" for kind in ("S1", "S8a") for n in (1, 2, 3)]
 
 
 def attempts(solves: dict[str, int], wrong: str = "") -> list[Attempt]:
     """Everybody solves the simple cases, and the first so many of the hard ones."""
     result = []
     for name, count in solves.items():
-        for case in [f"{kind}-{n}" for kind in KINDS for n in (1, 2, 3)]:
-            hard = case in HARD
-            judgement = BAD if hard and HARD.index(case) >= count else GOOD
+        for case in [case.name for case in CASES]:
+            hard = case in ESCALATED
+            judgement = BAD if hard and ESCALATED.index(case) >= count else GOOD
             if name == wrong and judgement is BAD:
                 judgement = replace(BAD, confidently_wrong=True)
             route = "model" if hard else "rules"
@@ -85,6 +85,28 @@ def test_some_conditions_have_no_exceptions(change: dict[str, object]) -> None:
     assert broken_conditions(run) and decide(run) == "fix first"
 
 
-def test_samples_must_be_complete() -> None:
-    run = [a for a in attempts({"A+": 0, "B": 0, "D": 6}) if a.case != "S1-3"]
-    assert decide(run) == "fix first"
+def test_only_the_planned_runs_count() -> None:
+    run = attempts({"A+": 0, "B": 6, "D": 6})
+    lost = [a for a in run if not (a.strategy == "B" and a.case in ESCALATED and a.replay > 1)]
+    assert decide(run).startswith("shrink")
+    for wrong in (
+        lost,
+        [a for a in run if a.case != "S1-3"],
+        [a for a in run if a.strategy != "B"],
+        [*run, run[-1]],
+        [*run, replace(run[-1], case="S9-1")],
+    ):
+        assert decide(wrong) == "fix first"
+    assert len(solved([*run, *(replace(run[-1], case="S9-1", replay=r) for r in (1, 2, 3))], "D")) == 6
+
+
+def test_fewer_confident_answers_do_not_hide_the_mistakes_among_them() -> None:
+    """One mistake each, but B was confident in all of its attempts and D only in that one."""
+    run = attempts({"A+": 0, "B": 3, "D": 5})
+    for name, others in (("B", True), ("D", False)):
+        mine = [i for i, a in enumerate(run) if a.strategy == name and a.case in ESCALATED]
+        for i in mine:
+            run[i] = replace(run[i], judgement=replace(run[i].judgement, confident=others))
+        worst = replace(BAD, confident=True, confidently_wrong=True)
+        run[mine[-1]] = replace(run[mine[-1]], judgement=worst)
+    assert decide(run).startswith("shrink")

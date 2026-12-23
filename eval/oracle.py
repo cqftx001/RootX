@@ -93,8 +93,8 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     failures += [f"missed_cause:{kind}" for kind, _ in sorted(truth.causes - claims.keys())]
     failures += [
         f"insufficient_evidence:{kind}"
-        for (kind, target), claim in sorted(claims.items())
-        if (kind, target) in truth.causes and not confirmed(RULES[kind], again.facts(claim.evidence_ids))
+        for (kind, _), claim in sorted(claims.items())
+        if kind not in RULES or not confirmed(RULES[kind], again.facts(claim.evidence_ids))
     ]
     normal = report.verdict == truth.verdict == "normal"
     if normal and not confirmed(NORMAL, again.facts(report.finding_evidence_ids)):

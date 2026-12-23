@@ -408,3 +408,18 @@ def test_a_truth_of_another_recording_is_refused(make: Make) -> None:
 
 def test_the_oracle_and_the_recorder_mean_the_same_statement() -> None:
     assert FOLLOWER_PAGE == recorder.FOLLOWER_PAGE
+
+
+def test_a_wrong_cause_without_evidence_is_also_a_claim_without_evidence(make: Make) -> None:
+    good = solved(make("missing_index"))
+    invented = good.report.root_causes[0].model_dump() | {"type": "traffic.surge", "target": TOPIC}
+    judgement = judge(make("missing_index"), reference._with(good, root_causes=[invented]))
+    assert "insufficient_evidence:traffic.surge" in judgement.failures
+
+
+def test_a_worker_without_a_last_sample_is_not_proven_down(make: Make) -> None:
+    ended = series("service_up", WORKER, 1, 0)
+    cut = ended.model_copy(update={"data": ended.data | {"samples": ended.data["samples"][:-3]}})
+    readings = [r for r in scene("worker_down") if r.args.get("metric") != "service_up"]
+    sample = make("worker_down", [*readings, cut])
+    assert "insufficient_evidence:kafka.consumer_down" in judge(sample, solved(sample)).failures

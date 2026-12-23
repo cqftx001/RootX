@@ -36,6 +36,7 @@ HYPOTHESES = {
             distinguishes=(
                 ("consumer_present", lambda case: _negated(f.consumer_gone(case))),
                 ("consumption_fell", f.consumption_fell),
+                ("page_avoids_index", f.page_avoids_index),
             ),
             refuted_by=(
                 ("index_present", lambda case: _negated(f.index_missing(case))),
@@ -47,8 +48,15 @@ HYPOTHESES = {
             "kafka.consumer_down",
             "streamhub-worker",
             "分发消费组没有成员，worker 已停止",
-            needs=(("undelivered", f.undelivered), ("consumer_gone", f.consumer_gone)),
-            distinguishes=(("worker_stopped", f.worker_stopped),),
+            needs=(
+                ("undelivered", f.undelivered),
+                ("consumer_gone", f.consumer_gone),
+                (
+                    "worker_stopped",
+                    f.worker_stopped,
+                ),  # or it runs, but cannot join
+            ),
+            distinguishes=(),
             refuted_by=(("consumer_present", lambda case: _negated(f.consumer_gone(case))),),
         ),
         Hypothesis(

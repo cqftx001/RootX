@@ -85,16 +85,21 @@ def due_at(case: Casebook) -> datetime | None:
 
 
 def _awaited(case: Casebook) -> tuple[Fact, datetime | None]:
-    video, _, author, inbox, *_ = _subject(case)
+    video, relation, author, inbox, *_ = _subject(case)
     due = entitled(case)
-    if not due.holds or video is None or author is None or inbox is None or mode(case) is None:
+    if not due.holds or video is None or relation is None or author is None or inbox is None:
+        return UNKNOWN, None
+    if mode(case) is None:
         return UNKNOWN, None
     ids = (*due.evidence_ids, *_ids(author, inbox))
     if mode(case) == "PULL" or inbox.data.present:
         return Fact(False, ids), None
     published = video.data.published_at
     trimmed = inbox.data.oldest_at and published and published < inbox.data.oldest_at
-    if published is None or trimmed:
+    # Never sent to the fan-out, or published before the viewer followed: other paths, other faults.
+    since = relation.data.since
+    elsewhere = video.data.dispatch_pending or (since and published and since > published)
+    if published is None or trimmed or elsewhere:
         return UNKNOWN, None
     # The age at the time of the look, not of the complaint: those are different moments.
     looked = case.tools.evidence[inbox.evidence_ids[0]].observed_at
@@ -120,7 +125,9 @@ def consumer_gone(case: Casebook) -> Fact:
 
 def worker_stopped(case: Casebook) -> Fact:
     up = _series(case, "service_up", WORKER)[1]
-    return Fact(up.data.samples[-1].value == 0, _ids(up)) if up else UNKNOWN
+    if up is None or up.data.samples[-1].at != up.args.instants[-1]:
+        return UNKNOWN  # down at some point is not down now
+    return Fact(up.data.samples[-1].value == 0, _ids(up))
 
 
 def _series(case: Casebook, metric: str, target: str) -> tuple[Reading | None, Reading | None]:
@@ -168,12 +175,14 @@ def backlog_grew(case: Casebook) -> Fact:
 
 
 def follower_page(case: Casebook) -> str | None:
-    """The digest of the query that reads an author's followers, once the statements are known."""
-    for reading in _statements(case):
-        for row in reading.data.digests if reading else []:
-            if _reads_followers(row):
-                return row.digest_id
-    return None
+    """The digest of the query that reads an author's followers: the busiest one, if it comes in variants."""
+    pages = _pages(_statements(case)[1])
+    return max(pages.values(), key=lambda row: (row.executions, row.digest_id)).digest_id if pages else None
+
+
+def _pages(reading: Reading | None) -> dict[str, m.DigestStat]:
+    rows = reading.data.digests if reading else []
+    return {row.digest_id: row for row in rows if _reads_followers(row) and row.executions}
 
 
 def _reads_followers(row: m.DigestStat) -> bool:
@@ -189,16 +198,12 @@ def _statements(case: Casebook) -> tuple[Reading | None, Reading | None]:
 
 def _page_growth(case: Casebook) -> tuple[float | None, tuple[str, ...]]:
     before, during = _statements(case)
-    if before is None or during is None:
-        return None, ()
-    rows = [
-        next(
-            (r.rows_examined / r.executions for r in d.data.digests if _reads_followers(r) and r.executions),
-            0,
-        )
-        for d in (before, during)
-    ]
-    return (rows[1] / rows[0] if all(rows) else None), _ids(before, during)
+    digest = follower_page(case)
+    usual, now = _pages(before).get(digest or ""), _pages(during).get(digest or "")
+    if before is None or during is None or usual is None or now is None or not usual.rows_examined:
+        return None, ()  # two variants of the query differ in cost without anything being wrong
+    growth = (now.rows_examined / now.executions) / (usual.rows_examined / usual.executions)
+    return growth, _ids(before, during)
 
 
 def page_degraded(case: Casebook) -> Fact:

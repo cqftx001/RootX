@@ -61,27 +61,43 @@ class Facts:
     def during(self, metric: str, target: str) -> list[float]:
         return self.values(metric, target, self._incident.window)
 
+    def last(self, metric: str, target: str) -> float | None:
+        """The value at the end of the window. None if that very sample is missing."""
+        ends = [
+            f.data.samples[-1].value
+            for f in self._facts
+            if f.tool == "prom_query_range"
+            and (f.args.metric, f.args.target, f.args.window) == (metric, target, self._incident.window)
+            and f.data.samples
+            and f.data.samples[-1].at == f.args.instants[-1]
+        ]
+        return ends[-1] if ends else None
+
     def ratio(self, metric: str, target: str) -> float | None:
         """Average rate of the incident compared with before. None: one of the two is not in evidence."""
         before, during = self.before(metric, target), self.during(metric, target)
         return fmean(during) / fmean(before) if before and during and fmean(before) else None
 
-    def rows_per_page(self, window: TimeWindow) -> float | None:
-        """From the evidence that saw most of them, if there are several pieces."""
-        rows = [
-            row
+    def rows_per_page(self, window: TimeWindow) -> dict[str, tuple[int, float]]:
+        """By digest: executions and rows for each. From the evidence that saw most, if there are several."""
+        rows = sorted(
+            (row.executions, row.rows_examined, row.digest_id)
             for f in self._facts
             if f.tool == "mysql_top_digests" and f.args.window and _within(f.args.window, window)
             for row in f.data.digests
             if row.statement.startswith(FOLLOWER_PAGE) and row.executions
-        ]
-        most = max(rows, key=lambda row: (row.executions, row.rows_examined), default=None)
-        return most.rows_examined / most.executions if most else None
+        )
+        return {digest: (executions, examined / executions) for executions, examined, digest in rows}
 
     def page_growth(self) -> float | None:
+        """Of one and the same statement: variants of it may differ in cost without anything being wrong."""
         before = self.rows_per_page(self._incident.baseline)
         during = self.rows_per_page(self._incident.window)
-        return during / before if before and during else None
+        common = [digest for digest in during if before.get(digest, (0, 0))[1]]
+        if not common:
+            return None
+        busiest = max(common, key=lambda digest: during[digest])
+        return during[busiest][1] / before[busiest][1]
 
     def page_plans(self) -> list[m.TableAccess]:
         """How MySQL reads user_follow for the follower page. Other statements read that table, too."""
@@ -145,7 +161,8 @@ def _group_has_members(f: Facts) -> bool:
 
 
 def _ends_at_zero(metric: str, target: str) -> Check:
-    return lambda f: f.during(metric, target)[-1:] == [0]
+    """At the end of the window: down at some point is not down now."""
+    return lambda f: f.last(metric, target) == 0
 
 
 def _lag_grows(f: Facts) -> bool:

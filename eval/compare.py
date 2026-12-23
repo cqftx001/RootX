@@ -1,13 +1,12 @@
 """``python -m eval compare``: runs the strategies on the same samples and applies the gate."""
 
 import json
-import time
 from collections import Counter
 from collections.abc import Callable
 from dataclasses import asdict
 from datetime import UTC, datetime
 
-from eval.gate import REPLAYS, Attempt, broken_conditions, confidently_wrong, decide, solved
+from eval.gate import ESCALATED, REPLAYS, Attempt, broken_conditions, confidence, decide, solved
 from eval.oracle import judge
 from eval.runner import Strategy, run
 from eval.samples import Sample, load
@@ -24,9 +23,9 @@ class Counted:
         self._model = model
         self.calls = self.tokens = 0
 
-    def complete(self, system: str, user: str, timeout: float) -> Completion:
+    def complete(self, system: str, user: str, timeout: float, max_tokens: int) -> Completion:
         self.calls += 1
-        answer = self._model.complete(system, user, timeout)
+        answer = self._model.complete(system, user, timeout, max_tokens)
         self.tokens += answer.tokens
         return answer
 
@@ -49,11 +48,11 @@ def attempt(
     model: Model | None,
 ) -> Attempt:
     counted = Counted(model) if model else None
-    started = time.monotonic()
-    judgement, route, error = None, "", ""
+    judgement, route, error, elapsed = None, "", "", 0
     try:
         submission = run(make(counted), sample)
-        judgement, route = judge(sample, submission), submission.report.route
+        elapsed, route = submission.elapsed_ms, submission.report.route
+        judgement = judge(sample, submission)
     except Exception as failure:  # a strategy that crashes has failed this sample, not the comparison
         error = f"{type(failure).__name__}: {failure}"
     return Attempt(
@@ -64,7 +63,7 @@ def attempt(
         route=route,
         model_calls=counted.calls if counted else 0,
         tokens=counted.tokens if counted else 0,
-        elapsed_ms=int((time.monotonic() - started) * 1000),
+        elapsed_ms=elapsed,
         error=error,
     )
 
@@ -92,8 +91,11 @@ def table(attempts: list[Attempt]) -> str:
         reasons = ", ".join(why)
         lines.append(f"{name:8}  {case:6}  {passed}/{len(group)}  {verdicts}  {calls}  {tokens}  {reasons}")
     for name in dict.fromkeys(a.strategy for a in attempts):
-        wrong = confidently_wrong(attempts, name)
-        lines.append(f"{name}: {len(solved(attempts, name))}/6 escalated solved, {wrong} confidently wrong")
+        wrong, sure, all_of_them = confidence(attempts, name)
+        lines.append(
+            f"{name}: {len(solved(attempts, name))}/{len(ESCALATED)} escalated solved; of {all_of_them} "
+            f"attempts at them {sure} were confident, {wrong} of those wrong"
+        )
     return "\n".join([*lines, *broken_conditions(attempts), f"decision: {decide(attempts)}"])
 
 

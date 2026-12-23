@@ -94,6 +94,72 @@ def test_the_rules_admit_what_they_cannot_decide(make: Make) -> None:
     assert "traffic.surge" in report.unknown_reason
 
 
+def test_variants_of_a_query_are_not_compared_with_each_other(make: Make) -> None:
+    """Before, one variant ran; now another that always cost more. Neither has become slower."""
+
+    def both(seconds: float, cheap: int, dear: int) -> SnapshotReading:
+        shown = statements(seconds, cheap, cheap * 500)
+        page, other = shown.data["digests"]
+        costly = page | {"digest_id": "c" * 64, "executions": dear, "rows_examined": dear * 400_000}
+        return shown.model_copy(update={"data": {"digests": [page, costly, other]}})
+
+    readings = [
+        *without("missing_index", "mysql_top_digests"),
+        both(-1, 100, 100),
+        both(29, 200, 100),
+        both(59, 200, 200),
+    ]
+    sample = make("missing_index", readings)
+    assert solve(sample).verdict == "unknown"
+    report = solve(sample, search)
+    assert "mysql.missing_index" not in {cause.type for cause in report.root_causes}
+
+
+def test_without_the_plan_of_the_query_the_rules_are_not_sure(make: Make) -> None:
+    sample = make("missing_index", without("missing_index", "mysql_explain"))
+    assert solve(sample).verdict == "unknown"
+    assert [cause.confidence for cause in solve(sample, search).root_causes] == ["medium"]
+
+
+def test_a_worker_is_only_down_if_the_last_sample_says_so(make: Make) -> None:
+    ended = series("service_up", WORKER, 1, 0)
+    cut = ended.model_copy(update={"data": ended.data | {"samples": ended.data["samples"][:-3]}})
+    for readings in (without("worker_down", "service_up"), [*without("worker_down", "service_up"), cut]):
+        sample = make("worker_down", readings)
+        for escalate in (None, search):
+            assert solve(sample, escalate).verdict == "unknown"
+
+
+@pytest.mark.parametrize("scenario", CAUSES)
+@pytest.mark.parametrize(
+    ("tool", "args", "change"),
+    [
+        ("get_video_state", {"video_id": "3"}, {"dispatch_pending": True}),
+        ("check_follow_relation", WHO, {"since": at(45).isoformat()}),
+    ],
+)
+def test_a_video_that_never_took_this_path_blames_nobody_on_it(
+    make: Make, scenario: str, tool: str, args: dict[str, str], change: dict[str, Any]
+) -> None:
+    [usual] = [r for r in scene(scenario) if r.tool == tool]
+    readings = [*without(scenario, tool), reading(tool, args, 60, usual.data | change)]
+    sample = make(scenario, readings)
+    for escalate in (None, search):
+        assert solve(sample, escalate).verdict == "unknown"
+
+
+def test_a_question_without_an_answer_is_missing_data(make: Make) -> None:
+    usual = series("produce_rate", TOPIC, 5, 5)
+    late = [s for s in usual.data["samples"] if s["at"] >= at(30).isoformat()]
+    readings = [
+        *without("missing_index", "produce_rate"),
+        usual.model_copy(update={"data": usual.data | {"samples": late}}),
+    ]
+    [reason] = solve(make("missing_index", readings), search).escalation_reasons
+    assert (reason.kind, reason.missing_sources) == ("missing_data", ["prometheus"])
+    assert reason.evidence_ids
+
+
 # ---- search ----
 
 
@@ -154,7 +220,7 @@ class Script:
         self.questions: list[str] = []
         self._tokens = tokens
 
-    def complete(self, system: str, user: str, timeout: float) -> Completion:
+    def complete(self, system: str, user: str, timeout: float, max_tokens: int) -> Completion:
         self.questions.append(user)
         answer = self.answers.pop(0)
         if isinstance(answer, Exception):
@@ -163,8 +229,7 @@ class Script:
 
 
 def step(*checks: str, cause: str | None = None, done: bool = False) -> dict[str, Any]:
-    causes = [{"type": cause, "explanation": "because"}] if cause else []
-    return {"checks": list(checks), "causes": causes, "done": done}
+    return {"reason": "because", "checks": list(checks), "causes": [cause] if cause else [], "done": done}
 
 
 DATABASE = step("statements", "indexes")
@@ -177,7 +242,7 @@ def test_the_model_chooses_and_the_code_confirms(make: Make) -> None:
     result = run(lambda incident, box: diagnose(incident, box, plan_with(model)), sample)
     assert judge(sample, result).passed
     assert result.report.cost.tokens == 200
-    assert result.report.root_causes[0].explanation == "because"
+    assert "because" not in result.report.model_dump_json()  # nobody has checked what a model writes
 
 
 @pytest.mark.parametrize("cause", ["mysql.missing_index", "kafka.consumer_down", "traffic.surge"])
@@ -211,10 +276,31 @@ def test_a_model_that_never_makes_sense_or_never_answers_ends_as_unknown(make: M
         assert solve(sample, plan_with(model)).verdict == "unknown" and not model.answers
 
 
-def test_the_token_limit_ends_the_run(make: Make) -> None:
-    model = Script(DATABASE, FOUND, tokens=LIMIT.tokens)
+@pytest.mark.parametrize(("tokens", "questions"), [(LIMIT.tokens, 1), (LIMIT.tokens // 2 + 1, 2)])
+def test_an_answer_beyond_the_token_limit_does_not_count(make: Make, tokens: int, questions: int) -> None:
+    model = Script(DATABASE, FOUND, tokens=tokens)
     assert solve(make("missing_index", with_peak()), plan_with(model)).verdict == "unknown"
-    assert len(model.questions) == 1
+    assert len(model.questions) == questions
+
+
+def test_checks_beyond_the_token_limit_are_not_run(make: Make) -> None:
+    model = Script(DATABASE, tokens=LIMIT.tokens + 1)
+    result = run(
+        lambda incident, box: diagnose(incident, box, plan_with(model)), make("missing_index", with_peak())
+    )
+    assert not any(call.tool == "mysql_table_indexes" for call in result.calls)
+
+
+def test_the_model_sees_what_the_search_decides_by(make: Make) -> None:
+    """Two incidents that only differ in the cost of the page have to look different."""
+    cheap = [r for r in with_peak() if r.tool != "mysql_top_digests"]
+    cheap += [statements(-1, 100, 50_000), statements(29, 200, 100_000), statements(59, 300, 150_000)]
+    seen = []
+    for readings in (with_peak(), cheap):
+        model = Script(DATABASE, step(done=True))
+        solve(make("missing_index", readings), plan_with(model))
+        seen.append(model.questions[1])
+    assert seen[0] != seen[1]
 
 
 def test_the_model_is_not_told_the_answer(make: Make) -> None:

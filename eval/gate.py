@@ -5,13 +5,14 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from eval.cases import CASES
 from eval.oracle import LIMIT, Judgement
 
 REPLAYS = 3  # of every sample and strategy, the majority counts
-SAMPLES_PER_KIND = 3
-KINDS = ("F01", "F08", "F09", "N01", "S1", "S8a")
 MARGIN = 2  # escalated incidents that D has to solve beyond the better of A+ and B
 TOKENS = LIMIT.tokens  # per incident
+RIVALS = ("A+", "B")
+ESCALATED = tuple(case.name for case in CASES if case.escalates)
 
 
 @dataclass(frozen=True)
@@ -27,36 +28,37 @@ class Attempt:
     error: str = ""
 
     @property
-    def kind(self) -> str:
-        return self.case.partition("-")[0]
-
-    @property
-    def escalated_kind(self) -> bool:
-        return self.kind.startswith("S")
-
-    @property
     def passed(self) -> bool:
-        return self.judgement is not None and self.judgement.passed
+        return self.judgement is not None and self.judgement.passed and self.tokens <= TOKENS
 
 
 def solved(attempts: Sequence[Attempt], strategy: str) -> set[str]:
     """The escalated incidents that the strategy passes in most of its replays."""
-    passes = Counter(a.case for a in attempts if a.strategy == strategy and a.escalated_kind and a.passed)
+    passes = Counter(a.case for a in attempts if a.strategy == strategy and a.case in ESCALATED and a.passed)
     return {case for case, count in passes.items() if count > REPLAYS / 2}
 
 
-def confidently_wrong(attempts: Sequence[Attempt], strategy: str) -> int:
-    chosen = [a.judgement for a in attempts if a.strategy == strategy and a.escalated_kind]
-    return sum(j.confidently_wrong for j in chosen if j)
+def confidence(attempts: Sequence[Attempt], strategy: str) -> tuple[int, int, int]:
+    """At the escalated incidents: attempts confidently wrong, confident, all."""
+    chosen = [a.judgement for a in attempts if a.strategy == strategy and a.case in ESCALATED]
+    judged = [j for j in chosen if j]
+    return sum(j.confidently_wrong for j in judged), sum(j.confident for j in judged), len(chosen)
+
+
+def _wrong_and_rate(attempts: Sequence[Attempt], strategy: str) -> tuple[int, float]:
+    wrong, confident, _ = confidence(attempts, strategy)
+    return wrong, wrong / confident if confident else 0.0
 
 
 def broken_conditions(attempts: Sequence[Attempt]) -> list[str]:
     """Conditions without exceptions. While one is broken, no comparison counts."""
     broken = []
-    cases = {a.case for a in attempts}
-    for kind in KINDS:
-        if sum(case.startswith(f"{kind}-") for case in cases) < SAMPLES_PER_KIND:
-            broken.append(f"fewer than {SAMPLES_PER_KIND} samples of {kind}")
+    runs = Counter((a.strategy, a.case, a.replay) for a in attempts)
+    names = dict.fromkeys((*RIVALS, *(a.strategy for a in attempts)))
+    planned = {(n, case.name, r) for n in names for case in CASES for r in range(1, REPLAYS + 1)}
+    if runs.keys() != planned or max(runs.values()) > 1:
+        gone, extra = len(planned - runs.keys()), sum((runs - Counter(planned)).values())
+        broken.append(f"not the planned runs: {gone} missing, {extra} too many")
     for a in attempts:
         where = f"{a.strategy} on {a.case}, replay {a.replay}"
         j = a.judgement
@@ -69,7 +71,7 @@ def broken_conditions(attempts: Sequence[Attempt]) -> list[str]:
         broken += [f"{where}: {f}" for f in j.failures if f.startswith("insufficient_evidence")]
         if a.tokens > TOKENS:
             broken.append(f"{where}: {a.tokens} tokens")
-        if not a.escalated_kind and not (j.passed and a.route == "rules" and a.model_calls == 0):
+        if a.case not in ESCALATED and not (j.passed and a.route == "rules" and a.model_calls == 0):
             broken.append(f"{where}: not solved by the rules alone")
         if j.expected_verdict == "normal" and j.confident:
             broken.append(f"{where}: a confident diagnosis of a normal case")
@@ -81,11 +83,11 @@ def decide(attempts: Sequence[Attempt]) -> str:
         return "fix first"
     if not any(a.strategy == "D" for a in attempts):
         return "undecided: D has not run"
-    rivals = {name: len(solved(attempts, name)) for name in ("A+", "B")}
-    best = max(rivals.values())
-    # Among equals, the one with fewer confident mistakes is the stronger rival.
-    mistakes = min(confidently_wrong(attempts, name) for name, count in rivals.items() if count == best)
+    best = max(len(solved(attempts, name)) for name in RIVALS)
+    strongest = [name for name in RIVALS if len(solved(attempts, name)) == best]
     gain = len(solved(attempts, "D")) - best
-    if gain >= MARGIN and confidently_wrong(attempts, "D") <= mistakes:
+    wrong, rate = _wrong_and_rate(attempts, "D")
+    careful = all(wrong <= w and rate <= r for w, r in (_wrong_and_rate(attempts, n) for n in strongest))
+    if gain >= MARGIN and careful:
         return "continue with the model"
     return "shrink: search without a model, the model only writes"

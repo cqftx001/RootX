@@ -3,6 +3,7 @@ only counts once ``verify`` confirms it."""
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from statistics import fmean
 from typing import Protocol
 
 from pydantic import Field, ValidationError
@@ -10,9 +11,10 @@ from pydantic import Field, ValidationError
 from rootcause.contracts.base import Budget, ContractModel, Text
 from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
 from rootcause.diagnosis import report
-from rootcause.diagnosis.casebook import Casebook
+from rootcause.diagnosis.casebook import Casebook, Reading
 from rootcause.diagnosis.checks import CHECKS, available
 from rootcause.diagnosis.verify import HYPOTHESES
+from rootcause.tools import models as m
 
 ROUNDS = 5
 INVALID_ANSWERS = 2  # tolerated in one run
@@ -25,8 +27,9 @@ class Completion:
 
 
 class Model(Protocol):
-    def complete(self, system: str, user: str, timeout: float) -> Completion:
-        """Raises ``ModelFailure`` if there is no answer in time."""
+    def complete(self, system: str, user: str, timeout: float, max_tokens: int) -> Completion:
+        """Raises ``ModelFailure`` if there is no answer in time. ``max_tokens`` is what is left for question
+        and answer together."""
         ...
 
 
@@ -34,20 +37,16 @@ class ModelFailure(Exception):
     pass
 
 
-class Cause(ContractModel):
-    type: Text
-    explanation: Text
-
-
 class Step(ContractModel):
+    reason: str = ""  # makes the model think first; it does not go anywhere
     checks: list[Text] = Field(default=[], max_length=3)
-    causes: list[Cause] = []
+    causes: list[Text] = []
     done: bool
 
 
 SYSTEM = """你是短视频后端 StreamHub 的故障诊断员。规则已经查过一部分，但无法下结论，由你决定接下来查什么。
 每次只输出一个 JSON 对象，不要输出其他文字：
-{"checks": ["检查名"], "causes": [{"type": "根因类型", "explanation": "一句话说明"}], "done": false}
+{"reason": "一句话说明你的判断", "checks": ["检查名"], "causes": ["根因类型"], "done": false}
 - checks：接下来最能区分候选根因的 1 到 3 项检查，只能从「可用检查」里选。
 - causes：你目前认为已被证据支持的根因，只能从「候选根因」里选。
   不确定就留空，不要把传播出来的症状当作独立根因。
@@ -64,7 +63,7 @@ def plan_with(model: Model) -> Callable[[Casebook, Budget, EscalationReason], Ro
 
 def _run(model: Model, case: Casebook, limit: Budget, reason: EscalationReason) -> RootCauseReport:
     done: set[str] = set()
-    causes: dict[str, str] = {}
+    causes: list[str] = []
     tokens = invalid = rounds = 0
     note = ""
     while rounds < ROUNDS and tokens < limit.tokens:
@@ -72,10 +71,13 @@ def _run(model: Model, case: Casebook, limit: Budget, reason: EscalationReason) 
         if seconds <= 0:
             break
         try:
-            answer = model.complete(SYSTEM, _situation(case, reason, done, note), seconds)
+            question = _situation(case, reason, done, note)
+            answer = model.complete(SYSTEM, question, seconds, limit.tokens - tokens)
         except ModelFailure:
             break
         tokens += answer.tokens
+        if tokens > limit.tokens:
+            break  # an answer beyond the limit does not count
         try:
             step = _parse(answer.text, case, done)
         except ValueError as error:
@@ -84,7 +86,7 @@ def _run(model: Model, case: Casebook, limit: Budget, reason: EscalationReason) 
                 break
             continue
         rounds, note = rounds + 1, ""
-        causes = {cause.type: cause.explanation for cause in step.causes}
+        causes = step.causes
         if step.done or not step.checks:
             break
         for name in step.checks:
@@ -92,7 +94,7 @@ def _run(model: Model, case: Casebook, limit: Budget, reason: EscalationReason) 
             if any(check.name == name for check in available(case, done)):
                 CHECKS[name].run(case)
             done.add(name)
-    return report.conclude(case, limit, causes, reason=reason, tokens=tokens, explanations=causes)
+    return report.conclude(case, limit, causes, reason=reason, tokens=tokens)
 
 
 def _parse(text: str, case: Casebook, done: set[str]) -> Step:
@@ -105,14 +107,37 @@ def _parse(text: str, case: Casebook, done: set[str]) -> Step:
     names |= {check.name for check in CHECKS.values() if check.after in step.checks}
     if wrong := [name for name in step.checks if name not in names]:
         raise ValueError(f"检查不可用：{', '.join(name for name in wrong if name in CHECKS) or '未知名称'}")
-    if any(cause.type not in HYPOTHESES for cause in step.causes):
+    if any(cause not in HYPOTHESES for cause in step.causes):
         raise ValueError("根因不在候选范围内")
     return step
 
 
+def _shown(reading: Reading, case: Casebook) -> list[str]:
+    """A reading as the model sees it, with the numbers that ``facts`` works with."""
+    if not reading.evidence_ids:
+        return []
+    evidence = case.tools.evidence[reading.evidence_ids[0]]
+    window = getattr(reading.args, "window", None)
+    when = "" if window is None else "正常时段，" if window == case.incident.baseline else "异常时段，"
+    lines = [f"- [{when}{evidence.source_id}] {evidence.summary}"]
+    if isinstance(reading.data, m.DigestList):
+        lines += [
+            f"  - {row.statement[:160]}：执行 {row.executions} 次，每次扫描 "
+            f"{row.rows_examined / row.executions:.0f} 行，平均 {row.total_ms / row.executions:.1f} 毫秒"
+            for row in reading.data.digests
+            if row.executions
+        ]
+    elif isinstance(reading.data, m.Series):
+        average = fmean(sample.value for sample in reading.data.samples)
+        lines[0] += f"，平均 {average:.2f}"
+    elif reading.data is not None:
+        lines[0] += "，" + "，".join(f"{name}={value}" for name, value in evidence.values.items())
+    return lines
+
+
 def _situation(case: Casebook, reason: EscalationReason, done: set[str], note: str) -> str:
     left = case.tools.budget.left()
-    evidence = [f"- [{e.source_id}] {e.summary}" for e in case.tools.evidence.values()]
+    evidence = [line for reading in case.readings for line in _shown(reading, case)]
     checks = [
         f"- {check.name}：{check.purpose}（最多 {check.calls} 次查询{'，重型' if check.heavy else ''}）"
         for check in available(case, done)

@@ -1,4 +1,5 @@
-"""Builds the report. Verdict, causes and evidence come from ``verify``; only explanations may be prose."""
+"""Builds the report. Verdict, causes and evidence come from ``verify``, and the text from templates: nobody
+has checked what a model writes."""
 
 from collections.abc import Iterable
 from typing import Any, Literal
@@ -36,7 +37,6 @@ def conclude(
     *,
     reason: EscalationReason | None = None,
     tokens: int = 0,
-    explanations: dict[str, str] | None = None,
 ) -> RootCauseReport:
     """A fault if one of the proposed causes is confirmed, otherwise what is still open."""
     verdicts = {kind: verify(kind, case) for kind in HYPOTHESES}
@@ -73,7 +73,7 @@ def conclude(
             "target": HYPOTHESES[kind].target,
             "confidence": verdicts[kind].confidence,
             "evidence_ids": list(verdicts[kind].evidence_ids),
-            "explanation": (explanations or {}).get(kind) or HYPOTHESES[kind].title,
+            "explanation": HYPOTHESES[kind].title,
         }
         for kind in confirmed
     ]
