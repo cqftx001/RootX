@@ -13,6 +13,7 @@ from scenes import (
     INDEX,
     OTHER,
     PAGE,
+    TWO,
     WHO,
     Make,
     at,
@@ -25,20 +26,102 @@ from scenes import (
 )
 
 from eval import reference, samples
-from eval.cases import CASES, Case
+from eval.cases import CASES, TIGHT, Case
 from eval.facts import FOLLOWER_PAGE, GROUP, NORMAL, RULES, TOPIC, WORKER
 from eval.oracle import Call, Submission, judge
 from eval.runner import run
 from eval.samples import Sample, Truth, pair
 from lab import recorder
-from lab.experiment import EVIDENCE, SCENARIOS, Params
+from lab.experiment import EVIDENCE, SCENARIOS, Params, evidence_of
 from rootcause.contracts.incident import Incident
 from rootcause.contracts.snapshot import SnapshotReading
+from rootcause.diagnosis.engine import diagnose
+from rootcause.diagnosis.search import search
 
 
 @pytest.mark.parametrize("scenario", [*CAUSES, "pull_author"])
 def test_right_reports_pass_and_every_mistake_is_caught(make: Make, scenario: str) -> None:
     assert list(reference.problems(make(scenario))) == []
+
+
+PEAK = (("traffic.surge", TOPIC),)
+
+
+@pytest.mark.parametrize(
+    ("scenario", "case"),
+    [
+        (TWO, {}),
+        (TWO, {"budget": TIGHT, "partial": True}),
+        (
+            "missing_index",
+            {"hidden": ("mysql",), "undecidable": True, "rule_out": (("traffic.surge", TOPIC),)},
+        ),
+    ],
+)
+def test_the_harder_cases_are_judged_as_strictly(make: Make, scenario: str, case: dict[str, Any]) -> None:
+    assert list(reference.problems(make(scenario, **case))) == []
+
+
+def test_only_a_tight_budget_excuses_an_open_cause(make: Make) -> None:
+    for partial in (True, False):
+        sample = make(TWO, partial=partial)
+        good = solved(sample)
+        first = good.report.root_causes[0]
+        rest = [c.type for c in good.report.root_causes[1:]]
+        told = reference._with(good, root_causes=[first.model_dump()], candidates=rest)
+        assert judge(sample, told).passed is partial
+        none = reference._with(good, verdict="unknown", root_causes=[], unknown_reason="-", unknowns=["-"])
+        assert not judge(sample, reference._with(none, candidates=[first.type, *rest])).correct
+
+
+def test_a_cause_is_open_confirmed_or_ruled_out(make: Make) -> None:
+    sample = make(TWO, partial=True)
+    good = solved(sample)
+    both = reference._with(good, candidates=["kafka.consumer_down"])
+    assert "contradiction:kafka.consumer_down" in judge(sample, both).failures
+
+
+def test_two_modes_at_once_prove_no_lost_relation(make: Make) -> None:
+    readings = [r for r in scene("pull_relation_gap") if r.tool != "get_fanout_mode"]
+    split = author_mode("PULL") | {"cached_mode": "PUSH"}
+    sample = make("pull_relation_gap", [*readings, reading("get_fanout_mode", {"author_id": "2"}, 60, split)])
+    assert "insufficient_evidence:feed.pull_relation_gap" in judge(sample, solved(sample)).failures
+
+
+@pytest.mark.parametrize(
+    ("tool", "change"),
+    [
+        ("get_video_state", {"deleted_at": at(50).isoformat()}),
+        ("get_video_state", {"author_id": "4"}),
+        ("check_inbox_membership", {"present": True}),
+    ],
+)
+def test_a_lost_relation_explains_only_a_video_that_should_be_seen(
+    make: Make, tool: str, change: dict[str, Any]
+) -> None:
+    readings = [
+        r.model_copy(update={"data": r.data | change}) if r.tool == tool else r
+        for r in scene("pull_relation_gap")
+    ]
+    sample = make("pull_relation_gap", readings)
+    assert "insufficient_evidence:feed.pull_relation_gap" in judge(sample, solved(sample)).failures
+    found = run(lambda incident, box: diagnose(incident, box, search), sample).report
+    assert not found.root_causes
+
+
+def test_an_older_page_leaves_the_video_out_and_nothing_is_broken(make: Make) -> None:
+    older = make("pull_relation_gap", cursor="1")
+    assert "insufficient_evidence:feed.pull_relation_gap" in judge(older, solved(older)).failures
+    assert not run(lambda incident, box: diagnose(incident, box, search), older).report.root_causes
+
+
+def test_an_open_cause_has_to_be_named(make: Make) -> None:
+    sample = make("missing_index", hidden=("mysql",), undecidable=True)
+    good = solved(sample)
+    assert judge(sample, good).passed
+    assert judge(sample, reference._with(good, candidates=[])).unmet == (
+        "candidate_not_named:mysql.missing_index",
+    )
 
 
 def test_the_escalated_cases_expect_more_than_the_cause(make: Make) -> None:
@@ -360,11 +443,18 @@ def test_the_rules_are_those_of_the_ground_truth() -> None:
         assert [set(checks) for checks in rule.excludes] == wanted
 
 
+def test_two_causes_need_the_evidence_of_both() -> None:
+    evidence = evidence_of(TWO)
+    kinds = {CAUSES[part][0]: part for part in ("missing_index", "worker_down")}
+    assert evidence == {kind: {"accepted": EVIDENCE[part]["accepted"]} for kind, part in kinds.items()}
+    assert evidence_of("pull_author") == EVIDENCE["pull_author"]
+
+
 def test_the_prototype_set_is_complete_and_has_no_copies() -> None:
     """Plan 11.1 and 13.4: three independent scenes of each kind."""
     kinds = [case.kind for case in CASES]
     assert {kind: kinds.count(kind) for kind in kinds} == dict.fromkeys(
-        ("F01", "F08", "F09", "N01", "S1", "S8a"), 3
+        ("F01", "F08", "F09", "N01", "S1", "S8a", "S13b", "S14", "S8b", "S9"), 3
     )
     runs = {(case.scenario, Params(**case.params)) for case in CASES}
     assert len(runs) == len(CASES) and {scenario for scenario, _ in runs} <= set(SCENARIOS)

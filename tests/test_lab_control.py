@@ -33,7 +33,7 @@ def test_a_reused_pid_is_never_signalled(state: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(os, "kill", lambda *_: pytest.fail("signalled a foreign process"))
     record(state, os.getpid(), f"Mon Jan  1 00:00:00 2001 java -jar {services.jar('api')}")
     assert services.owned_pid("api") is None
-    services.stop("api")
+    services.stop("api", lambda: pytest.fail("there was nothing to stop"))
     assert not (state / "api.json").exists()
 
 

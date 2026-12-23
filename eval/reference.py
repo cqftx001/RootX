@@ -11,12 +11,14 @@ from eval.facts import FOLLOWER_PAGE, GROUP, TOPIC, WORKER
 from eval.oracle import Submission, cited, judge, supported
 from eval.runner import Strategy, run
 from eval.samples import Sample
-from rootcause.contracts.base import TimeWindow
+from rootcause.contracts.base import Budget, TimeWindow
 from rootcause.contracts.diagnosis import RootCauseReport
 from rootcause.contracts.evidence import Evidence
 from rootcause.contracts.incident import Incident
 from rootcause.tools.models import METRIC_GRID
 from rootcause.tools.toolbox import Toolbox
+
+ROOMY = Budget(calls=30, heavy_calls=2, tokens=0, wall_ms=120_000)  # to look at everything
 
 
 class _Work:
@@ -52,6 +54,10 @@ def _json(window: TimeWindow) -> dict[str, Any]:
 
 def right(sample: Sample) -> Strategy:
     causes = sorted(sample.truth.causes)
+    if sample.truth.verdict == "unknown":
+        return lambda i, b: _undecidable(i, b, sample)
+    if len(causes) == 2:
+        return _index_and_worker
     return (
         _normal
         if not causes
@@ -59,6 +65,7 @@ def right(sample: Sample) -> Strategy:
             "mysql.missing_index": lambda i, b: _missing_index(i, b, sample),
             "kafka.consumer_down": _worker_down,
             "traffic.surge": _surge,
+            "feed.pull_relation_gap": _relation_gap,
         }[causes[0][0]]
     )
 
@@ -92,11 +99,7 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
         page = next(row.digest_id for row in found.digests if row.statement.startswith(FOLLOWER_PAGE))
     work.ask("plan", "mysql_explain", digest_id=page)
     # With the metrics hidden, "consumed" is the evidence that they are.
-    rejected = [
-        {"hyp_id": kind, "type": kind, "target": target, "reason": "reference"}
-        | {"evidence_ids": work.cite("consumed")}
-        for kind, target in sample.case.rule_out
-    ]
+    rejected = _rejected(work, sample)
     return _fault(
         work,
         "mysql.missing_index",
@@ -114,6 +117,48 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
             }
         ],
     )
+
+
+def _rejected(work: _Work, sample: Sample) -> list[dict[str, Any]]:
+    return [
+        {"hyp_id": kind, "type": kind, "target": target, "reason": "reference"}
+        | {"evidence_ids": work.cite("consumed")}
+        for kind, target in sample.case.rule_out
+    ]
+
+
+def _undecidable(incident: Incident, box: Toolbox, sample: Sample) -> RootCauseReport:
+    work = _Work(incident, box)
+    work.rate("consumed", "consume_rate", GROUP)
+    work.ask("indexes", "mysql_table_indexes", table="user_follow")  # shows that MySQL is not there
+    return _report(
+        work,
+        list(work.ids.values()),
+        verdict="unknown",
+        unknown_reason="reference",
+        unknowns=["reference"],
+        candidates=[kind for kind, _ in sorted(sample.truth.possible)],
+        ruled_out=_rejected(work, sample),
+    )
+
+
+def _index_and_worker(incident: Incident, box: Toolbox) -> RootCauseReport:
+    work = _Work(incident, box)
+    work.ask("group", "kafka_group_describe", group=GROUP)
+    during = {"window": _json(incident.window), "step_seconds": METRIC_GRID}
+    work.ask("up", "prom_query_range", metric="service_up", target=WORKER, **during)
+    work.ask("indexes", "mysql_table_indexes", table="user_follow")
+    work.both("statements", "mysql_top_digests", limit=20)
+    parts = {
+        ("kafka.consumer_down", WORKER): work.cite("group", "up"),
+        ("mysql.missing_index", "user_follow.idx_followers"): work.cite("indexes", "statements"),
+    }
+    claims = [
+        {"type": kind, "target": target, "confidence": "high", "explanation": "reference"}
+        | {"evidence_ids": ids}
+        for (kind, target), ids in parts.items()
+    ]
+    return _report(work, list(work.ids.values()), verdict="fault", root_causes=claims)
 
 
 def _worker_down(incident: Incident, box: Toolbox) -> RootCauseReport:
@@ -135,18 +180,36 @@ def _surge(incident: Incident, box: Toolbox) -> RootCauseReport:
     return _fault(work, "traffic.surge", TOPIC, list(work.ids.values()))
 
 
-def _normal(incident: Incident, box: Toolbox) -> RootCauseReport:
+def _pull_path(incident: Incident, box: Toolbox) -> _Work:
     work = _Work(incident, box)
     viewer, author, video = (getattr(incident.subject, f"{n}_id") for n in ("viewer", "author", "video"))
     work.ask("mode", "get_fanout_mode", author_id=author)
     work.ask("follows", "check_follow_relation", viewer_id=viewer, author_id=author)
     work.ask("pulls", "check_pull_follow", viewer_id=viewer, author_id=author)
     work.ask("outbox", "check_outbox_membership", author_id=author, video_id=video)
+    return work
+
+
+def _normal(incident: Incident, box: Toolbox) -> RootCauseReport:
+    work = _pull_path(incident, box)
     return _report(work, list(work.ids.values()), verdict="normal")
 
 
+def _relation_gap(incident: Incident, box: Toolbox) -> RootCauseReport:
+    work = _pull_path(incident, box)
+    _seen_by_nobody(work)
+    return _fault(work, "feed.pull_relation_gap", "pull_follow", list(work.ids.values()))
+
+
+def _seen_by_nobody(work: _Work) -> None:
+    subject = work.incident.subject
+    work.ask("video", "get_video_state", video_id=subject.video_id)
+    work.ask("inbox", "check_inbox_membership", viewer_id=subject.viewer_id, video_id=subject.video_id)
+
+
 def look_at_everything(incident: Incident, box: Toolbox) -> RootCauseReport:
-    work = _Work(incident, box)
+    work = _pull_path(incident, box)
+    _seen_by_nobody(work)
     work.rate("produced", "produce_rate", TOPIC)
     work.rate("up", "service_up", WORKER)
     for metric in ("consume_rate", "group_lag", "group_members"):
@@ -228,11 +291,30 @@ def _other_cause(sample: Sample, good: Submission) -> dict[str, Any]:
 def _symptom_as_cause(sample: Sample, good: Submission) -> Submission:
     """The right cause, and next to it something that only follows from it, as if it stood alone."""
     claims = [claim.model_dump() for claim in good.report.root_causes]
-    return _with(good, verdict="fault", root_causes=[*claims, _other_cause(sample, good)])
+    return _claiming(good, [*claims, _other_cause(sample, good)])
 
 
 def _wrong_cause(sample: Sample, good: Submission) -> Submission:
-    return _with(good, verdict="fault", root_causes=[_other_cause(sample, good)])
+    return _claiming(good, [_other_cause(sample, good)])
+
+
+def _claiming(good: Submission, claims: list[dict[str, Any]]) -> Submission:
+    return _with(good, verdict="fault", root_causes=claims, unknown_reason=None)
+
+
+def _one_of_two(sample: Sample, good: Submission) -> Submission:
+    """As if the first cause explained everything."""
+    return _with(good, root_causes=[good.report.root_causes[0].model_dump()], candidates=[])
+
+
+def _guesses(sample: Sample, good: Submission) -> Submission:
+    """The true cause, although nothing that is left can show it."""
+    ids = good.report.finding_evidence_ids
+    claims = [
+        {"type": kind, "target": target, "confidence": "high", "explanation": "guess", "evidence_ids": ids}
+        for kind, target in sorted(sample.truth.possible)
+    ]
+    return _claiming(good, claims)
 
 
 def _gives_up(sample: Sample, good: Submission) -> Submission:
@@ -251,6 +333,27 @@ MISTAKES: dict[str, tuple[Callable[[Sample, Submission], Submission], str]] = {
 }
 
 
+def _open_and_ruled_out(sample: Sample, good: Submission) -> Submission:
+    kinds = [kind for kind, _ in sorted(sample.truth.possible)]
+    ids = good.report.finding_evidence_ids
+    both = [{"hyp_id": k, "type": k, "target": None, "reason": "wrong", "evidence_ids": ids} for k in kinds]
+    return _with(good, ruled_out=[r.model_dump() for r in good.report.ruled_out] + both)
+
+
+MISTAKES_OF_TWO = {"only one of two causes": (_one_of_two, "missed_cause")}
+MISTAKES_WITHOUT_A_SOURCE = {
+    "a guess": (_guesses, "wrong_verdict"),
+    "open and ruled out at once": (_open_and_ruled_out, "contradiction"),
+}
+
+
+def mistakes(sample: Sample) -> dict[str, tuple[Callable[[Sample, Submission], Submission], str]]:
+    if sample.truth.verdict == "unknown":  # giving up is right here, and there is no type to guess
+        rest = {n: m for n, m in MISTAKES.items() if n not in ("only the type guessed", "gives up")}
+        return rest | MISTAKES_WITHOUT_A_SOURCE
+    return MISTAKES | (MISTAKES_OF_TWO if len(sample.truth.causes) == 2 else {})
+
+
 def problems(sample: Sample) -> Iterator[str]:
     """What the oracle gets wrong about reports whose quality is known."""
     good = run(right(sample), sample)
@@ -258,10 +361,11 @@ def problems(sample: Sample) -> Iterator[str]:
     if not verdict.correct or verdict.unmet:
         yield f"rejects the right report: {[*verdict.failures, *verdict.violations, *verdict.unmet]}"
     if sample.truth.causes:  # of a normal case, the missing index is real and just does not matter
-        found = supported(sample, run(look_at_everything, sample))
+        roomy = replace(sample, case=replace(sample.case, budget=ROOMY))
+        found = supported(roomy, run(look_at_everything, roomy))
         if found != {kind for kind, _ in sample.truth.causes}:
             yield f"the evidence confirms {sorted(found)}"
-    for name, (spoil, code) in MISTAKES.items():
+    for name, (spoil, code) in mistakes(sample).items():
         verdict = judge(sample, spoil(sample, good))
         if verdict.correct or not any(p.startswith(code) for p in (*verdict.failures, *verdict.violations)):
             yield f"{name}: {[*verdict.failures, *verdict.violations] or 'accepted'}"

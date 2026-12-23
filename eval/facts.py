@@ -108,6 +108,15 @@ class Facts:
             if access.table == "user_follow"
         ]
 
+    @property
+    def asks_for_newest(self) -> bool:
+        context = self._incident.context
+        return context.refresh is True and context.cursor is None
+
+    @property
+    def author_id(self) -> str:
+        return self._incident.subject.author_id
+
     def about_complaint(self, tool: str) -> list[Any]:
         subject = self._incident.subject
         names = {"viewer_id", "author_id", "video_id"}
@@ -184,11 +193,22 @@ def _consumes_less_or_nothing(f: Facts) -> bool:
 
 
 def _mode_is_pull(f: Facts) -> bool:
-    return any(d.stored_mode == "PULL" for d in f.about_complaint("get_fanout_mode"))
+    return any(
+        d.stored_mode == "PULL" and d.cached_mode in (None, "PULL")  # the worker acts on the cached one
+        for d in f.about_complaint("get_fanout_mode")
+    )
 
 
-def _shows(tool: str, field: str) -> Check:
-    return lambda f: any(getattr(d, field) for d in f.about_complaint(tool))
+def _video_is_out(f: Facts) -> bool:
+    """And the page asked for would show it. An outbox keeps the entry of a deleted video for a while."""
+    return f.asks_for_newest and any(
+        d.exists and d.status == "PUBLISHED" and d.deleted_at is None and d.author_id == f.author_id
+        for d in f.about_complaint("get_video_state")
+    )
+
+
+def _shows(tool: str, field: str, value: bool = True) -> Check:
+    return lambda f: any(getattr(d, field) is value for d in f.about_complaint(tool))
 
 
 @dataclass(frozen=True)
@@ -237,6 +257,19 @@ RULES: dict[str, Rules] = {
             {"mysql_table_indexes": _no_index_is_gone},
             {_GROWTH: lambda f: _below(f.page_growth(), 2)},
             {"kafka_group_describe": _group_has_members},
+        ),
+    ),
+    # The author's video waits in the outbox, and the fan's set does not lead there.
+    "feed.pull_relation_gap": Rules(
+        accepted=(
+            {
+                "get_fanout_mode": _mode_is_pull,
+                "check_follow_relation": _shows("check_follow_relation", "following"),
+                "check_pull_follow": _shows("check_pull_follow", "present", False),
+                "check_inbox_membership": _shows("check_inbox_membership", "present", False),
+                "get_video_state": _video_is_out,
+                "check_outbox_membership": _shows("check_outbox_membership", "present"),
+            },
         ),
     ),
 }

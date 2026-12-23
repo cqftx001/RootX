@@ -7,7 +7,7 @@ from typing import Any
 
 from eval.cases import Case
 from eval.facts import FOLLOWER_PAGE, GROUP, TOPIC, WORKER
-from eval.samples import Sample, Truth
+from eval.samples import Sample, expected
 from rootcause.contracts.base import TimeWindow
 from rootcause.contracts.incident import Incident, Scope, Subject
 from rootcause.contracts.snapshot import SnapshotReading
@@ -25,7 +25,10 @@ CAUSES = {
     "missing_index": INDEX,
     "worker_down": ("kafka.consumer_down", WORKER),
     "publish_surge": ("traffic.surge", TOPIC),
+    "pull_relation_gap": ("feed.pull_relation_gap", "pull_follow"),
 }
+FANOUT = [scenario for scenario in CAUSES if scenario != "pull_relation_gap"]
+TWO = "index_then_worker"  # the only scenario with two causes
 
 
 def at(seconds: float) -> datetime:
@@ -72,8 +75,9 @@ def plan(digest: str, key: str | None) -> SnapshotReading:
 
 
 def scene(scenario: str) -> list[SnapshotReading]:
-    gone, down = scenario == "missing_index", scenario == "worker_down"
-    surge, pull = scenario == "publish_surge", scenario == "pull_author"
+    gone, down = scenario in ("missing_index", TWO), scenario in ("worker_down", TWO)
+    lost = scenario == "pull_relation_gap"
+    surge, pull = scenario == "publish_surge", lost or scenario == "pull_author"
     who = WHO
     indexes = {"idx_followers": ["followee_id", "follower_id"]}
     late = gone or down or surge
@@ -87,7 +91,7 @@ def scene(scenario: str) -> list[SnapshotReading]:
         reading(
             "check_inbox_membership", {"viewer_id": "1", "video_id": "3"}, 60, timeline | {"present": there}
         ),
-        reading("check_pull_follow", who, 60, {"present": pull, "size": 1}),
+        reading("check_pull_follow", who, 60, {"present": pull and not lost, "size": 1}),
         reading(
             "check_outbox_membership", {"author_id": "2", "video_id": "3"}, 60, timeline | {"present": pull}
         ),
@@ -124,7 +128,11 @@ def group(members: int) -> dict[str, Any]:
 
 
 def record(
-    tmp_path: Path, scenario: str, readings: list[SnapshotReading] | None = None, **case: Any
+    tmp_path: Path,
+    scenario: str,
+    readings: list[SnapshotReading] | None = None,
+    cursor: str | None = None,
+    **case: Any,
 ) -> Sample:
     recorded = store.save(
         tmp_path / f"{len(list(tmp_path.iterdir()))}",
@@ -134,7 +142,7 @@ def record(
             symptom="feed_missing",
             observed_at=at(60),
             subject=Subject(viewer_id="1", author_id="2", video_id="3"),
-            context={},
+            context={"refresh": cursor is None, "cursor": cursor},
             window=TimeWindow(start=at(30), end=at(60)),
             baseline=TimeWindow(start=at(0), end=at(29.5)),
             services=[],
@@ -148,6 +156,7 @@ def record(
         streamhub_commit="c",
         sampling={},
     )
-    causes = frozenset({CAUSES[scenario]} if scenario in CAUSES else ())
-    truth = Truth("fault" if causes else "normal", causes)
-    return Sample(Case("T-1", scenario, **case), recorded, truth)
+    both = {CAUSES["missing_index"], CAUSES["worker_down"]}
+    causes = frozenset(both if scenario == TWO else {CAUSES[scenario]} if scenario in CAUSES else ())
+    registered = Case("T-1", scenario, **case)
+    return Sample(registered, recorded, expected(registered, "fault" if causes else "normal", causes))

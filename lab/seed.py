@@ -47,6 +47,11 @@ def fans_of(author: int) -> list[int]:
     return [LOAD_FANS[(i * 10 + author * 7) % size] for i in range(LOAD_FANS_PER_AUTHOR)]
 
 
+def readers_of(author: int) -> list[int]:
+    fans = set(fans_of(author))
+    return [reader for reader in READERS if reader in fans]
+
+
 def email(user: int) -> str:
     return f"lab{user}@streamhub.test"
 

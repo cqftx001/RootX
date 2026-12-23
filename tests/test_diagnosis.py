@@ -4,8 +4,9 @@ import json
 from typing import Any
 
 import pytest
-from scenes import CAUSES, PAGE, WHO, Make, at, author_mode, reading, scene, series, statements
+from scenes import FANOUT, PAGE, TWO, WHO, Make, at, author_mode, reading, scene, series, statements
 
+from eval.cases import TIGHT
 from eval.compare import attempt, strategies
 from eval.facts import TOPIC, WORKER
 from eval.oracle import LIMIT, judge
@@ -37,7 +38,7 @@ def with_peak() -> list[SnapshotReading]:
 # ---- rules ----
 
 
-@pytest.mark.parametrize("scenario", [*CAUSES, "pull_author"])
+@pytest.mark.parametrize("scenario", [*FANOUT, "pull_author"])
 def test_the_rules_solve_the_simple_cases_alone(make: Make, scenario: str) -> None:
     sample = make(scenario)
     result = run(lambda incident, box: diagnose(incident, box), sample)
@@ -131,7 +132,7 @@ def test_a_worker_is_only_down_if_the_last_sample_says_so(make: Make) -> None:
             assert solve(sample, escalate).verdict == "unknown"
 
 
-@pytest.mark.parametrize("scenario", CAUSES)
+@pytest.mark.parametrize("scenario", FANOUT)
 @pytest.mark.parametrize(
     ("tool", "args", "change"),
     [
@@ -159,7 +160,7 @@ def test_a_short_inbox_has_lost_nothing(make: Make) -> None:
     assert solve(make("worker_down", readings)).verdict == "fault"
 
 
-@pytest.mark.parametrize("scenario", CAUSES)
+@pytest.mark.parametrize("scenario", FANOUT)
 def test_a_fault_of_today_does_not_explain_a_video_lost_before_it(make: Make, scenario: str) -> None:
     [usual] = [r for r in scene(scenario) if r.tool == "get_video_state"]
     old = usual.data | {"published_at": at(10).isoformat()}
@@ -278,6 +279,46 @@ def test_the_busiest_variant_of_the_query_decides(make: Make) -> None:
     assert judge(sample, result).passed
 
 
+def test_a_second_fault_next_to_a_confirmed_one_leaves_the_rules(make: Make) -> None:
+    sample = make(TWO)
+    alone = solve(sample)
+    assert (alone.verdict, alone.route) == ("unknown", "rules")
+    assert alone.candidates == ["kafka.consumer_down", "mysql.missing_index"]
+    result = run(lambda incident, box: diagnose(incident, box, search), sample)
+    assert judge(sample, result).passed and judge(sample, result).found == 2
+    assert [r.kind for r in result.report.escalation_reasons] == ["multi_anomaly"]
+
+
+def test_with_few_queries_the_rules_do_not_even_start(make: Make) -> None:
+    sample = make(TWO, budget=TIGHT, partial=True)
+    result = run(lambda incident, box: diagnose(incident, box, search), sample)
+    [reason] = result.report.escalation_reasons
+    assert reason.kind == "budget_insufficient" and reason.budget_left.calls == 4
+    assert judge(sample, result).passed
+    # What there was no query left for is said, not dropped.
+    assert result.report.candidates == ["mysql.missing_index"]
+
+
+def test_without_the_database_the_true_cause_stays_a_candidate(make: Make) -> None:
+    sample = make("missing_index", with_peak(), hidden=("mysql",), undecidable=True, **PEAK)
+    result = run(lambda incident, box: diagnose(incident, box, search), sample)
+    assert judge(sample, result).passed and result.report.verdict == "unknown"
+
+
+def test_a_lost_pull_relation_is_found_after_the_rules(make: Make) -> None:
+    sample = make("pull_relation_gap")
+    assert solve(sample).verdict == "unknown"
+    result = run(lambda incident, box: diagnose(incident, box, search), sample)
+    assert judge(sample, result).passed
+    assert [r.kind for r in result.report.escalation_reasons] == ["no_rule"]
+
+
+def test_the_backlog_is_not_measured_before_the_arrivals(make: Make) -> None:
+    sample = make(TWO, budget=TIGHT, partial=True)
+    result = run(lambda incident, box: diagnose(incident, box, search), sample)
+    assert "group_lag" not in {call.args.get("metric") for call in result.calls}
+
+
 # ---- planner ----
 
 
@@ -332,6 +373,9 @@ def test_the_order_of_the_checks_does_not_matter(make: Make, last: bool) -> None
 def test_a_cause_the_model_does_not_name_is_not_added(make: Make) -> None:
     report = solve(make("missing_index", with_peak()), plan_with(Script(DATABASE, step(done=True))))
     assert report.verdict == "unknown"
+    assert "mysql.missing_index" in report.candidates  # but it does not vanish either
+    [note] = [n for n in report.unknowns if n.startswith("mysql.missing_index")]
+    assert "已通过核验" in note and all(i in note for i in report.finding_evidence_ids)
 
 
 @pytest.mark.parametrize(

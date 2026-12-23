@@ -26,9 +26,10 @@ def delivery(case: Casebook) -> None:
     case.ask("check_follow_relation", **pair)
     case.ask("get_fanout_mode", author_id=s.author_id)
     if f.mode(case) == "PULL":
-        case.ask("check_pull_follow", **pair)
+        pull = case.ask("check_pull_follow", **pair)
         case.ask("check_outbox_membership", author_id=s.author_id, video_id=s.video_id)
-    else:
+    # A video from before its author's upgrade to PULL was pushed, and the fan sees it all the same.
+    if f.mode(case) != "PULL" or (pull.data and not pull.data.present):
         case.ask("check_inbox_membership", viewer_id=s.viewer_id, video_id=s.video_id)
 
 

@@ -4,16 +4,27 @@
 
 输入一个业务问题，例如「我关注的作者发了视频，我刷新后看不到」，系统查询业务状态、指标、日志、数据库和消息队列，给出四种结论之一：**故障**、**正常**、**仍在观察窗口内**、**证据不足**。每条结论都能追溯到一次具体查询。系统只给处置建议，不执行任何修改。
 
-> **状态：开发中。** 已经能在录制的事故上诊断关注流的 3 类故障：缺少索引、worker 宕机、发布突增。目前全部由规则和程序搜索完成，模型部分还没有实际运行。现有成绩来自 18 份开发用录制，规则就是对照它们写的，不能当作准确率，见 [T1.0](docs/execution/T1.0.md)。
+> **状态：开发中。** 已经能在录制的事故上诊断关注流的 4 类故障：缺少索引、worker 宕机、发布突增、拉取关系缺失，也能分辨其中两个同时发生。在 18 个规则解决不了的样本上，每个样本回放 3 次、多数答对才算解出，不用模型的程序搜索和通义模型都解出 18 个（解出指通过该场景的判分：数据库不可用时如实回答「判定不了」算对，8 次查询的双故障确认一个、把另一个列为待查也算对）；按次数算分别是 54/54 和 52/54。模型没有带来收益，所以诊断由规则和程序搜索完成。这些是 30 份开发用录制上的成绩，不能当作准确率，见 [T1.0 续](docs/execution/T1.0b.md)。
 
 ## 核心思路
 
 - **规则优先。** 已知的单一故障和正常情况由业务规则直接判定，不调用模型。
-- **规则判定不了才升级给模型。** 只有 6 类：多组件同时异常、数据源不可用、无关变更干扰、初始假设被推翻、查询预算不足、没有匹配的规则。
-- **模型决定怎么查，程序守住边界。** 计划要通过校验才能执行，权限、预算和证据引用都由程序检查。
+- **规则判定不了才升级。** 设计了 6 类原因，已实现 5 类：多组件同时异常、数据源不可用、初始假设被推翻、查询预算不足、没有匹配的规则；无关变更干扰还没有做。
+- **升级后由程序搜索决定怎么查。** 每次选最能区分剩余原因的检查。模型规划作为对照保留，它提出的检查和根因同样要通过程序校验。
 - **用注入的故障做评测。** 在隔离环境注入故障并录制，所有策略在同一份回放上比较。Agent 代码接触不到标准答案。
 
 设计细节见 [docs/design.md](docs/design.md)。
+
+## 一次用数据做的取舍：模型要不要参与排查
+
+最初的设计是规则解决不了就交给模型规划下一步。为了确认模型真的有用，比较前先定下门槛：模型要比最强的非模型方案多答对至少 2 个事件，否则就收缩。
+
+1. **第一次比较。** 不用模型的程序搜索解出了全部 6 个升级事件，模型没有胜出的余地。这也可能只是题目太简单。
+2. **先加难，再下结论。** 补录 12 个更难的事件：两个故障先后发生、同样的故障但只给 8 次查询、关键数据源不可用、规则表里没有的原因。样本参数和门槛先提交，再录制和比较。
+3. **结果。** 程序搜索和模型都解出 12 个，按中位数，模型每次还多用约 20 秒和约 5400 token，查询也更多。
+4. **决定。** 按事先的门槛收缩：由程序搜索选择检查，模型不参与。候选原因只有 4 种，每种都有确定的证据，程序按顺序排查就够了。
+
+这个结论只对目前的规模成立。候选原因明显变多，或证据变成日志这类非结构化文本时，需要重新比较。数据和局限见 [T1.0 续](docs/execution/T1.0b.md)。
 
 ## 进度
 
@@ -21,7 +32,7 @@
 |---|---|---|
 | 0 | 工程、数据契约、资源清单 | 完成，见 [T0.1](docs/execution/T0.1.md)、[T0.2](docs/execution/T0.2.md) |
 | 1 | 最小观测、故障注入、录制回放、独立判定 | 完成，见 [T0.3](docs/execution/T0.3.md)、[T0.4](docs/execution/T0.4.md)、[T0.6](docs/execution/T0.6.md)、[T0.7](docs/execution/T0.7.md) |
-| 2 | 原型：规则与模型在升级事件上的可行性比较 | 进行中，见 [T1.0](docs/execution/T1.0.md)；模型未运行 |
+| 2 | 原型：规则与模型在升级事件上的可行性比较 | 完成，结论是收缩：模型不参与选择检查，见 [T1.0](docs/execution/T1.0.md)、[T1.0 续](docs/execution/T1.0b.md) |
 | 3 | 只读工具、诊断技能、规则基线 | 未开始 |
 | 4 | MCP Server、规则优先路由、规划与重规划、报告 | 未开始 |
 | 5 | 恢复测试、冻结测试集评测、演示 | 未开始 |
@@ -48,6 +59,7 @@ uv run python -m lab runs                       # 统计所有实验的结果
 uv run python -m lab down
 uv run python -m eval                           # 检查样本是否齐全、判分是否可靠，不需要实验环境
 uv run python -m eval compare                   # 在样本上比较各种诊断策略，需要本机的录制
+uv run python -m eval compare model             # 加上通义模型，需要 DASHSCOPE_API_KEY，会产生费用
 ```
 
 核对资源清单与 StreamHub 源码是否一致（需要 JDK，StreamHub 切到清单里锁定的提交）：
@@ -71,4 +83,4 @@ uv run python scripts/verify_streamhub.py ../StreamHub
 
 ## English summary
 
-A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; six kinds of hard cases are escalated to a model whose plans are validated by code. Work in progress: the project foundation, data contracts, read-only queries for the following feed, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, and a first diagnosis by rules and a model-free search are done. The model planner exists but has not been run.
+A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; cases the rules cannot settle go to a model-free search over read-only checks. Work in progress: the project foundation, data contracts, read-only queries for the following feed, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, and a comparison with a model planner (Qwen) are done. On 18 escalated development recordings the search and the model both passed all 18 by majority of three replays (54/54 and 52/54 single runs), so the model does not choose the checks.

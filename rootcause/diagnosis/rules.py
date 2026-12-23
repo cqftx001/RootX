@@ -9,6 +9,15 @@ from rootcause.diagnosis.checks import CHECKS, delivery
 from rootcause.diagnosis.verify import verify
 from rootcause.tools.registry import TOOLS
 
+# What the branches below ask at most, after the look at the video: that of the missing index.
+_BRANCH = ("consumer_group", "arrivals", "consumption", "statements", "indexes", "follower_plan")
+LONGEST = Budget(
+    calls=sum(CHECKS[name].calls for name in _BRANCH),
+    heavy_calls=sum(CHECKS[name].heavy for name in _BRANCH),
+    tokens=0,
+    wall_ms=0,
+)
+
 
 def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReason:
     """Follows one branch. A branch that evidence refutes has no successor: that is for whoever comes next."""
@@ -33,7 +42,7 @@ def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReaso
                 evidence_ids=late.evidence_ids,
                 recheck_at=recheck,
             )
-        if f.mode(case) == "PUSH":
+        if f.not_in_inbox(case).holds is False:
             return report.write(
                 case,
                 limit,
@@ -43,6 +52,14 @@ def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReaso
             )
     if not late.holds:
         return _stuck(case, "业务状态不符合任何规则")
+
+    left = case.tools.budget.left()
+    if left.calls < LONGEST.calls or left.heavy_calls < LONGEST.heavy_calls:
+        return EscalationReason(
+            kind="budget_insufficient",
+            budget_left=left,
+            note=f"规则清单最多需要 {LONGEST.calls} 次查询，其中重型 {LONGEST.heavy_calls} 次，剩余预算不够",
+        )
 
     CHECKS["consumer_group"].run(case)
     if f.consumer_gone(case).holds:
@@ -64,6 +81,16 @@ def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReaso
 def _settle(case: Casebook, limit: Budget, kind: str) -> RootCauseReport | EscalationReason:
     found = verify(kind, case)
     if found.status == "confirmed" and found.confidence == "high":
+        # One cause is found. Whether it is the only one takes a look at the other component.
+        CHECKS["indexes"].run(case)
+        gone = f.index_missing(case)
+        if gone.holds and kind != "mysql.missing_index":
+            return EscalationReason(
+                kind="multi_anomaly",
+                candidates=[kind, "mysql.missing_index"],
+                evidence_ids=[*found.evidence_ids, *gone.evidence_ids],
+                note=f"规则确认了 {kind}，但数据库里还缺少查询粉丝的索引，可能不止一个根因",
+            )
         return report.conclude(case, limit, [kind])
     if found.status == "refuted":
         return EscalationReason(

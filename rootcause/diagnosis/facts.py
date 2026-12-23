@@ -76,6 +76,12 @@ def entitled(case: Casebook) -> Fact:
     return Fact(public and same and relation.data.following, _ids(video, relation))
 
 
+def asked_for_newest(case: Casebook) -> Fact:
+    """An older page leaves the newest videos out, and rightly so."""
+    context = case.incident.context
+    return Fact(context.refresh is True and context.cursor is None)
+
+
 def undelivered(case: Casebook) -> Fact:
     """The fan-out should have put the video into this inbox by now, and it is not there."""
     return _awaited(case)[0]
@@ -122,12 +128,46 @@ def served_by_pull(case: Casebook) -> Fact:
     return Fact(outbox.data.present and pull.data.present, (*due.evidence_ids, *_ids(author, outbox, pull)))
 
 
+def author_pulls(case: Casebook) -> Fact:
+    author = _subject(case)[2]
+    return Fact(mode(case) == "PULL", _ids(author)) if author and mode(case) else UNKNOWN
+
+
+def in_outbox(case: Casebook) -> Fact:
+    outbox = _subject(case)[4]
+    return Fact(outbox.data.present, _ids(outbox)) if outbox else UNKNOWN
+
+
+def pull_entry_missing(case: Casebook) -> Fact:
+    pull = _subject(case)[5]
+    return Fact(not pull.data.present, _ids(pull)) if pull else UNKNOWN
+
+
+def not_in_inbox(case: Casebook) -> Fact:
+    inbox = _subject(case)[3]
+    return Fact(not inbox.data.present, _ids(inbox)) if inbox else UNKNOWN
+
+
+def waits_in_outbox(case: Casebook) -> Fact:
+    """The fan-out has done its part for a PULL author, so nothing in it can be the reason."""
+    pulls, there = author_pulls(case), in_outbox(case)
+    if pulls.holds is None or there.holds is None:
+        return UNKNOWN
+    return Fact(pulls.holds and there.holds, (*pulls.evidence_ids, *there.evidence_ids))
+
+
 # ---- the fan-out consumer ----
 
 
 def consumer_gone(case: Casebook) -> Fact:
     group = case.look("kafka_group_describe", group=GROUP)
     return Fact(group.data.members == 0, _ids(group)) if group else UNKNOWN
+
+
+def consumer_checked(case: Casebook) -> Fact:
+    """There or not: only then is it known whether the slow query shares the blame."""
+    gone = consumer_gone(case)
+    return Fact(None if gone.holds is None else True, gone.evidence_ids)
 
 
 def worker_stopped(case: Casebook) -> Fact:
@@ -175,6 +215,11 @@ arrivals_rose = _compared("produce_rate", TOPIC, lambda ratio: ratio >= RISEN)
 arrivals_surged = _compared("produce_rate", TOPIC, lambda ratio: ratio >= SURGED)
 consumption_fell = _compared("consume_rate", GROUP, lambda ratio: ratio < SLOWED)
 consumption_held = _compared("consume_rate", GROUP, lambda ratio: ratio >= 1)
+
+
+def usual_arrivals_known(case: Casebook) -> bool:
+    usual = _series(case, "produce_rate", TOPIC)[0]
+    return usual is not None and _covered(usual)
 
 
 def backlog_grew(case: Casebook) -> Fact:

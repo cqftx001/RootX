@@ -9,7 +9,7 @@ from typing import Any
 
 from pydantic import JsonValue
 
-from eval.oracle import LIMIT, Call, Submission
+from eval.oracle import Call, Submission
 from eval.samples import Sample
 from rootcause.contracts.base import ErrorCode, ToolResult
 from rootcause.contracts.diagnosis import RootCauseReport
@@ -51,7 +51,7 @@ def run(strategy: Strategy, sample: Sample) -> Submission:
         scope=sample.snapshot.scope,
         window=incident.window,
         baseline=incident.baseline,
-        budget=BudgetMeter(LIMIT),
+        budget=BudgetMeter(sample.case.budget),
         backend=ReplayBackend(sample.snapshot, unavailable=sample.case.hidden),
     )
     started = time.monotonic()

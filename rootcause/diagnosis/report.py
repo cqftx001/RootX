@@ -54,14 +54,24 @@ def conclude(
     ]
     gaps = [f"数据源 {source} 不可用" for source in case.down]
     common = _common(case, limit, reason, tokens) | {"ruled_out": rejected}
+    still = [kind for kind, v in verdicts.items() if v.status != "refuted" and kind not in confirmed]
+    facts = [
+        f"{kind} 已通过核验（置信度 {verdicts[kind].confidence}），但没有被提名为根因，"
+        f"依据：{', '.join(verdicts[kind].evidence_ids)}"
+        if verdicts[kind].status == "confirmed"
+        else f"{kind} 待确认：{', '.join(verdicts[kind].unknown) or '证据不足'}"
+        for kind in still
+    ]
     if not confirmed:
-        still = [kind for kind, verdict in verdicts.items() if verdict.status == "open"]
-        facts = [f"{kind} 待确认：{', '.join(verdicts[kind].unknown) or '证据不足'}" for kind in still]
+        unnamed = [kind for kind in still if verdicts[kind].status == "confirmed"]
         return RootCauseReport.model_validate(
             common
             | {
                 "verdict": "unknown",
-                "finding": "现有证据不足以确认根因",
+                "finding": f"{'、'.join(unnamed)} 已通过核验，但没有被提名，因此不下结论"
+                if unnamed
+                else "现有证据不足以确认根因",
+                "finding_evidence_ids": [i for kind in unnamed for i in verdicts[kind].evidence_ids],
                 "candidates": still,
                 "unknown_reason": reason.note if reason else "没有根因通过核验",
                 "unknowns": gaps + facts or ["没有剩余的候选原因"],
@@ -85,7 +95,8 @@ def conclude(
             "finding": "；".join(HYPOTHESES[kind].title for kind in confirmed),
             "finding_evidence_ids": list(ids),
             "root_causes": claims,
-            "unknowns": gaps,
+            "candidates": still,
+            "unknowns": gaps + facts,
         }
     )
 

@@ -21,7 +21,16 @@ from typing import Any, get_type_hints
 from lab import normal, probe, seed, services
 from lab.clock import now
 from lab.config import AGENT_ENV, STATE
-from lab.faults import Fault, MissingIndex, NotConfirmed, PublishSurge, WorkerDown, wait_for_members
+from lab.faults import (
+    Fault,
+    IndexThenWorker,
+    MissingIndex,
+    NotConfirmed,
+    PublishSurge,
+    PullRelationGap,
+    WorkerDown,
+    wait_for_members,
+)
 from lab.probe import Probe
 from lab.recorder import RATE_LOOKBACK, Recorder, compare, gaps, moment
 from lab.stages import HEALTHY_SECONDS, LATE_SECONDS, Stage, judge, summarize, undecided
@@ -48,6 +57,7 @@ class Params:
     log_change: bool = False  # whether an operator logged the change behind missing_index
     unrelated_changes: int = 1  # 0..3 entries in the change log that explain nothing
     seed: int = 0  # picks those entries
+    second_at: float = 25  # index_then_worker only: seconds into the symptom stage
     record: bool = False  # keep what the agent could read, for replay
 
     def __post_init__(self) -> None:
@@ -82,6 +92,8 @@ FAULTS: dict[str, Callable[[Params], Fault]] = {
     "missing_index": lambda params: MissingIndex(),
     "worker_down": lambda params: WorkerDown(),
     "publish_surge": lambda params: PublishSurge(params.surge_rate),
+    "index_then_worker": lambda params: IndexThenWorker(),
+    "pull_relation_gap": lambda params: PullRelationGap(),
 }
 SCENARIOS = (*FAULTS, "no_fault", "pull_author")
 
@@ -130,6 +142,19 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
             {"mysql_top_digests": "the follower page examines less than twice the rows of before"},
             {"kafka_group_describe": "the fan-out group has a member"},
         ],
+    },
+    "pull_relation_gap": {
+        "accepted": [
+            {
+                "get_fanout_mode": "PULL",
+                "check_follow_relation": "following",
+                "check_pull_follow": "absent",
+                "check_inbox_membership": "absent",
+                "get_video_state": "published",
+                "check_outbox_membership": "present",
+            }
+        ],
+        "refutes_alternatives": [],
     },
     "pull_author": {
         "accepted": [
@@ -276,6 +301,10 @@ class Run:
     def __init__(self, scenario: str, params: Params, guard: Callable[[], None]) -> None:
         if scenario == "publish_surge" and params.peak_rate:
             raise ValueError("publish_surge sets the rate itself, peak_rate would replace it")
+        if scenario == "pull_relation_gap" and params.mode != "PULL":
+            raise ValueError("pull_relation_gap is about authors in mode=PULL")
+        if scenario == "index_then_worker" and not 10 <= params.second_at <= params.hold - 20:
+            raise ValueError("both parts of the fault need time to show")
         self.scenario = scenario
         self.params = params
         self.guard = guard  # proves that this is the isolated lab; called before every change
@@ -284,6 +313,8 @@ class Run:
         self.plans: dict[str, dict[str, object]] = {}
         self.late: list[dict[str, str]] = []
         self.injected: dict[str, Any] | None = None
+        self.added: dict[str, Any] | None = None  # the second part of the fault
+        self._fault: Fault | None = None
         self.recovered: dict[str, Any] | None = None
         self.observed: dict[str, Any] = {}
         self.changes: list[dict[str, str]] = []
@@ -353,13 +384,13 @@ class Run:
             symptom = self._hold(probe_source, traffic, recorder)
             self._check_recording()
             return judge(symptom, None)
-        fault = FAULTS[self.scenario](params)
+        fault = self._fault = FAULTS[self.scenario](params)
         self.guard()
         self._open_journal(self.scenario)
         try:
             self.started_at = iso(now())
             fault.inject(traffic)
-            if self.scenario == "missing_index" and params.log_change:
+            if self.scenario in ("missing_index", "index_then_worker") and params.log_change:
                 self._log_change(now(), "mysql", "schema", "user_follow 表结构变更")
             self.injected = fault.verify_injected()
             symptom = self._hold(probe_source, traffic, recorder)
@@ -465,6 +496,8 @@ class Run:
                 self.plans[name] = probe.follower_plan(seed.PUSH_AUTHORS[0])
             while readings[-1].at - readings[0].at < seconds:
                 self._wait(traffic)
+                if name == "symptom":
+                    self._add_second(source, readings[-1].at - readings[0].at)
                 readings.append(source.reading())
             costs.append(probe.follower_page())
             start, end = readings[0].at, readings[-1].at
@@ -488,6 +521,18 @@ class Run:
             ]
         self.stages.append(stage)
         return stage
+
+    def _add_second(self, source: Probe, elapsed: float) -> None:
+        if self.scenario == "index_then_worker" and not self.added and elapsed >= self.params.second_at:
+            self.guard()
+
+            def begins() -> None:
+                self.added = {"at": iso(now())}  # known even if what follows is interrupted
+
+            seen = self._fault.add(source, begins)
+            if not self.added:
+                raise NotConfirmed("the worker was gone before it was to be stopped")
+            self.added |= seen | {"confirmed_at": iso(now())}
 
     def _wait(self, traffic: Traffic) -> None:
         time.sleep(1)
@@ -533,7 +578,8 @@ class Run:
 
     def _write(self, validity: str, reason: str) -> dict[str, Any]:
         fault = FAULTS[self.scenario](self.params) if self.scenario in FAULTS else None
-        cause = {"type": fault.type, "target": fault.target} if fault else None
+        causes = fault.causes if fault else []
+        started = [self.started_at, self.added and self.added["at"]]  # of each cause
         effective = validity == "effective"
         verdict = {"effective": "fault", "control": "normal", "indistinguishable": "unknown"}.get(validity)
         if self.scenario == "publish_surge" and validity == "no_impact":
@@ -547,18 +593,21 @@ class Run:
             "streamhub_commit": INVENTORY.commit,
             "validity": validity,
             "reason": reason,
-            "injected_factors": [cause | {"started_at": self.started_at, "stopped_at": self.stopped_at}]
-            if cause and self.started_at
-            else [],
-            "effective_causes": [cause] if cause and effective else [],
+            "injected_factors": [
+                cause | {"started_at": at, "stopped_at": self.stopped_at}
+                for cause, at in zip(causes, started, strict=False)
+                if at
+            ],
+            "effective_causes": causes if effective else [],
             "expected_verdict_at_cutoff": verdict,  # null: not usable as a sample
             "expected_first_alert": "following_feed_delivery_delay" if effective else None,
             "affected": self.late,  # the tracked ones; others were late, too
-            "evidence": EVIDENCE.get(self.scenario),
+            "evidence": evidence_of(self.scenario),
             "recording": self.recording and self.recording | {"usable": usable},  # null: nothing recorded
             "symptom_window": [iso(window.start), iso(window.end)] if window else None,
             "change_log": self.changes,
             "injection_confirmed": self.injected,
+            "second_injection": self.added,
             "recovery_method": fault.recovery if fault else None,
             "recovery_confirmed": self.recovered,
             "follower_plans": self.plans,
@@ -570,6 +619,13 @@ class Run:
         }
         write_json(self.folder / "truth.json", truth)
         return truth
+
+
+def evidence_of(scenario: str) -> dict[str, Any] | None:
+    if scenario == "index_then_worker":  # each cause needs its own; they are not each other's look-alikes
+        parts = {"mysql.missing_index": "missing_index", "kafka.consumer_down": "worker_down"}
+        return {kind: {"accepted": EVIDENCE[part]["accepted"]} for kind, part in parts.items()}
+    return EVIDENCE.get(scenario)
 
 
 def agent_settings() -> ReadOnlySettings:

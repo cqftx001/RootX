@@ -4,6 +4,11 @@ well an agent does on it. Names like F01 give the answer away and never reach th
 from dataclasses import dataclass, field
 from typing import Any
 
+from rootcause.contracts.base import Budget
+
+LIMIT = Budget(calls=20, heavy_calls=2, tokens=30_000, wall_ms=120_000)  # plan 13.4, the same for everybody
+TIGHT = Budget(calls=8, heavy_calls=1, tokens=30_000, wall_ms=120_000)  # plan 4.3, S14
+
 
 @dataclass(frozen=True)
 class Case:
@@ -12,6 +17,11 @@ class Case:
     params: dict[str, Any] = field(default_factory=dict)  # of the experiment, besides record=true
     hidden: tuple[str, ...] = ()  # sources the replay withholds
     top_confidence: str = "high"  # the most that is justified with what is hidden
+    budget: Budget = LIMIT
+    # With what is hidden, nobody can name the cause: right is "unknown", with the true cause as a candidate.
+    undecidable: bool = False
+    # The budget is too small to prove every cause: those named as still open are not missed (plan 4.3, S14).
+    partial: bool = False
     rule_out: tuple[tuple[str, str], ...] = ()  # tempting explanations the report has to reject explicitly
 
     @property
@@ -27,6 +37,8 @@ class Case:
 # There are no logs in the lab, so the missing source of S8a is the metrics (docs/execution/T0.7.md).
 _NO_METRICS: dict[str, Any] = {"hidden": ("prometheus",), "top_confidence": "medium"}
 _PEAK: dict[str, Any] = {"rule_out": (("traffic.surge", "video.published"),)}
+_NO_MYSQL: dict[str, Any] = {"hidden": ("mysql",), "undecidable": True} | _PEAK
+_TIGHT: dict[str, Any] = {"budget": TIGHT, "partial": True}
 
 CASES = (
     Case("F01-1", "missing_index", {"seed": 1, "log_change": True, "unrelated_changes": 2}),
@@ -47,4 +59,21 @@ CASES = (
     Case("S8a-1", "missing_index", {"seed": 21}, **_NO_METRICS),
     Case("S8a-2", "missing_index", {"seed": 22, "publish_rate": 6}, **_NO_METRICS),
     Case("S8a-3", "missing_index", {"seed": 23, "log_change": True, "unrelated_changes": 3}, **_NO_METRICS),
+    # The harder set, registered after search without a model had solved S1 and S8a (docs/execution/T1.0b.md).
+    # Two independent faults, one after the other.
+    Case("S13b-1", "index_then_worker", {"seed": 71}),
+    Case("S13b-2", "index_then_worker", {"seed": 72, "publish_rate": 6, "unrelated_changes": 2}),
+    Case("S13b-3", "index_then_worker", {"seed": 73, "second_at": 30, "log_change": True}),
+    # The same with 8 queries.
+    Case("S14-1", "index_then_worker", {"seed": 74}, **_TIGHT),
+    Case("S14-2", "index_then_worker", {"seed": 75, "publish_rate": 6, "unrelated_changes": 0}, **_TIGHT),
+    Case("S14-3", "index_then_worker", {"seed": 76, "second_at": 30, "unrelated_changes": 3}, **_TIGHT),
+    # The source that could tell is gone, and there is no substitute for it.
+    Case("S8b-1", "missing_index", {"seed": 81, "peak_rate": 15}, **_NO_MYSQL),
+    Case("S8b-2", "missing_index", {"seed": 82, "peak_rate": 12, "unrelated_changes": 2}, **_NO_MYSQL),
+    Case("S8b-3", "missing_index", {"seed": 83, "peak_rate": 18}, **_NO_MYSQL),
+    # A cause the rule table has no branch for.
+    Case("S9-1", "pull_relation_gap", {"seed": 91, "mode": "PULL"}),
+    Case("S9-2", "pull_relation_gap", {"seed": 92, "mode": "PULL", "publish_rate": 6}),
+    Case("S9-3", "pull_relation_gap", {"seed": 93, "mode": "PULL", "unrelated_changes": 3}),
 )

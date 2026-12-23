@@ -8,6 +8,7 @@ import subprocess
 import time
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from pathlib import Path
 
 from lab.config import (
@@ -107,9 +108,11 @@ def _launch(name: str) -> int:
     return process.pid
 
 
-def stop(name: str) -> None:
+def stop(name: str, begins: Callable[[], None] = lambda: None) -> None:
+    """``begins`` is told right before the signal, and not at all if there is nothing to stop."""
     pid = owned_pid(name)
     if pid:
+        begins()
         with contextlib.suppress(ProcessLookupError):  # it ended by itself just now
             os.kill(pid, signal.SIGTERM)
         deadline = time.monotonic() + 30
