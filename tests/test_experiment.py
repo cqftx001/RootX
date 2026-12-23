@@ -1,6 +1,5 @@
 """How an experiment is judged, undone and counted. No Docker needed."""
 
-import fcntl
 import json
 import os
 import signal
@@ -11,13 +10,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, ClassVar
 
 import pytest
 from confluent_kafka import KafkaError, TopicPartition
 
 import lab.__main__ as control
-from lab import experiment, normal, seed
+from lab import experiment, normal, seed, services
 from lab import traffic as load
 from lab.experiment import EnvironmentFailure, Params
 from lab.faults import Fault, MissingIndex, NotConfirmed, PublishSurge, WorkerDown
@@ -65,7 +64,7 @@ BASELINE = stage(name="baseline")
 SYMPTOMS = {
     MissingIndex(): stage(delay_p95=30, consume_rate=2, rows_per_query=400_000),
     WorkerDown(): stage(delay_p95=57, consume_rate=0, min_members=0, max_members=0, rows_per_query=None),
-    PublishSurge(50): stage(delay_p95=25, produce_rate=50, consume_rate=25),
+    PublishSurge(50): stage(delay_p95=25, produce_rate=50, consume_rate=25, lag_at_end=1_200),
 }
 
 
@@ -78,6 +77,7 @@ def readings(*produced_consumed_members: tuple[int, int, int]) -> list[Reading]:
 
 def publication(at: float, seen_at: float | None = None, **changes: Any) -> Publication:
     values = {"author": 1, "fan": 9, "tracked": True, "video": str(at), "delivered_at": seen_at}
+    values["accepted_at"] = at + 0.01 if changes.get("video", "") is not None else None
     return Publication(at=at, seen_at=seen_at, **(values | changes))
 
 
@@ -121,7 +121,7 @@ def test_the_measurement_waits_until_every_publication_is_decided() -> None:
     decided = [
         publication(1, 2),
         publication(1, tracked=False),
-        publication(1, rejected=True),
+        publication(1, rejected=True, video=None),
         publication(25),
     ]
     assert not experiment.undecided(decided, [READ, Read(at=25)], 0, 20)
@@ -139,6 +139,15 @@ def test_delivered_is_not_the_same_as_seen() -> None:
     result = summary([publication(1, delivered_at=1.2)], [READ])
     assert result.undelivered == 0 and result.unseen == 1
     assert result.late and result.delivery_p95 < 1
+
+
+def test_an_unanswered_publication_is_a_failed_request_not_a_delay() -> None:
+    fast = [publication(1 + i / 100, 1.5 + i / 100) for i in range(18)]
+    result = summary([*fast, publication(1, video=None), publication(2, video=None)], [READ])
+    assert (result.tracked, result.rejected, result.late) == (18, 2, False)
+    assert judge(result, {"seen": True})[0] == "indistinguishable"
+    late_answer = publication(1, accepted_at=31)
+    assert summary([late_answer], [READ]).rejected == 1
 
 
 def test_missing_measurements_stay_missing() -> None:
@@ -291,8 +300,13 @@ def test_a_peak_on_a_missing_index_is_not_proof_of_slowness() -> None:
 def test_the_signatures_use_the_limits_of_the_evidence() -> None:
     stuck = stage(delay_p95=30, consume_rate=0, rows_per_query=400_000)
     assert judge(stuck, MissingIndex().signature(BASELINE, stuck))[0] == "indistinguishable"
-    dearer = stage(delay_p95=25, produce_rate=50, consume_rate=25, rows_per_query=1_500)
+    dearer = stage(delay_p95=25, produce_rate=50, consume_rate=25, lag_at_end=1_200, rows_per_query=1_500)
     assert judge(dearer, PublishSurge(50).signature(BASELINE, dearer))[0] == "indistinguishable"
+
+
+def test_a_surge_that_the_consumer_keeps_up_with_is_not_the_cause() -> None:
+    symptom = stage(delay_p95=12, produce_rate=50, consume_rate=50)
+    assert judge(symptom, PublishSurge(50).signature(BASELINE, symptom))[0] == "indistinguishable"
 
 
 def test_a_surge_needs_the_query_cost_to_be_known() -> None:
@@ -359,6 +373,7 @@ class FakeFault(Fault):
 
 class FakeTraffic:
     publish_rate = 5.0
+    broken: ClassVar[list[str]] = []
 
     def __init__(self, *_: object) -> None:
         pass
@@ -546,6 +561,28 @@ def test_the_next_command_undoes_a_killed_run(fault: FakeFault, monkeypatch: pyt
     assert fault.log == ALL_STEPS
 
 
+def test_a_worker_that_is_still_stopping_is_not_taken_for_a_recovered_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    steps: list[str] = []
+    monkeypatch.setattr(services, "stop", lambda name: steps.append(f"stop {name}"))
+    monkeypatch.setattr(services, "start", lambda name: steps.append(f"start {name}"))
+    WorkerDown().recover()
+    assert steps == ["stop worker", "start worker"]  # stop waits for the exit
+
+
+def test_a_broken_generator_voids_the_normal_case(fault: FakeFault, monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken() -> dict[str, Any]:
+        FakeTraffic.broken.append("too slow")
+        return normal.EXPECTED
+
+    monkeypatch.setattr(FakeTraffic, "broken", [])
+    monkeypatch.setattr(experiment.normal, "pull_author", broken)
+    monkeypatch.setattr(experiment.Run, "_stage", lambda *_: BASELINE)
+    truth = experiment.Run("pull_author", Params(), nothing).execute()
+    assert truth["validity"] == "environment_failure" and "too slow" in truth["reason"]
+
+
 def test_an_undone_surge_stops_with_its_process() -> None:
     PublishSurge(50).recover()  # a new process has no traffic to slow down
     traffic = FakeTraffic()
@@ -600,16 +637,13 @@ def test_destroy_forgets_the_fault_because_its_data_is_gone(
 def test_no_connection_settings_for_a_broken_lab(
     fault: FakeFault, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    monkeypatch.setattr(control, "LOCK_FILE", tmp_path / "lock")
     control.env()
     assert "ROOTCAUSE_MYSQL_HOST" in capsys.readouterr().out
-    experiment.write_json(experiment.active_file(), {"phase": "injected"})
-    with pytest.raises(SystemExit, match="left its fault"):
-        control.env()
-    with control.LOCK_FILE.open("w") as lock:  # the experiment is still running
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        control.env()
-        experiment.write_json(experiment.active_file(), {"phase": "recovering"})  # seed holds the lock
+    mine = {"pid": os.getpid(), "process": services.process_identity(os.getpid())}
+    experiment.write_json(experiment.active_file(), {"phase": "injected", **mine})
+    control.env()  # a running experiment: this is what the agent is for
+    for left in (mine | {"phase": "recovering"}, mine | {"phase": "injected", "process": "gone"}):
+        experiment.write_json(experiment.active_file(), left)
         with pytest.raises(SystemExit, match="left its fault"):
             control.env()
     experiment.quarantine("still broken")

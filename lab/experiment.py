@@ -6,6 +6,7 @@ agent's side of an incident is only the change log and the running system.
 
 import contextlib
 import json
+import os
 import random
 import signal
 import time
@@ -112,6 +113,7 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
             {
                 "prom_query_range:produce_rate": "at least twice the rate of before",
                 "prom_query_range:consume_rate": "not below the rate of before",
+                "prom_query_range:group_lag": "grows",
             }
         ],
         "refutes_alternatives": [
@@ -198,11 +200,24 @@ def uninterrupted() -> Iterator[None]:
             signal.signal(number, handler)
 
 
+def read_journal() -> dict[str, Any]:
+    return json.loads(active_file().read_text(encoding="utf-8"))
+
+
+def observable() -> bool:
+    """Whether the fault in the journal belongs to an experiment that is running right now."""
+    record = read_journal()
+    alive = services.process_identity(record["pid"]) == record["process"]
+    return alive and record["phase"] == "injected"
+
+
 def undo(fault: Fault, guard: Callable[[], None]) -> dict[str, Any]:
     """Recovers and confirms it. If that fails, no further experiment may use this lab.
 
     The journal stays: the caller removes it once the business is back to normal as well.
     """
+    if active_file().exists():  # from here on, this is no longer the fault an agent should look at
+        write_json(active_file(), read_journal() | {"phase": "recovering"})
     try:
         guard()
         fault.recover()
@@ -221,9 +236,8 @@ def recover_leftover(guard: Callable[[], None]) -> None:
     """After a crash or SIGKILL the fault is still in place. The next command that needs the lab undoes it."""
     if not active_file().exists():
         return
-    record = json.loads(active_file().read_text(encoding="utf-8"))
+    record = read_journal()
     print(f"undoing {record['scenario']} of the interrupted run {record['incident_id']}")
-    write_json(active_file(), record | {"phase": "recovering"})
     undo(FAULTS[record["scenario"]](Params(**record["params"])), guard)
     wait_for_backlog()
     # Whether the business is well is checked next, by the delivery in seed or by the baseline of a run.
@@ -298,6 +312,7 @@ class Run:
                 raise EnvironmentFailure(f"unhealthy before any fault: p95 delay {baseline.delay_p95}")
             if self.scenario == "pull_author":
                 self.observed = normal.pull_author()
+                check_generator(traffic)
                 return normal.judge(self.observed)
             if self.scenario == "no_fault":
                 symptom = self._hold(probe_source, traffic)
@@ -341,7 +356,8 @@ class Run:
 
     def _open_journal(self, scenario: str) -> None:
         """Before the change, so that there is no moment in which a crash leaves an unknown fault."""
-        write_json(active_file(), self._record() | {"scenario": scenario, "phase": "injected"})
+        owner = {"pid": os.getpid(), "process": services.process_identity(os.getpid())}
+        write_json(active_file(), {**self._record(), "scenario": scenario, "phase": "injected", **owner})
 
     def _hold(self, source: Probe, traffic: Traffic) -> Stage:
         normal_rate = traffic.publish_rate
@@ -476,25 +492,26 @@ def wrong_authors(mode: str) -> list[int]:
     """Authors of the load whose fans or fan-out mode differ from what the experiment assumes."""
     authors = seed.PUSH_AUTHORS if mode == "PUSH" else seed.PULL_AUTHORS
     with probe.root_connection() as connection, connection.cursor() as cursor:
-        # Count, sum and sum of squares: another fan in place of a seeded one changes them.
+        # The fans of an author are all ids of the range with one remainder, so counting those is exact.
         cursor.execute(
-            "SELECT followee_id, fanout_mode, upgrade_requested, COUNT(*), SUM(follower_id),"
-            " SUM(follower_id * follower_id) FROM user_follow JOIN user_stat ON user_id = followee_id"
+            "SELECT followee_id, fanout_mode, upgrade_requested, COUNT(*),"
+            " SUM(follower_id BETWEEN %s AND %s AND MOD(follower_id - %s - 7 * followee_id, 10) = 0)"
+            " FROM user_follow JOIN user_stat ON user_id = followee_id"
             " WHERE followee_id BETWEEN %s AND %s GROUP BY followee_id, fanout_mode, upgrade_requested",
-            (authors[0], authors[-1]),
+            (seed.LOAD_FANS[0], seed.LOAD_FANS[-1], seed.LOAD_FANS[0], authors[0], authors[-1]),
         )
-        stored = {author: tuple(map(str, rest)) for author, *rest in cursor.fetchall()}
+        stored = {author: tuple(rest) for author, *rest in cursor.fetchall()}
     pipeline = seed.app_redis().pipeline()
-    expected, checked = {}, []
+    checked = []
     for author in authors:
         fans = seed.fans_of(author)
-        expected[author] = tuple(map(str, (mode, 0, len(fans), sum(fans), sum(fan * fan for fan in fans))))
         pipeline.get(f"fanout_mode:{author}")
         checked.append((author, (None, mode)))
         for fan in fans if mode == "PULL" else [max(fans)]:
             pipeline.sismember(f"pull_follow:{fan}", author)
             checked.append((author, (int(mode == "PULL"),)))
-    wrong = {author for author in authors if stored.get(author) != expected[author]}
+    seeded = (mode, 0, seed.LOAD_FANS_PER_AUTHOR, seed.LOAD_FANS_PER_AUTHOR)
+    wrong = {author for author in authors if stored.get(author) != seeded}
     for (author, allowed), value in zip(checked, pipeline.execute(), strict=True):
         if value not in allowed:
             wrong.add(author)

@@ -78,7 +78,9 @@ def start(name: str) -> None:
 
 
 def _launch(name: str) -> int:
-    env = os.environ | {
+    # Not the whole environment: Spring reads SPRING_DATASOURCE_URL and the like from it, and those would
+    # win over the addresses below.
+    env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG") if key in os.environ} | {
         "SERVER_ADDRESS": "127.0.0.1",
         "SERVER_PORT": str(SERVICE_PORTS[name]),
         "MYSQL_HOST": "127.0.0.1",

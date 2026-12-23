@@ -32,6 +32,7 @@ class Publication:
     at: float  # when the request was due; all times are lab.clock seconds
     tracked: bool  # about five per second are followed to the fan's screen
     video: str | None = None  # None: not answered yet, or rejected
+    accepted_at: float | None = None
     rejected: bool = False
     delivered_at: float | None = None  # in the fan's inbox (PUSH) or the author's outbox (PULL)
     seen_at: float | None = None  # in a feed response the fan got
@@ -180,7 +181,8 @@ class Traffic:
 
         def send() -> None:
             try:
-                publication.video = self._client.publish(author)
+                video = self._client.publish(author)
+                publication.video, publication.accepted_at = video, now()
             except httpx.HTTPError:
                 publication.rejected = True
 

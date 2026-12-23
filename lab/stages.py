@@ -89,7 +89,9 @@ def summarize(
     start, end = first.at, last.at
     seconds = end - start
     sent = [p for p in publications if start <= p.at < end]
-    tracked = [p for p in sent if p.tracked and not p.rejected]
+    # A request without an answer is a failed request, not a slow delivery.
+    accepted = [p for p in sent if p.accepted_at is not None and p.accepted_at <= decided]
+    tracked = [p for p in accepted if p.tracked]
 
     def waits(moments: list[float | None]) -> tuple[list[float], int]:
         """What is still missing has waited until `decided`: a lower bound, so it must be long enough."""
@@ -118,7 +120,7 @@ def summarize(
         max_members=max(r.members for r in readings),
         lag_at_end=last.lag,
         published=len(sent),
-        rejected=sum(p.rejected or p.video is None for p in sent),
+        rejected=len(sent) - len(accepted),
         tracked=len(tracked),
         undelivered=undelivered,
         unseen=unseen,

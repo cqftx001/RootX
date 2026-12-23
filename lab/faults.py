@@ -88,7 +88,7 @@ class MissingIndex(Fault):
 class WorkerDown(Fault):
     type = "kafka.consumer_down"
     target = "streamhub-worker"
-    recovery = "start the worker process"
+    recovery = "stop the worker if it still runs, then start it"
 
     def inject(self, traffic: Traffic) -> None:
         services.stop("worker")
@@ -100,6 +100,8 @@ class WorkerDown(Fault):
         return {"worker_healthy": False, "members": members}
 
     def recover(self) -> None:
+        # An interrupted injection may have signalled a worker that still answers and is about to exit.
+        services.stop("worker")
         services.start("worker")
 
     def verify_recovered(self) -> dict[str, Any]:
@@ -152,6 +154,8 @@ class PublishSurge(Fault):
     def signature(self, baseline: Stage, symptom: Stage) -> dict[str, bool]:
         return {
             "arrivals_doubled": symptom.produce_rate >= 2 * baseline.produce_rate,
+            # At least five seconds of normal traffic; without it the delay arose somewhere else.
+            "events_are_waiting": symptom.lag_at_end - baseline.lag_at_end >= 5 * baseline.produce_rate,
             "consumer_is_not_slower_than_before": symptom.consume_rate >= baseline.consume_rate,
             "follower_query_is_unchanged": symptom.rows_per_query is not None
             and baseline.rows_per_query is not None

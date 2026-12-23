@@ -68,6 +68,25 @@ def test_a_foreign_process_on_the_port_stops_the_start(state: Path, monkeypatch:
         services.start("api")
 
 
+def test_services_ignore_the_settings_of_the_shell(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    started: dict[str, Any] = {}
+
+    class Process:
+        pid = os.getpid()
+
+        def __init__(self, _: list[str], env: dict[str, str], **__: Any) -> None:
+            started.update(env)
+
+    monkeypatch.setenv("SPRING_DATASOURCE_URL", "jdbc:mysql://shared/streamhub")
+    monkeypatch.setenv("JAVA_TOOL_OPTIONS", "-Dspring.datasource.url=jdbc:mysql://shared/streamhub")
+    monkeypatch.setattr(services, "java_home", lambda: "/java")
+    monkeypatch.setattr(services, "process_identity", lambda _: "java")
+    monkeypatch.setattr(services.subprocess, "Popen", Process)
+    services._launch("api")
+    assert "shared" not in " ".join(started.values())
+    assert (started["MYSQL_HOST"], started["MYSQL_PORT"]) == ("127.0.0.1", str(services.MYSQL_PORT))
+
+
 @pytest.mark.parametrize("command", ["up", "seed", "experiment", "down", "destroy"])
 @pytest.mark.parametrize("owner", ["/somewhere/else", ""])
 def test_volumes_of_another_checkout_are_left_alone(

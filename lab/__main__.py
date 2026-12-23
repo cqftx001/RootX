@@ -12,7 +12,6 @@ destroy  stop everything and delete the lab's own volumes
 """
 
 import fcntl
-import json
 import os
 import subprocess
 import sys
@@ -183,21 +182,10 @@ def env() -> None:
     """During an experiment this is how an agent gets to the fault. Afterwards there must be none left."""
     if experiment.quarantine_file().exists():
         raise SystemExit("the lab is quarantined; run destroy and up")
-    if experiment.active_file().exists():
-        phase = json.loads(experiment.active_file().read_text(encoding="utf-8"))["phase"]
-        if phase != "injected" or not lab_is_busy():
-            raise SystemExit("an interrupted experiment left its fault behind; run seed")
+    if experiment.active_file().exists() and not experiment.observable():
+        raise SystemExit("an experiment left its fault behind, or is undoing it; if none runs, use seed")
     for key, value in AGENT_ENV.items():
         print(f"export {key}={value}")
-
-
-def lab_is_busy() -> bool:
-    with LOCK_FILE.open("w") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            return True
-    return False
 
 
 def down(*args: str) -> None:
