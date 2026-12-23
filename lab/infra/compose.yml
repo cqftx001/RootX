@@ -1,0 +1,82 @@
+# Infrastructure of the isolated lab. Start it with "python -m lab", which checks who owns it. Own project name, ports and volumes, so it never touches a StreamHub
+# development stack. Everything listens on 127.0.0.1 only. The passwords are local defaults, not secrets.
+name: rootx-lab
+
+services:
+  mysql:
+    image: mysql:8.4
+    environment:
+      MYSQL_ROOT_PASSWORD: root
+      MYSQL_DATABASE: streamhub
+      MYSQL_USER: streamhub
+      MYSQL_PASSWORD: streamhub
+    command: ["--character-set-server=utf8mb4", "--collation-server=utf8mb4_0900_ai_ci"]
+    ports: ["127.0.0.1:13306:3306"]
+    volumes: ["mysql-data:/var/lib/mysql"]
+    healthcheck:
+      # TCP on purpose: the image's first-start bootstrap server only listens on the socket.
+      test: ["CMD", "mysqladmin", "ping", "-h", "127.0.0.1", "-uroot", "-proot"]
+      interval: 2s
+      retries: 60
+
+  redis-cluster:
+    image: redis:7.4
+    entrypoint: ["/bin/sh", "/lab/start-cluster.sh"]
+    ports: ["127.0.0.1:17001-17006:17001-17006"]
+    volumes:
+      - ./redis:/lab:ro
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD-SHELL", "REDISCLI_AUTH=streamhub redis-cli -p 17001 cluster info | grep -q cluster_state:ok"]
+      interval: 2s
+      retries: 60
+
+  kafka:
+    image: apache/kafka:4.1.0
+    environment:
+      KAFKA_NODE_ID: 1
+      # Asking for a missing topic must not create it. StreamHub declares its own topics.
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "false"
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: HOST://0.0.0.0:19092,INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093
+      KAFKA_ADVERTISED_LISTENERS: HOST://127.0.0.1:19092,INTERNAL://kafka:29092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,HOST:PLAINTEXT,INTERNAL:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@localhost:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+    ports: ["127.0.0.1:19092:19092"]
+    volumes: ["kafka-data:/var/lib/kafka/data"]
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:29092 >/dev/null 2>&1"]
+      interval: 3s
+      timeout: 10s
+      retries: 40
+
+  kafka-exporter:
+    image: danielqsj/kafka-exporter:v1.12.0
+    command: ["--kafka.server=kafka:29092", "--refresh.metadata=5s"]
+    depends_on:
+      kafka: { condition: service_healthy }
+    restart: on-failure
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    ports: ["127.0.0.1:19090:9090"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
+      interval: 2s
+      retries: 30
+
+volumes:
+  mysql-data:
+    labels: &owner { rootx.checkout: "${ROOTX_CHECKOUT:?start the lab with python -m lab}" }
+  redis-data:
+    labels: *owner
+  kafka-data:
+    labels: *owner

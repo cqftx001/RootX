@@ -1,0 +1,117 @@
+"""Starts and stops the StreamHub jars of the lab, and only those."""
+
+import contextlib
+import json
+import os
+import signal
+import subprocess
+import time
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+from lab.config import (
+    KAFKA_BOOTSTRAP,
+    MYSQL_PORT,
+    REDIS_PASSWORD,
+    REDIS_PORTS,
+    SERVICE_PORTS,
+    STATE,
+    STREAMHUB,
+)
+
+
+def java_home() -> str:
+    """StreamHub is built for Java 21; the machine's default may be newer."""
+    if home := os.environ.get("STREAMHUB_JAVA_HOME"):
+        return home
+    if Path("/usr/libexec/java_home").exists():
+        command = ["/usr/libexec/java_home", "-v", "21"]
+        return subprocess.run(command, capture_output=True, text=True, check=True).stdout.strip()
+    return os.environ["JAVA_HOME"]
+
+
+def jar(name: str) -> Path:
+    return STREAMHUB / f"streamhub-{name}" / "target" / f"streamhub-{name}-0.1.0-SNAPSHOT.jar"
+
+
+def process_identity(pid: int) -> str:
+    """Start time and full command line, or "" when there is no such process."""
+    command = ["ps", "-ww", "-o", "lstart=,command=", "-p", str(pid)]
+    return subprocess.run(command, capture_output=True, text=True, check=False).stdout.strip()
+
+
+def owned_pid(name: str) -> int | None:
+    """Pid of the process this lab started, or None if it is gone or the pid now belongs to another one."""
+    file = STATE / f"{name}.json"
+    if not file.exists():
+        return None
+    record = json.loads(file.read_text())
+    current = process_identity(record["pid"])
+    return record["pid"] if current and current == record["identity"] else None
+
+
+def healthy(name: str) -> bool:
+    url = f"http://127.0.0.1:{SERVICE_PORTS[name]}/actuator/health"
+    try:
+        with urllib.request.urlopen(url, timeout=2) as response:
+            return response.status == 200
+    except (urllib.error.URLError, OSError):
+        return False
+
+
+def start(name: str) -> None:
+    pid = owned_pid(name)
+    if pid is None:
+        if healthy(name):
+            raise SystemExit(f"port {SERVICE_PORTS[name]} is used by a process the lab did not start")
+        pid = _launch(name)
+    # Also for a process of an earlier, interrupted start: running is not the same as ready.
+    deadline = time.monotonic() + 90
+    while time.monotonic() < deadline:
+        if owned_pid(name) is None:
+            break
+        if healthy(name):
+            return
+        time.sleep(0.5)
+    raise SystemExit(f"{name} (pid {pid}) did not become healthy, see {STATE / f'{name}.log'}")
+
+
+def _launch(name: str) -> int:
+    env = os.environ | {
+        "SERVER_ADDRESS": "127.0.0.1",
+        "SERVER_PORT": str(SERVICE_PORTS[name]),
+        "MYSQL_HOST": "127.0.0.1",
+        "MYSQL_PORT": str(MYSQL_PORT),
+        "KAFKA_BOOTSTRAP": KAFKA_BOOTSTRAP,
+        "REDIS_CLUSTER_NODES": ",".join(f"127.0.0.1:{port}" for port in REDIS_PORTS),
+        "SPRING_DATA_REDIS_PASSWORD": REDIS_PASSWORD,
+        # The S3 client only needs values to be constructed; the lab has no object storage.
+        "AWS_REGION": "us-east-1",
+        "AWS_ACCESS_KEY_ID": "lab",
+        "AWS_SECRET_ACCESS_KEY": "lab",
+    }
+    with (STATE / f"{name}.log").open("ab") as log:
+        process = subprocess.Popen(
+            [f"{java_home()}/bin/java", "-Xmx512m", "-jar", str(jar(name))],
+            env=env,
+            stdout=log,
+            stderr=log,
+            start_new_session=True,
+        )
+    record = {"pid": process.pid, "identity": process_identity(process.pid)}
+    (STATE / f"{name}.json").write_text(json.dumps(record))
+    return process.pid
+
+
+def stop(name: str) -> None:
+    pid = owned_pid(name)
+    if pid:
+        with contextlib.suppress(ProcessLookupError):  # it ended by itself just now
+            os.kill(pid, signal.SIGTERM)
+        deadline = time.monotonic() + 30
+        while owned_pid(name) and time.monotonic() < deadline:
+            time.sleep(0.2)
+        if owned_pid(name):
+            raise SystemExit(f"{name} (pid {pid}) did not stop")
+    (STATE / f"{name}.json").unlink(missing_ok=True)

@@ -1,0 +1,20 @@
+"""Connection settings of the read-only identities, taken from ``ROOTCAUSE_*`` environment variables."""
+
+from pydantic import Field, SecretStr
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ReadOnlySettings(BaseSettings):
+    model_config = SettingsConfigDict(env_prefix="ROOTCAUSE_")
+
+    mysql_host: str
+    mysql_port: int
+    mysql_user: str
+    mysql_password: SecretStr
+    redis_host: str
+    redis_port: int
+    redis_user: str
+    redis_password: SecretStr
+    kafka_bootstrap: str
+    prometheus_url: str
+    timeout_seconds: int = Field(default=5, ge=1, le=30)  # per request to a data source

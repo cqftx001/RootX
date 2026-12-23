@@ -4,7 +4,7 @@
 
 输入一个业务问题，例如「我关注的作者发了视频，我刷新后看不到」，系统查询业务状态、指标、日志、数据库和消息队列，给出四种结论之一：**故障**、**正常**、**仍在观察窗口内**、**证据不足**。每条结论都能追溯到一次具体查询。系统只给处置建议，不执行任何修改。
 
-> **状态：开发中。** 目前完成工程底座和数据契约，还不能诊断。准确率等数字在实测之前不会出现在这里。
+> **状态：开发中。** 目前完成工程底座、数据契约、实验环境和关注流的只读查询，还不能诊断。准确率等数字在实测之前不会出现在这里。
 
 ## 核心思路
 
@@ -20,7 +20,7 @@
 | 阶段 | 内容 | 状态 |
 |---|---|---|
 | 0 | 工程、数据契约、资源清单 | 完成，见 [T0.1](docs/execution/T0.1.md)、[T0.2](docs/execution/T0.2.md) |
-| 1 | 最小观测、故障注入、录制回放、独立判定 | 未开始 |
+| 1 | 最小观测、故障注入、录制回放、独立判定 | 进行中，已完成最小观测，见 [T0.3](docs/execution/T0.3.md) |
 | 2 | 原型：规则与模型在升级事件上的可行性比较 | 未开始 |
 | 3 | 只读工具、诊断技能、规则基线 | 未开始 |
 | 4 | MCP Server、规则优先路由、规划与重规划、报告 | 未开始 |
@@ -37,6 +37,14 @@ uv run ruff check .
 uv run lint-imports
 ```
 
+启动实验环境（需要 Docker、JDK 21、Maven）。它使用独立的端口和数据卷，不影响 StreamHub 的开发环境：
+
+```bash
+uv run python -m lab up
+uv run pytest -m lab
+uv run python -m lab down
+```
+
 核对资源清单与 StreamHub 源码是否一致（需要 JDK，StreamHub 切到清单里锁定的提交）：
 
 ```bash
@@ -49,10 +57,11 @@ uv run python scripts/verify_streamhub.py ../StreamHub
 |---|---|
 | `rootcause/contracts/` | 事件、证据、假设、升级原因、报告的数据契约 |
 | `rootcause/resources/` | Agent 允许提到的 StreamHub 资源，以及 Redis key 规则 |
-| `lab/`、`eval/` | 故障注入与评测，`rootcause` 不允许导入 |
+| `rootcause/tools/` | 只读查询工具，统一检查范围、预算和参数 |
+| `lab/`、`eval/` | 实验环境、故障注入与评测，`rootcause` 不允许导入 |
 | `docs/schemas/` | 导出的 JSON Schema |
 | `docs/execution/` | 每个任务的实现说明、实测结果和验收记录 |
 
 ## English summary
 
-A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; six kinds of hard cases are escalated to a model whose plans are validated by code. Work in progress: the project foundation and data contracts are done, diagnosis is not implemented yet.
+A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; six kinds of hard cases are escalated to a model whose plans are validated by code. Work in progress: the project foundation, data contracts, an isolated lab and read-only queries for the following feed are done, diagnosis is not implemented yet.

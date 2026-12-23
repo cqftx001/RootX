@@ -1,0 +1,108 @@
+"""A small fixed data set for the following feed. The worker itself builds the timelines from Kafka events."""
+
+import json
+import time
+import uuid
+from datetime import UTC, datetime, timedelta
+
+import pymysql
+from confluent_kafka import Producer
+from redis.cluster import RedisCluster
+
+from lab.config import KAFKA_BOOTSTRAP, MYSQL_PORT, REDIS_PASSWORD, REDIS_PORTS
+
+VIEWER = 101
+STRANGER = 102  # follows nobody
+PUSH_AUTHOR = 202
+PULL_AUTHOR = 203
+PUSH_VIDEO = 303
+PULL_VIDEO = 304
+UNFINISHED_VIDEO = 305  # still transcoding
+FANS = range(1000, 1200)  # more followers, so that a follower page is worth an index
+MD5 = "0" * 32
+
+
+def app_connection() -> pymysql.Connection:
+    """The application's own account: only the lab may write."""
+    return pymysql.connect(
+        host="127.0.0.1",
+        port=MYSQL_PORT,
+        user="streamhub",
+        password="streamhub",
+        database="streamhub",
+        init_command="SET time_zone = '+00:00'",
+        autocommit=False,
+    )
+
+
+def app_redis() -> RedisCluster:
+    return RedisCluster(host="127.0.0.1", port=REDIS_PORTS[0], password=REDIS_PASSWORD, decode_responses=True)
+
+
+def seed(timeout: float = 60) -> None:
+    """Replaces everything in the three tables and in Redis. The caller checks that this is our lab."""
+    now = datetime.now(UTC).replace(tzinfo=None, microsecond=0)
+    published = now - timedelta(minutes=1)
+    users = [VIEWER, STRANGER, PUSH_AUTHOR, PULL_AUTHOR, *FANS]
+    follows = [(fan, author) for author in (PUSH_AUTHOR, PULL_AUTHOR) for fan in (VIEWER, *FANS)]
+    videos = [
+        (PUSH_VIDEO, PUSH_AUTHOR, "PUBLISHED", published),
+        (PULL_VIDEO, PULL_AUTHOR, "PUBLISHED", published),
+        (UNFINISHED_VIDEO, PUSH_AUTHOR, "TRANSCODING", None),
+    ]
+    with app_connection() as connection, connection.cursor() as cursor:
+        for table in ("user_follow", "user_stat", "video_info"):
+            cursor.execute(f"DELETE FROM {table}")
+        cursor.executemany(
+            "INSERT INTO user_stat (user_id, follower_count, fanout_mode) VALUES (%s, %s, %s)",
+            [
+                (
+                    user,
+                    sum(author == user for _, author in follows),
+                    "PULL" if user == PULL_AUTHOR else "PUSH",
+                )
+                for user in users
+            ],
+        )
+        cursor.executemany("INSERT INTO user_follow (follower_id, followee_id) VALUES (%s, %s)", follows)
+        cursor.executemany(
+            "INSERT INTO video_info (id, author_id, title, md5, size_bytes, object_key, status, published_at,"
+            " event_id) VALUES (%s, %s, 'lab', %s, 1, 'lab', %s, %s, %s)",
+            [(vid, author, MD5, status, at, str(uuid.uuid4())) for vid, author, status, at in videos],
+        )
+        connection.commit()
+
+    redis = app_redis()
+    redis.flushall(target_nodes=RedisCluster.PRIMARIES)
+    # What the worker does when someone follows a PULL author.
+    for user in (VIEWER, *FANS):
+        redis.sadd(f"pull_follow:{user}", PULL_AUTHOR)
+
+    for video, author in ((PUSH_VIDEO, PUSH_AUTHOR), (PULL_VIDEO, PULL_AUTHOR)):
+        publish(video, author, published.replace(tzinfo=UTC))
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        pushed = redis.zscore(f"inbox:{FANS[-1]}", PUSH_VIDEO) and redis.zscore(f"inbox:{VIEWER}", PUSH_VIDEO)
+        if pushed and redis.zscore(f"outbox:{PULL_AUTHOR}", PULL_VIDEO):
+            return
+        time.sleep(0.2)
+    raise SystemExit("the worker did not build the timelines in time")
+
+
+def publish(video: int, author: int, at: datetime) -> None:
+    """Sends the event the transcoder would send."""
+    producer = Producer({"bootstrap.servers": KAFKA_BOOTSTRAP})
+    event = {
+        "eventId": str(uuid.uuid4()),
+        "videoId": video,
+        "authorId": author,
+        "occurredAt": at.isoformat().replace("+00:00", "Z"),
+    }
+    producer.produce(
+        "video.published",
+        key=str(video),
+        value=json.dumps(event),
+        headers={"__TypeId__": "com.streamhub.common.event.VideoPublished"},
+    )
+    if producer.flush(10):
+        raise SystemExit("Kafka did not accept the publish event")
