@@ -3,7 +3,7 @@ from dataclasses import replace
 import pytest
 
 from eval.cases import CASES
-from eval.gate import ESCALATED, Attempt, broken_conditions, decide, solved
+from eval.gate import FIRST, HARDER, Attempt, broken_conditions, decide, solved
 from eval.oracle import Judgement
 
 GOOD = Judgement(
@@ -29,12 +29,12 @@ BAD = replace(GOOD, failures=("wrong_verdict:unknown",))
 
 
 def attempts(solves: dict[str, int], wrong: str = "") -> list[Attempt]:
-    """Everybody solves the simple cases, and the first so many of the hard ones."""
+    """Everybody solves all other cases, and the first so many of the harder set."""
     result = []
     for name, count in solves.items():
         for case in [case.name for case in CASES]:
-            hard = case in ESCALATED
-            judgement = BAD if hard and ESCALATED.index(case) >= count else GOOD
+            hard = case in (*FIRST, *HARDER)
+            judgement = BAD if case in HARDER and HARDER.index(case) >= count else GOOD
             if name == wrong and judgement is BAD:
                 judgement = replace(BAD, confidently_wrong=True)
             route = "model" if hard else "rules"
@@ -56,6 +56,13 @@ def test_the_model_has_to_win_clearly(solves: dict[str, int], wrong: str, decisi
     assert decide(attempts(solves, wrong)).startswith(decision)
 
 
+def test_the_first_set_may_not_get_worse() -> None:
+    run = attempts({"A+": 0, "B": 3, "D": 5})
+    assert decide(run).startswith("continue")
+    lost = [replace(a, judgement=BAD) if (a.strategy, a.case) == ("D", FIRST[0]) else a for a in run]
+    assert decide(lost).startswith("shrink")
+
+
 def test_one_lucky_replay_does_not_count() -> None:
     lucky = [
         replace(a, judgement=GOOD) if a.strategy == "D" and a.replay == 1 else a
@@ -75,6 +82,7 @@ def test_one_lucky_replay_does_not_count() -> None:
         {"route": "model"},
         {"model_calls": 1},
         {"tokens": 30_001},
+        {"unanswered": 1},
         {"judgement": replace(GOOD, expected_verdict="normal")},
     ],
 )
@@ -87,24 +95,24 @@ def test_some_conditions_have_no_exceptions(change: dict[str, object]) -> None:
 
 def test_only_the_planned_runs_count() -> None:
     run = attempts({"A+": 0, "B": 6, "D": 6})
-    lost = [a for a in run if not (a.strategy == "B" and a.case in ESCALATED and a.replay > 1)]
+    lost = [a for a in run if not (a.strategy == "B" and a.case in HARDER and a.replay > 1)]
     assert decide(run).startswith("shrink")
     for wrong in (
         lost,
         [a for a in run if a.case != "S1-3"],
         [a for a in run if a.strategy != "B"],
         [*run, run[-1]],
-        [*run, replace(run[-1], case="S9-1")],
+        [*run, replace(run[-1], case="S99-1")],
     ):
         assert decide(wrong) == "fix first"
-    assert len(solved([*run, *(replace(run[-1], case="S9-1", replay=r) for r in (1, 2, 3))], "D")) == 6
+    assert len(solved([*run, *(replace(run[-1], case="S99-1", replay=r) for r in (1, 2, 3))], "D")) == 12
 
 
 def test_fewer_confident_answers_do_not_hide_the_mistakes_among_them() -> None:
     """One mistake each, but B was confident in all of its attempts and D only in that one."""
     run = attempts({"A+": 0, "B": 3, "D": 5})
     for name, others in (("B", True), ("D", False)):
-        mine = [i for i, a in enumerate(run) if a.strategy == name and a.case in ESCALATED]
+        mine = [i for i, a in enumerate(run) if a.strategy == name and a.case in HARDER]
         for i in mine:
             run[i] = replace(run[i], judgement=replace(run[i].judgement, confident=others))
         worst = replace(BAD, confident=True, confidently_wrong=True)

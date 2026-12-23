@@ -22,7 +22,15 @@ import lab.__main__ as control
 from lab import experiment, normal, seed, services
 from lab import traffic as load
 from lab.experiment import EnvironmentFailure, Params
-from lab.faults import Fault, MissingIndex, NotConfirmed, PublishSurge, WorkerDown
+from lab.faults import (
+    Fault,
+    IndexThenWorker,
+    MissingIndex,
+    NotConfirmed,
+    PublishSurge,
+    PullRelationGap,
+    WorkerDown,
+)
 from lab.probe import Probe, QueryCost, Reading, Unreadable
 from lab.stages import Stage, judge, summarize
 from lab.traffic import Publication, Read, Traffic
@@ -604,6 +612,73 @@ def test_a_broken_generator_voids_the_normal_case(fault: FakeFault, monkeypatch:
     monkeypatch.setattr(experiment.Run, "_stage", lambda *_: BASELINE)
     truth = experiment.Run("pull_author", Params(), nothing).execute()
     assert truth["validity"] == "environment_failure" and "too slow" in truth["reason"]
+
+
+class TwoFaults(FakeFault):
+    causes = [{"type": "first", "target": "a"}, {"type": "second", "target": "b"}]
+
+    def add(self, _: object) -> dict[str, Any]:
+        self.log.append("add")
+        return {"seen": True}
+
+
+def test_the_second_fault_waits_for_its_moment(fault: FakeFault, monkeypatch: pytest.MonkeyPatch) -> None:
+    both = TwoFaults()
+    monkeypatch.setitem(experiment.FAULTS, "index_then_worker", lambda _: both)
+
+    def measure(self: experiment.Run, name: str, *_: object) -> Stage:
+        if name == "symptom":
+            for elapsed in (0, 24, 25, 40):
+                self._add_second(None, elapsed)
+        return LATE[name]
+
+    monkeypatch.setattr(experiment.Run, "_stage", measure)
+    truth = experiment.Run("index_then_worker", Params(), nothing).execute()
+    assert both.log == ["inject", "verify_injected", "add", "recover", "verify_recovered"]
+    assert truth["effective_causes"] == both.causes
+    first, second = truth["injected_factors"]
+    assert first["started_at"] <= second["started_at"] <= second["stopped_at"]
+    assert set(truth["evidence"]) == {"mysql.missing_index", "kafka.consumer_down"}
+
+
+def test_a_second_fault_that_never_came_is_not_recorded(
+    fault: FakeFault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(experiment.FAULTS, "index_then_worker", lambda _: TwoFaults())
+    monkeypatch.setattr(experiment.Run, "_stage", lambda self, name, *_: LATE[name])
+    truth = experiment.Run("index_then_worker", Params(), nothing).execute()
+    assert [factor["type"] for factor in truth["injected_factors"]] == ["first"]
+
+
+def test_both_parts_of_two_faults_have_to_show() -> None:
+    fault = IndexThenWorker()
+    late = stage(delay_p95=50, consume_rate=1, min_members=0, max_members=1, rows_per_query=400_000)
+    assert judge(late, fault.signature(BASELINE, late))[0] == "indistinguishable"  # the worker never stopped
+    fault._slow_rate = 2
+    assert judge(late, fault.signature(BASELINE, late))[0] == "effective"
+    fault._slow_rate = 5  # the index made no difference
+    assert judge(late, fault.signature(BASELINE, late))[0] == "indistinguishable"
+
+
+def test_a_lost_relation_is_not_a_slow_fan_out() -> None:
+    gap = PullRelationGap()
+    unseen = stage(delay_p95=50, unseen=300)
+    assert judge(unseen, gap.signature(BASELINE, unseen))[0] == "effective"
+    stuck = replace(unseen, undelivered=300)
+    assert judge(stuck, gap.signature(BASELINE, stuck))[0] == "indistinguishable"
+
+
+@pytest.mark.parametrize(
+    ("scenario", "params"),
+    [
+        ("pull_relation_gap", Params()),
+        ("index_then_worker", Params(second_at=5)),
+        ("index_then_worker", Params(second_at=50)),
+    ],
+)
+def test_parameters_that_make_no_sense_together_are_refused(scenario: str, params: Params) -> None:
+    with pytest.raises(ValueError):
+        experiment.Run(scenario, params, nothing)
 
 
 def test_an_undone_surge_stops_with_its_process() -> None:

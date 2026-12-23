@@ -379,6 +379,30 @@ def test_a_recovered_worker_can_be_stopped_again() -> None:
             fault.verify_recovered()
 
 
+def test_two_faults_are_undone_together() -> None:
+    fault = faults.IndexThenWorker()
+    try:
+        fault.inject(None)
+        fault.verify_injected()
+        time.sleep(3)
+        fault.add(probe.Probe())
+    finally:
+        with experiment.uninterrupted():
+            fault.recover()
+            fault.recover()  # as after a crash in the middle of it
+            assert fault.verify_recovered()
+
+
+def test_a_lost_pull_relation_is_put_back() -> None:
+    fault = faults.PullRelationGap()
+    try:
+        fault.inject(None)
+        assert fault.verify_injected()["relations_present"] == 0
+    finally:
+        fault.recover()
+    assert fault.verify_recovered()["relations_present"] > 0
+
+
 def test_the_normal_pull_path() -> None:
     observed = normal.pull_author()
     assert normal.judge(observed)[0] == "control", observed

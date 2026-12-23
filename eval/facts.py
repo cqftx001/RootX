@@ -187,8 +187,8 @@ def _mode_is_pull(f: Facts) -> bool:
     return any(d.stored_mode == "PULL" for d in f.about_complaint("get_fanout_mode"))
 
 
-def _shows(tool: str, field: str) -> Check:
-    return lambda f: any(getattr(d, field) for d in f.about_complaint(tool))
+def _shows(tool: str, field: str, value: bool = True) -> Check:
+    return lambda f: any(getattr(d, field) is value for d in f.about_complaint(tool))
 
 
 @dataclass(frozen=True)
@@ -237,6 +237,17 @@ RULES: dict[str, Rules] = {
             {"mysql_table_indexes": _no_index_is_gone},
             {_GROWTH: lambda f: _below(f.page_growth(), 2)},
             {"kafka_group_describe": _group_has_members},
+        ),
+    ),
+    # The author's video waits in the outbox, and the fan's set does not lead there.
+    "feed.pull_relation_gap": Rules(
+        accepted=(
+            {
+                "get_fanout_mode": _mode_is_pull,
+                "check_follow_relation": _shows("check_follow_relation", "following"),
+                "check_pull_follow": _shows("check_pull_follow", "present", False),
+                "check_outbox_membership": _shows("check_outbox_membership", "present"),
+            },
         ),
     ),
 }

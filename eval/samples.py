@@ -17,6 +17,7 @@ JUDGED = ("fault", "normal")  # the verdicts the oracle has rules for
 class Truth:
     verdict: str
     causes: frozenset[tuple[str, str]]
+    possible: frozenset[tuple[str, str]] = frozenset()  # true, but not provable with what is hidden
 
 
 @dataclass(frozen=True)
@@ -34,7 +35,8 @@ def load() -> dict[str, Sample | str]:
 
 def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
     wanted = (case.scenario, asdict(Params(**case.params, record=True)))
-    runs = [truth for truth in truths if (truth["scenario"], truth["params"]) == wanted]
+    # An older truth lacks the parameters that were added since. They had their default then.
+    runs = [t for t in truths if (t["scenario"], asdict(Params(**t["params"]))) == wanted]
     usable = [
         truth
         for truth in runs
@@ -52,4 +54,8 @@ def pair(case: Case, truth: dict[str, Any], recorded: Snapshot) -> Sample:
     if truth["expected_verdict_at_cutoff"] not in JUDGED:
         raise ValueError(f"{case.name}: the oracle has no rules for this verdict yet")
     causes = frozenset((cause["type"], cause["target"]) for cause in truth["effective_causes"])
-    return Sample(case, recorded, Truth(truth["expected_verdict_at_cutoff"], causes))
+    return Sample(case, recorded, expected(case, truth["expected_verdict_at_cutoff"], causes))
+
+
+def expected(case: Case, verdict: str, causes: frozenset[tuple[str, str]]) -> Truth:
+    return Truth("unknown", frozenset(), causes) if case.undecidable else Truth(verdict, causes)

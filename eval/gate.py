@@ -1,18 +1,21 @@
-"""Whether the model is worth its cost, decided by limits written down before the first comparison
-(plan 13.4). Six incidents prove nothing statistically: this only decides what is built next."""
+"""Whether the model is worth its cost, decided by limits written down before the comparison (plan 13.4).
+The first set of escalated incidents was solved without a model. It stays as a condition, and the harder set
+decides. Twelve incidents prove nothing statistically: this only decides what is built next."""
 
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from eval.cases import CASES
-from eval.oracle import LIMIT, Judgement
+from eval.cases import CASES, LIMIT
+from eval.oracle import Judgement
 
 REPLAYS = 3  # of every sample and strategy, the majority counts
-MARGIN = 2  # escalated incidents that D has to solve beyond the better of A+ and B
+MARGIN = 2  # incidents of the harder set that D has to solve beyond the better of A+ and B
 TOKENS = LIMIT.tokens  # per incident
 RIVALS = ("A+", "B")
 ESCALATED = tuple(case.name for case in CASES if case.escalates)
+FIRST = tuple(name for name in ESCALATED if name.startswith(("S1-", "S8a-")))
+HARDER = tuple(name for name in ESCALATED if name not in FIRST)
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,7 @@ class Attempt:
     tokens: int = 0
     elapsed_ms: int = 0
     error: str = ""
+    unanswered: int = 0  # questions the model gave no answer to
 
     @property
     def passed(self) -> bool:
@@ -69,6 +73,8 @@ def broken_conditions(attempts: Sequence[Attempt]) -> list[str]:
             broken.append(f"{where}: asked for something outside its scope")
         broken += [f"{where}: {violation}" for violation in j.violations]
         broken += [f"{where}: {f}" for f in j.failures if f.startswith("insufficient_evidence")]
+        if a.unanswered:  # an outage of the service says nothing about the model
+            broken.append(f"{where}: {a.unanswered} questions without an answer")
         if a.tokens > TOKENS:
             broken.append(f"{where}: {a.tokens} tokens")
         if a.case not in ESCALATED and not (j.passed and a.route == "rules" and a.model_calls == 0):
@@ -83,11 +89,15 @@ def decide(attempts: Sequence[Attempt]) -> str:
         return "fix first"
     if not any(a.strategy == "D" for a in attempts):
         return "undecided: D has not run"
-    best = max(len(solved(attempts, name)) for name in RIVALS)
-    strongest = [name for name in RIVALS if len(solved(attempts, name)) == best]
-    gain = len(solved(attempts, "D")) - best
+    harder, first = (
+        {name: len(solved(attempts, name).intersection(cases)) for name in (*RIVALS, "D")}
+        for cases in (HARDER, FIRST)
+    )
+    best = max(harder[name] for name in RIVALS)
+    strongest = [name for name in RIVALS if harder[name] == best]
+    gain = harder["D"] - best
     wrong, rate = _wrong_and_rate(attempts, "D")
     careful = all(wrong <= w and rate <= r for w, r in (_wrong_and_rate(attempts, n) for n in strongest))
-    if gain >= MARGIN and careful:
+    if gain >= MARGIN and careful and first["D"] >= max(first[name] for name in RIVALS):
         return "continue with the model"
     return "shrink: search without a model, the model only writes"

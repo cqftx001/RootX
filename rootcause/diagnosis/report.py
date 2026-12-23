@@ -54,9 +54,9 @@ def conclude(
     ]
     gaps = [f"数据源 {source} 不可用" for source in case.down]
     common = _common(case, limit, reason, tokens) | {"ruled_out": rejected}
+    still = [kind for kind, verdict in verdicts.items() if verdict.status == "open"]
+    facts = [f"{kind} 待确认：{', '.join(verdicts[kind].unknown) or '证据不足'}" for kind in still]
     if not confirmed:
-        still = [kind for kind, verdict in verdicts.items() if verdict.status == "open"]
-        facts = [f"{kind} 待确认：{', '.join(verdicts[kind].unknown) or '证据不足'}" for kind in still]
         return RootCauseReport.model_validate(
             common
             | {
@@ -85,7 +85,8 @@ def conclude(
             "finding": "；".join(HYPOTHESES[kind].title for kind in confirmed),
             "finding_evidence_ids": list(ids),
             "root_causes": claims,
-            "unknowns": gaps,
+            "candidates": still,
+            "unknowns": gaps + facts,
         }
     )
 

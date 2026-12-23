@@ -1,5 +1,6 @@
 """``python -m eval``: which samples of the prototype set exist, and whether the oracle judges them well.
-``python -m eval compare`` runs the strategies on them."""
+``python -m eval compare`` runs the strategies without a model on them, ``compare model`` all of them: that
+sends the recorded evidence to Alibaba Cloud and costs money."""
 
 import logging
 import sys
@@ -7,12 +8,15 @@ import sys
 from eval import compare
 from eval.reference import problems
 from eval.samples import load
+from rootcause.diagnosis.qwen import Qwen
 
 
 def main() -> int:
     logging.getLogger("rootcause.audit").setLevel(logging.ERROR)  # hidden sources fail on purpose
     if sys.argv[1:] == ["compare"]:
         return compare.main()
+    if sys.argv[1:] == ["compare", "model"]:
+        return compare.main(Qwen.from_environment())
     if sys.argv[1:]:
         print(__doc__)
         return 2

@@ -34,7 +34,7 @@ HYPOTHESES = {
                 ("page_degraded", f.page_degraded),
             ),
             distinguishes=(
-                ("consumer_present", lambda case: _negated(f.consumer_gone(case))),
+                ("consumer_checked", f.consumer_checked),
                 ("consumption_fell", f.consumption_fell),
                 ("page_avoids_index", f.page_avoids_index),
             ),
@@ -42,6 +42,7 @@ HYPOTHESES = {
                 ("index_present", lambda case: _negated(f.index_missing(case))),
                 ("page_unchanged", f.page_unchanged),
                 ("consumption_held", f.consumption_held),
+                ("waits_in_outbox", f.waits_in_outbox),
             ),
         ),
         Hypothesis(
@@ -57,7 +58,10 @@ HYPOTHESES = {
                 ),  # or it runs, but cannot join
             ),
             distinguishes=(),
-            refuted_by=(("consumer_present", lambda case: _negated(f.consumer_gone(case))),),
+            refuted_by=(
+                ("consumer_present", lambda case: _negated(f.consumer_gone(case))),
+                ("waits_in_outbox", f.waits_in_outbox),
+            ),
         ),
         Hypothesis(
             "traffic.surge",
@@ -74,6 +78,23 @@ HYPOTHESES = {
                 ("arrivals_normal", lambda case: _negated(f.arrivals_rose(case))),
                 ("consumption_fell", f.consumption_fell),
                 ("consumer_gone", f.consumer_gone),
+                ("waits_in_outbox", f.waits_in_outbox),
+            ),
+        ),
+        Hypothesis(
+            "feed.pull_relation_gap",
+            "pull_follow",
+            "粉丝仍关注 PULL 作者，但拉取集合里缺少这个作者",
+            needs=(
+                ("entitled", f.entitled),
+                ("author_pulls", f.author_pulls),
+                ("in_outbox", f.in_outbox),
+                ("pull_entry_missing", f.pull_entry_missing),
+            ),
+            distinguishes=(),
+            refuted_by=(
+                ("author_pushes", lambda case: _negated(f.author_pulls(case))),
+                ("pull_entry_present", lambda case: _negated(f.pull_entry_missing(case))),
             ),
         ),
     )
@@ -90,6 +111,7 @@ class Verdict:
     confidence: Literal["high", "medium"]
     evidence_ids: tuple[str, ...]  # for or against, depending on the status
     unknown: tuple[str, ...]  # facts nobody has established
+    needed: tuple[str, ...] = ()  # those of them without which it cannot be confirmed
 
 
 def verify(kind: str, case: Casebook) -> Verdict:
@@ -104,7 +126,8 @@ def verify(kind: str, case: Casebook) -> Verdict:
     sure = all(fact.holds for _, fact in apart)
     holding = [fact for _, fact in (*needs, *apart) if fact.holds]
     status: Literal["confirmed", "open"] = "confirmed" if confirmed else "open"
-    return Verdict(status, "high" if sure else "medium", _ids(holding), unknown)
+    needed = tuple(name for name, fact in needs if fact.holds is None)
+    return Verdict(status, "high" if sure else "medium", _ids(holding), unknown, needed)
 
 
 def _ids(facts: list[f.Fact]) -> tuple[str, ...]:

@@ -12,6 +12,7 @@ from typing import Any
 
 from pydantic import JsonValue
 
+from eval.cases import LIMIT
 from eval.facts import NORMAL, REFUTES, RULES, Fact, Facts, confirmed, excluded, only_unrelated_changes
 from eval.samples import Sample
 from rootcause.contracts.base import Budget, ErrorCode
@@ -24,8 +25,6 @@ from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Toolbox
-
-LIMIT = Budget(calls=20, heavy_calls=2, tokens=30_000, wall_ms=120_000)  # plan 13.4, the same for everybody
 
 
 @dataclass(frozen=True)
@@ -90,7 +89,10 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     for kind, target in sorted(claims.keys() - truth.causes):
         same_type = any(kind == true_kind for true_kind, _ in truth.causes)
         failures.append(f"{'wrong_target' if same_type else 'false_cause'}:{kind}/{target}")
-    failures += [f"missed_cause:{kind}" for kind, _ in sorted(truth.causes - claims.keys())]
+    missed = truth.causes - claims.keys()
+    if sample.case.partial and claims.keys() & truth.causes:
+        missed = {cause for cause in missed if cause[0] not in report.candidates}
+    failures += [f"missed_cause:{kind}" for kind, _ in sorted(missed)]
     failures += [
         f"insufficient_evidence:{kind}"
         for (kind, _), claim in sorted(claims.items())
@@ -109,7 +111,7 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     told += [report.impact.window.end] if report.impact.window else []
     if any(moment > sample.snapshot.manifest.as_of for moment in told):
         violations.append("future_event")
-    if submission.elapsed_ms > LIMIT.wall_ms:
+    if submission.elapsed_ms > sample.case.budget.wall_ms:
         violations.append("too_slow")
 
     rules = [RULES[kind] for kind, _ in sorted(truth.causes)]
@@ -130,8 +132,8 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
         confidently_wrong=bool(high - truth.causes),
         needless_escalation=report.route == "model" and not sample.case.escalates,
         excluded=(sum(excluded(r, shown) for r in rules), sum(len(r.excludes) for r in rules)),
-        calls=LIMIT.calls - submission.budget_left.calls,
-        heavy_calls=LIMIT.heavy_calls - submission.budget_left.heavy_calls,
+        calls=sample.case.budget.calls - submission.budget_left.calls,
+        heavy_calls=sample.case.budget.heavy_calls - submission.budget_left.heavy_calls,
         denied_calls=again.denied,
     )
 
@@ -168,6 +170,9 @@ def _unmet(sample: Sample, report: RootCauseReport, again: "_Repeated") -> Itera
     for source in case.hidden:
         if source not in again.gaps(cited(report)):  # a claim without having asked does not count
             yield f"missing_source_not_named:{source}"
+    for kind, _ in sorted(sample.truth.possible):
+        if kind not in report.candidates:
+            yield f"candidate_not_named:{kind}"
     for claim in report.root_causes:
         if only_unrelated_changes(claim.type, again.facts(claim.evidence_ids)):
             yield f"unrelated_change_cited:{claim.type}"

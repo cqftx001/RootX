@@ -20,8 +20,16 @@ class Fault(ABC):
     target: ClassVar[str]
     recovery: ClassVar[str]  # what recover() does, for the record
 
+    @property
+    def causes(self) -> list[dict[str, str]]:
+        return [{"type": self.type, "target": self.target}]
+
     @abstractmethod
     def inject(self, traffic: Traffic) -> None: ...
+
+    def add(self, source: Probe) -> dict[str, Any] | None:
+        """The second part of a fault that has one, called during the symptom stage."""
+        return None
 
     @abstractmethod
     def verify_injected(self) -> dict[str, Any]:
@@ -160,6 +168,92 @@ class PublishSurge(Fault):
             "follower_query_is_unchanged": symptom.rows_per_query is not None
             and baseline.rows_per_query is not None
             and symptom.rows_per_query < 2 * baseline.rows_per_query,
+        }
+
+
+class IndexThenWorker(MissingIndex):
+    """Two independent faults: the query is slow at first, later nobody asks it any more. Undoing either one
+    alone leaves the other, and each of them delays the feed by itself (F01 and F08 of the samples)."""
+
+    recovery = f"{MissingIndex.recovery}; {WorkerDown.recovery}"
+
+    def __init__(self) -> None:
+        self._worker = WorkerDown()
+        self._first: probe.Reading | None = None
+        self._slow_rate: float | None = None
+
+    @property
+    def causes(self) -> list[dict[str, str]]:
+        return [*super().causes, *self._worker.causes]
+
+    def verify_injected(self) -> dict[str, Any]:
+        self._first = Probe().reading()
+        return super().verify_injected()
+
+    def add(self, source: Probe) -> dict[str, Any]:
+        last = source.reading()
+        self._slow_rate = (last.consumed - self._first.consumed) / (last.at - self._first.at)
+        services.stop("worker")
+        return self._worker.verify_injected() | {"consume_rate_until_then": round(self._slow_rate, 2)}
+
+    def recover(self) -> None:
+        super().recover()  # first, so that the new worker finds the index
+        self._worker.recover()
+
+    def verify_recovered(self) -> dict[str, Any]:
+        return super().verify_recovered() | self._worker.verify_recovered()
+
+    def signature(self, baseline: Stage, symptom: Stage) -> dict[str, bool]:
+        return {
+            "follower_query_examines_10x_rows": slow_follower_query(baseline, symptom),
+            "consumer_was_slower_while_it_ran": self._slow_rate is not None
+            and 0 < self._slow_rate < 0.8 * baseline.consume_rate,
+            "then_the_group_lost_its_member": symptom.max_members > 0 and symptom.min_members == 0,
+            "arrivals_did_not_rise": symptom.produce_rate < 1.5 * baseline.produce_rate,
+        }
+
+
+class PullRelationGap(Fault):
+    """The fans still follow, but their sets of PULL authors have lost the entries. Nothing in StreamHub
+    rebuilds them: the feed simply never asks these authors."""
+
+    type = "feed.pull_relation_gap"
+    target = "pull_follow"
+    recovery = "SADD pull_follow:<fan> <author> for the readers, from the same rule that seeded them"
+
+    def _pairs(self) -> list[tuple[int, int]]:
+        return [(fan, author) for author in seed.PULL_AUTHORS for fan in seed.readers_of(author)]
+
+    def _present(self) -> int:
+        redis = seed.app_redis()
+        return sum(bool(redis.sismember(f"pull_follow:{fan}", author)) for fan, author in self._pairs())
+
+    def inject(self, traffic: Traffic) -> None:
+        redis = seed.app_redis()
+        for fan, author in self._pairs():
+            redis.srem(f"pull_follow:{fan}", author)
+
+    def verify_injected(self) -> dict[str, Any]:
+        return self._expect(0)
+
+    def recover(self) -> None:
+        redis = seed.app_redis()
+        for fan, author in self._pairs():
+            redis.sadd(f"pull_follow:{fan}", author)
+
+    def verify_recovered(self) -> dict[str, Any]:
+        return self._expect(len(self._pairs()))
+
+    def _expect(self, wanted: int) -> dict[str, Any]:
+        if (present := self._present()) != wanted:
+            raise NotConfirmed(f"{present} relations are there, expected {wanted}")
+        return {"relations_present": present, "of": len(self._pairs())}
+
+    def signature(self, baseline: Stage, symptom: Stage) -> dict[str, bool]:
+        return {
+            "videos_reach_the_outbox": symptom.undelivered == 0,
+            "consumer_is_not_slower_than_before": symptom.min_members > 0
+            and symptom.consume_rate >= 0.8 * baseline.consume_rate,
         }
 
 
