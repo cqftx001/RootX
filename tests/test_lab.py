@@ -1,8 +1,10 @@
 """Against the running lab: python -m lab up, then pytest -m lab."""
 
 import json
+import signal
 import socket
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
@@ -17,8 +19,8 @@ from redis.cluster import RedisCluster
 from redis.exceptions import AuthenticationError, NoPermissionError
 from redis.retry import Retry
 
-from lab import seed
-from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, MYSQL_PORT, PROJECT, REDIS_PORTS
+from lab import experiment, faults, normal, probe, seed
+from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
 from rootcause.contracts.incident import Scope
@@ -193,6 +195,8 @@ def test_consumer_group_and_metrics(box: Toolbox) -> None:
 
 def test_rates_match_the_traffic(box: Toolbox) -> None:
     """Publishes one video again 30 times: the fan-out is idempotent, so the seed data stays the same."""
+    while faults.produce_rate(seconds=30):  # an experiment may just have ended
+        pass
     published = data(box.call("get_video_state", {"video_id": PUSH_VIDEO})).published_at
     for _ in range(30):
         seed.publish(seed.PUSH_VIDEO, seed.PUSH_AUTHOR, published)
@@ -294,7 +298,7 @@ def test_metric_formulas_on_known_series() -> None:
 def test_only_selects_are_explained(box: Toolbox, mysql: pymysql.cursors.Cursor) -> None:
     mysql.execute(
         "SELECT digest FROM performance_schema.events_statements_summary_by_digest"
-        " WHERE schema_name = 'streamhub' AND digest_text LIKE 'DELETE FROM `user_follow`%'"
+        " WHERE schema_name = 'streamhub' AND digest_text LIKE 'INSERT INTO `user_follow`%'"
     )
     result = box.call("mysql_explain", {"digest_id": mysql.fetchone()[0]})
     assert result.error.code is ErrorCode.QUERY_REJECTED
@@ -322,6 +326,44 @@ def test_missing_index_is_visible_in_the_plan_and_the_index_list(box: Toolbox) -
             cursor.execute("ALTER TABLE user_follow ADD INDEX idx_followers (followee_id, follower_id)")
     assert data(indexes).missing == ["idx_followers"]
     assert box.evidence[indexes.evidence_ids[0]].anomalous
+
+
+# ---- experiments ----
+
+
+def test_the_change_log_is_readable_and_nothing_more(mysql: pymysql.cursors.Cursor) -> None:
+    mysql.execute("SELECT changed_at, service, kind, summary FROM rootcause.change_log")
+    for statement in ("DELETE FROM rootcause.change_log", "UPDATE rootcause.change_log SET summary = ''"):
+        with pytest.raises(pymysql.MySQLError) as refusal:
+            mysql.execute(statement)
+        assert refusal.value.args[0] == 1142
+
+
+@pytest.mark.parametrize("number", [signal.SIGTERM, signal.SIGKILL])
+def test_a_stopped_experiment_leaves_no_fault_behind(number: signal.Signals) -> None:
+    """SIGTERM is cleaned up by the run itself, SIGKILL by the next command."""
+    command = [sys.executable, "-m", "lab", "experiment", "missing_index", "baseline=5", "hold=60"]
+    process = subprocess.Popen(command, cwd=ROOT)
+    try:
+        deadline = time.monotonic() + 60
+        while probe.missing_indexes() != ["idx_followers"]:
+            assert process.poll() is None and time.monotonic() < deadline
+            time.sleep(0.2)
+        time.sleep(1)
+        process.send_signal(number)
+        assert process.wait(30) != 0
+        if number is signal.SIGKILL:
+            assert probe.missing_indexes() == ["idx_followers"]
+            subprocess.run([sys.executable, "-m", "lab", "seed"], cwd=ROOT, check=True)
+        assert probe.missing_indexes() == []
+        assert not experiment.active_file().exists() and not experiment.quarantine_file().exists()
+    finally:
+        process.kill()
+
+
+def test_the_normal_pull_path() -> None:
+    observed = normal.pull_author()
+    assert normal.judge(observed)[0] == "control", observed
 
 
 # ---- failures are not answers ----

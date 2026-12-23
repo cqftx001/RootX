@@ -1,9 +1,12 @@
-"""python -m lab up | seed | status | env | down | destroy
+"""python -m lab up | seed | status | env | experiment | runs | down | destroy
 
 up       start the infrastructure and StreamHub, create the read-only accounts, load the seed data
 seed     reload the seed data
 status   show what is running
 env      print the read-only connection settings for the agent
+experiment <scenario> [name=value ...]
+         missing_index, worker_down, publish_surge, no_fault or pull_author; see lab/experiment.py
+runs     count all experiments by outcome
 down     stop everything, keep the data
 destroy  stop everything and delete the lab's own volumes
 """
@@ -13,11 +16,12 @@ import os
 import subprocess
 import sys
 import time
+from functools import partial
 
 import httpx
 import pymysql
 
-from lab import seed, services
+from lab import experiment, seed, services
 from lab.config import (
     AGENT_ENV,
     COMPOSE_FILE,
@@ -83,7 +87,16 @@ def build_streamhub() -> None:
         raise SystemExit(f"{STREAMHUB} is at {head}, the lab needs {INVENTORY.commit}")
     if not all(services.jar(name).exists() for name in SERVICE_PORTS):
         subprocess.run(
-            ["mvn", "-B", "-q", "-DskipTests", "-pl", "streamhub-api,streamhub-worker", "-am", "package"],
+            [
+                "mvn",
+                "-B",
+                "-q",
+                "-DskipTests",
+                "-pl",
+                "streamhub-api,streamhub-worker,streamhub-transcoder",
+                "-am",
+                "package",
+            ],
             cwd=STREAMHUB,
             env=os.environ | {"JAVA_HOME": services.java_home()},
             check=True,
@@ -101,17 +114,40 @@ def create_accounts() -> None:
 def up() -> None:
     build_streamhub()
     compose("up", "-d", "--wait")
-    services.start("api")  # first: it runs Flyway and declares the Kafka topics
-    services.start("worker")
+    for name in SERVICE_PORTS:  # the api first: it runs Flyway and declares the Kafka topics
+        services.start(name)
     create_accounts()
-    load_seed()
+    experiment.recover_leftover(guard)
+    seed.seed()
     wait_for_metrics()
     status()
 
 
-def load_seed() -> None:
+def guard() -> None:
+    """Before anything is changed: these are this checkout's volumes, behind this lab's ports."""
+    check_owner()
     check_running()
+
+
+def load_seed() -> None:
+    guard()
+    experiment.recover_leftover(guard)
     seed.seed()
+
+
+def run_experiment(scenario: str = "", *arguments: str) -> None:
+    if scenario not in experiment.SCENARIOS:
+        raise SystemExit(f"choose one of {', '.join(experiment.SCENARIOS)}")
+    try:
+        params = experiment.Params.parse(list(arguments))
+    except ValueError as error:
+        raise SystemExit(str(error)) from None
+    guard()
+    experiment.recover_leftover(guard)
+    truth = experiment.Run(scenario, params, guard).execute()
+    experiment.show(truth)
+    if truth["validity"] == "environment_failure":
+        raise SystemExit(1)
 
 
 def wait_for_metrics(timeout: float = 60) -> None:
@@ -142,11 +178,8 @@ def env() -> None:
 
 def down(*args: str) -> None:
     failures = []
-    for step in (
-        lambda: services.stop("worker"),
-        lambda: services.stop("api"),
-        lambda: compose("down", *args),
-    ):
+    stops = [partial(services.stop, name) for name in reversed(SERVICE_PORTS)]
+    for step in (*stops, partial(compose, "down", *args)):
         try:
             step()
         except (SystemExit, subprocess.CalledProcessError) as error:  # still clean up the rest
@@ -155,20 +188,28 @@ def down(*args: str) -> None:
         raise SystemExit("\n".join(failures))
 
 
+def destroy() -> None:
+    down("--volumes")
+    for file in (experiment.active_file(), experiment.quarantine_file()):  # the faulty data is gone
+        file.unlink(missing_ok=True)
+
+
 COMMANDS = {
     "up": up,
     "seed": load_seed,
     "status": status,
     "env": env,
     "down": down,
-    "destroy": lambda: down("--volumes"),
+    "destroy": destroy,
+    "experiment": run_experiment,
+    "runs": experiment.report,
 }
 
-READ_ONLY = {"status", "env"}
+READ_ONLY = {"status", "env", "runs"}
 
 
 def main(argv: list[str]) -> None:
-    if len(argv) != 1 or argv[0] not in COMMANDS:
+    if not argv or argv[0] not in COMMANDS or (len(argv) > 1 and argv[0] != "experiment"):
         raise SystemExit(__doc__)
     if argv[0] in READ_ONLY:
         return COMMANDS[argv[0]]()
@@ -179,7 +220,7 @@ def main(argv: list[str]) -> None:
         except BlockingIOError:
             raise SystemExit("another lab command is running") from None
         check_owner()
-        COMMANDS[argv[0]]()
+        COMMANDS[argv[0]](*argv[1:])
 
 
 if __name__ == "__main__":

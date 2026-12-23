@@ -68,7 +68,7 @@ def test_a_foreign_process_on_the_port_stops_the_start(state: Path, monkeypatch:
         services.start("api")
 
 
-@pytest.mark.parametrize("command", ["up", "seed", "down", "destroy"])
+@pytest.mark.parametrize("command", ["up", "seed", "experiment", "down", "destroy"])
 @pytest.mark.parametrize("owner", ["/somewhere/else", ""])
 def test_volumes_of_another_checkout_are_left_alone(
     state: Path, monkeypatch: pytest.MonkeyPatch, command: str, owner: str
@@ -84,11 +84,15 @@ def test_own_volumes_pass(monkeypatch: pytest.MonkeyPatch) -> None:
     control.check_owner()
 
 
-def test_seeding_needs_the_labs_own_containers(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(control, "docker", lambda *_: "kafka\nredis-cluster")
+def test_changes_need_the_labs_own_containers(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        control, "docker", lambda what, *_: "" if what == "volume" else "kafka\nredis-cluster"
+    )
     monkeypatch.setattr(control.seed, "seed", lambda: pytest.fail("wrote to an unknown database"))
-    with pytest.raises(SystemExit, match="not running: mysql"):
-        control.load_seed()
+    monkeypatch.setattr(control.experiment, "Run", lambda *_: pytest.fail("injected into an unknown lab"))
+    for command in (control.load_seed, lambda: control.run_experiment("worker_down")):
+        with pytest.raises(SystemExit, match="not running: mysql"):
+            command()
 
 
 def test_one_failed_step_does_not_stop_the_cleanup(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -107,7 +111,7 @@ def test_one_failed_step_does_not_stop_the_cleanup(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(control, "compose", compose)
     with pytest.raises(SystemExit, match=r"worker did not stop\n.*docker"):
         control.down("--volumes")
-    assert done == ["worker", "api", ("down", "--volumes")]
+    assert done == ["transcoder", "worker", "api", ("down", "--volumes")]
 
 
 def test_commands_do_not_overlap(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:
