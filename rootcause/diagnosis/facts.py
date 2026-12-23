@@ -206,6 +206,10 @@ consumption_fell = _compared("consume_rate", GROUP, lambda ratio: ratio < SLOWED
 consumption_held = _compared("consume_rate", GROUP, lambda ratio: ratio >= 1)
 
 
+def usual_arrivals_known(case: Casebook) -> bool:
+    return _series(case, "produce_rate", TOPIC)[0] is not None
+
+
 def backlog_grew(case: Casebook) -> Fact:
     """By five seconds of normal traffic at least."""
     lag, normal = _series(case, "group_lag", GROUP)[1], _series(case, "produce_rate", TOPIC)[0]

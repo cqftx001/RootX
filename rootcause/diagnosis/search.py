@@ -4,6 +4,7 @@ from itertools import combinations
 
 from rootcause.contracts.base import Budget
 from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
+from rootcause.diagnosis import facts as f
 from rootcause.diagnosis import report
 from rootcause.diagnosis.casebook import Casebook
 from rootcause.diagnosis.checks import Check, available
@@ -40,7 +41,12 @@ def search(case: Casebook, limit: Budget, reason: EscalationReason) -> RootCause
         undecided = [kind for kind, verdict in verdicts.items() if verdict.status == "open"]
         # A confirmed one with facts missing is worth more checks, too.
         unsure = [kind for kind, v in verdicts.items() if v.status == "confirmed" and v.confidence != "high"]
-        options = [c for c in available(case, done) if ABOUT.get(c.name, set()) & {*undecided, *unsure}]
+        options = [
+            check
+            for check in available(case, done)
+            if ABOUT.get(check.name, set()) & {*undecided, *unsure}
+            and (check.name != "backlog" or f.usual_arrivals_known(case))  # it is measured against them
+        ]
         if not options or not (undecided or unsure):
             confirmed = [kind for kind, verdict in verdicts.items() if verdict.status == "confirmed"]
             return report.conclude(case, limit, confirmed, reason=reason)

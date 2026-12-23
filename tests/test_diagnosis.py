@@ -313,6 +313,12 @@ def test_a_lost_pull_relation_is_found_after_the_rules(make: Make) -> None:
     assert [r.kind for r in result.report.escalation_reasons] == ["no_rule"]
 
 
+def test_the_backlog_is_not_measured_before_the_arrivals(make: Make) -> None:
+    sample = make(TWO, budget=TIGHT, partial=True)
+    result = run(lambda incident, box: diagnose(incident, box, search), sample)
+    assert "group_lag" not in {call.args.get("metric") for call in result.calls}
+
+
 # ---- planner ----
 
 
@@ -367,6 +373,7 @@ def test_the_order_of_the_checks_does_not_matter(make: Make, last: bool) -> None
 def test_a_cause_the_model_does_not_name_is_not_added(make: Make) -> None:
     report = solve(make("missing_index", with_peak()), plan_with(Script(DATABASE, step(done=True))))
     assert report.verdict == "unknown"
+    assert "mysql.missing_index" in report.candidates  # but it does not vanish either
 
 
 @pytest.mark.parametrize(

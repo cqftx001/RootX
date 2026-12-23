@@ -184,7 +184,10 @@ def _consumes_less_or_nothing(f: Facts) -> bool:
 
 
 def _mode_is_pull(f: Facts) -> bool:
-    return any(d.stored_mode == "PULL" for d in f.about_complaint("get_fanout_mode"))
+    return any(
+        d.stored_mode == "PULL" and d.cached_mode in (None, "PULL")  # the worker acts on the cached one
+        for d in f.about_complaint("get_fanout_mode")
+    )
 
 
 def _shows(tool: str, field: str, value: bool = True) -> Check:

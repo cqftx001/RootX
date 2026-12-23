@@ -388,7 +388,7 @@ class Run:
         try:
             self.started_at = iso(now())
             fault.inject(traffic)
-            if self.scenario == "missing_index" and params.log_change:
+            if self.scenario in ("missing_index", "index_then_worker") and params.log_change:
                 self._log_change(now(), "mysql", "schema", "user_follow 表结构变更")
             self.injected = fault.verify_injected()
             symptom = self._hold(probe_source, traffic, recorder)
@@ -523,8 +523,9 @@ class Run:
     def _add_second(self, source: Probe, elapsed: float) -> None:
         if self.scenario == "index_then_worker" and not self.added and elapsed >= self.params.second_at:
             self.guard()
-            at = iso(now())
-            self.added = {"at": at} | (self._fault.add(source) or {})
+            self.added = {"at": iso(now())}  # known even if what follows is interrupted
+            seen = self._fault.add(source) or {}
+            self.added |= seen | {"confirmed_at": iso(now())}
 
     def _wait(self, traffic: Traffic) -> None:
         time.sleep(1)

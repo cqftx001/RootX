@@ -1,6 +1,7 @@
 """The planner's model: Qwen on Alibaba Cloud Model Studio, through its OpenAI-compatible interface."""
 
 import os
+import re
 from typing import Any
 
 import httpx
@@ -36,16 +37,21 @@ class Qwen:
             response = self._http.post(URL, json=body, timeout=timeout)
             response.raise_for_status()
             answer = response.json()
-            return Completion(answer["choices"][0]["message"]["content"], answer["usage"]["total_tokens"])
+            text, tokens = answer["choices"][0]["message"]["content"], answer["usage"]["total_tokens"]
+        # Without the original error: it carries the request, and with it the key.
         except httpx.HTTPStatusError as error:
-            raise ModelFailure(f"HTTP {error.response.status_code} {_code(error.response)}") from error
+            raise ModelFailure(f"HTTP {error.response.status_code} {_code(error.response)}") from None
         except (httpx.HTTPError, ValueError, KeyError, IndexError, TypeError) as error:
-            raise ModelFailure(type(error).__name__) from error
+            raise ModelFailure(type(error).__name__) from None
+        if not isinstance(text, str) or not text.strip() or type(tokens) is not int or tokens <= 0:
+            raise ModelFailure("an answer without text or usage")
+        return Completion(text, tokens)
 
 
 def _code(response: httpx.Response) -> str:
     """Such as insufficient_quota, which no second try would help against."""
     try:
-        return str(response.json()["error"]["code"])
+        code = response.json()["error"]["code"]
     except (ValueError, KeyError, TypeError):
         return ""
+    return code if isinstance(code, str) and re.fullmatch(r"[A-Za-z_.]{1,60}", code) else ""

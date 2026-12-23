@@ -72,6 +72,20 @@ def test_only_a_tight_budget_excuses_an_open_cause(make: Make) -> None:
         assert not judge(sample, reference._with(none, candidates=[first.type, *rest])).correct
 
 
+def test_a_cause_is_open_confirmed_or_ruled_out(make: Make) -> None:
+    sample = make(TWO, partial=True)
+    good = solved(sample)
+    both = reference._with(good, candidates=["kafka.consumer_down"])
+    assert "contradiction:kafka.consumer_down" in judge(sample, both).failures
+
+
+def test_two_modes_at_once_prove_no_lost_relation(make: Make) -> None:
+    readings = [r for r in scene("pull_relation_gap") if r.tool != "get_fanout_mode"]
+    split = author_mode("PULL") | {"cached_mode": "PUSH"}
+    sample = make("pull_relation_gap", [*readings, reading("get_fanout_mode", {"author_id": "2"}, 60, split)])
+    assert "insufficient_evidence:feed.pull_relation_gap" in judge(sample, solved(sample)).failures
+
+
 def test_an_open_cause_has_to_be_named(make: Make) -> None:
     sample = make("missing_index", hidden=("mysql",), undecidable=True)
     good = solved(sample)

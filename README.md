@@ -4,13 +4,13 @@
 
 输入一个业务问题，例如「我关注的作者发了视频，我刷新后看不到」，系统查询业务状态、指标、日志、数据库和消息队列，给出四种结论之一：**故障**、**正常**、**仍在观察窗口内**、**证据不足**。每条结论都能追溯到一次具体查询。系统只给处置建议，不执行任何修改。
 
-> **状态：开发中。** 已经能在录制的事故上诊断关注流的 4 类故障：缺少索引、worker 宕机、发布突增、拉取关系缺失，也能分辨其中两个同时发生。在 18 个规则解决不了的样本上，不用模型的程序搜索和通义模型都全部答对，模型没有带来收益，所以诊断由规则和程序搜索完成。这些是 30 份开发用录制上的成绩，不能当作准确率，见 [T1.0 续](docs/execution/T1.0b.md)。
+> **状态：开发中。** 已经能在录制的事故上诊断关注流的 4 类故障：缺少索引、worker 宕机、发布突增、拉取关系缺失，也能分辨其中两个同时发生。在 18 个规则解决不了的样本上，每个样本回放 3 次、多数答对才算解出，不用模型的程序搜索和通义模型都解出 18 个；按次数算分别是 54/54 和 53/54。模型没有带来收益，所以诊断由规则和程序搜索完成。这些是 30 份开发用录制上的成绩，不能当作准确率，见 [T1.0 续](docs/execution/T1.0b.md)。
 
 ## 核心思路
 
 - **规则优先。** 已知的单一故障和正常情况由业务规则直接判定，不调用模型。
-- **规则判定不了才升级给模型。** 只有 6 类：多组件同时异常、数据源不可用、无关变更干扰、初始假设被推翻、查询预算不足、没有匹配的规则。
-- **模型决定怎么查，程序守住边界。** 计划要通过校验才能执行，权限、预算和证据引用都由程序检查。
+- **规则判定不了才升级。** 设计了 6 类原因，已实现 5 类：多组件同时异常、数据源不可用、初始假设被推翻、查询预算不足、没有匹配的规则；无关变更干扰还没有做。
+- **升级后由程序搜索决定怎么查。** 每次选最能区分剩余原因的检查。模型规划作为对照保留，它提出的检查和根因同样要通过程序校验。
 - **用注入的故障做评测。** 在隔离环境注入故障并录制，所有策略在同一份回放上比较。Agent 代码接触不到标准答案。
 
 设计细节见 [docs/design.md](docs/design.md)。
@@ -72,4 +72,4 @@ uv run python scripts/verify_streamhub.py ../StreamHub
 
 ## English summary
 
-A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; six kinds of hard cases are escalated to a model whose plans are validated by code. Work in progress: the project foundation, data contracts, read-only queries for the following feed, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, and a comparison with a model planner (Qwen) are done. On 18 escalated development recordings the search and the model solved the same incidents, so the model does not choose the checks.
+A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; cases the rules cannot settle go to a model-free search over read-only checks. Work in progress: the project foundation, data contracts, read-only queries for the following feed, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, and a comparison with a model planner (Qwen) are done. On 18 escalated development recordings the search and the model both solved all 18 by majority of three replays (54/54 and 53/54 single runs), so the model does not choose the checks.

@@ -324,8 +324,18 @@ MISTAKES: dict[str, tuple[Callable[[Sample, Submission], Submission], str]] = {
 }
 
 
+def _open_and_ruled_out(sample: Sample, good: Submission) -> Submission:
+    kinds = [kind for kind, _ in sorted(sample.truth.possible)]
+    ids = good.report.finding_evidence_ids
+    both = [{"hyp_id": k, "type": k, "target": None, "reason": "wrong", "evidence_ids": ids} for k in kinds]
+    return _with(good, ruled_out=[r.model_dump() for r in good.report.ruled_out] + both)
+
+
 MISTAKES_OF_TWO = {"only one of two causes": (_one_of_two, "missed_cause")}
-MISTAKES_WITHOUT_A_SOURCE = {"a guess": (_guesses, "wrong_verdict")}
+MISTAKES_WITHOUT_A_SOURCE = {
+    "a guess": (_guesses, "wrong_verdict"),
+    "open and ruled out at once": (_open_and_ruled_out, "contradiction"),
+}
 
 
 def mistakes(sample: Sample) -> dict[str, tuple[Callable[[Sample, Submission], Submission], str]]:

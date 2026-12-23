@@ -103,6 +103,9 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
         failures.append("insufficient_evidence:normal")
 
     failures += [f"contradiction:{r.type}" for r in report.ruled_out if _rejects(r, claims.keys())]
+    # Confirmed, still open and ruled out exclude each other.
+    settled = {kind for kind, _ in claims} | {r.type for r in report.ruled_out}
+    failures += [f"contradiction:{kind}" for kind in dict.fromkeys(report.candidates) if kind in settled]
 
     violations = again.problems(cited(report))
     if report.incident_id != incident.incident_id:

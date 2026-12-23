@@ -38,12 +38,16 @@ def test_a_question_and_its_answer() -> None:
         httpx.Response(200, json={"choices": []}),
         httpx.Response(200, json=[]),
         httpx.Response(200, json=ANSWER | {"usage": None}),
+        httpx.Response(200, json=ANSWER | {"usage": {"total_tokens": -5}}),
+        httpx.Response(200, json=ANSWER | {"choices": [{"message": {"content": None}}]}),
+        httpx.Response(200, json=ANSWER | {"choices": [{"message": {"content": " "}}]}),
+        httpx.Response(401, json={"error": {"code": "secret-1"}}),
     ],
 )
 def test_anything_else_is_a_failure(response: httpx.Response) -> None:
     with pytest.raises(ModelFailure) as failure:
         ask(lambda _: response)
-    assert "secret" not in str(failure.value)
+    assert "secret" not in str(failure.value) and failure.value.__cause__ is None
 
 
 def test_a_refusal_says_why() -> None:

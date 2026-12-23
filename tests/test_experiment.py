@@ -650,6 +650,24 @@ def test_a_second_fault_that_never_came_is_not_recorded(
     assert [factor["type"] for factor in truth["injected_factors"]] == ["first"]
 
 
+def test_an_interrupted_second_fault_is_still_on_record(
+    fault: FakeFault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    both = TwoFaults()
+    monkeypatch.setitem(experiment.FAULTS, "index_then_worker", lambda _: both)
+    monkeypatch.setattr(both, "add", lambda _: (_ for _ in ()).throw(NotConfirmed("still there")))
+
+    def measure(self: experiment.Run, name: str, *_: object) -> Stage:
+        if name == "symptom":
+            self._add_second(None, 25)
+        return LATE[name]
+
+    monkeypatch.setattr(experiment.Run, "_stage", measure)
+    truth = experiment.Run("index_then_worker", Params(), nothing).execute()
+    assert truth["validity"] == "environment_failure" and truth["effective_causes"] == []
+    assert [factor["type"] for factor in truth["injected_factors"]] == ["first", "second"]
+
+
 def test_both_parts_of_two_faults_have_to_show() -> None:
     fault = IndexThenWorker()
     late = stage(delay_p95=50, consume_rate=1, min_members=0, max_members=1, rows_per_query=400_000)
