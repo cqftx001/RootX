@@ -68,13 +68,16 @@ class LiveBackend:
 
     def __init__(self, settings: ReadOnlySettings) -> None:
         self._settings = settings
+        # Kept open: under load the machine can run out of ports, and then only the agent would go blind.
+        limits = httpx.Limits(max_keepalive_connections=8, keepalive_expiry=60)
+        self._http = httpx.Client(limits=limits)
 
     def now(self) -> datetime:
         return datetime.now(UTC)
 
     def run(self, tool: str, args: Any, timeout: float) -> Observation:
         observed_at = datetime.now(UTC)
-        call = _Call(self._settings, min(timeout, self._settings.timeout_seconds))
+        call = _Call(self._settings, self._http, min(timeout, self._settings.timeout_seconds))
         try:
             data = call.answer(tool, args)
             call.left()  # an answer after the deadline does not count
@@ -107,8 +110,9 @@ class LiveBackend:
 class _Call:
     """One tool call. All its requests share one deadline, and no client retries on its own."""
 
-    def __init__(self, settings: ReadOnlySettings, timeout: float) -> None:
+    def __init__(self, settings: ReadOnlySettings, http: httpx.Client, timeout: float) -> None:
         self._settings = settings
+        self._http = http
         self._deadline = time.monotonic() + timeout
 
     def answer(self, tool: str, args: Any) -> Any:
@@ -354,7 +358,7 @@ class _Call:
         }
         url = f"{self._settings.prometheus_url}/api/v1/query_range"
         body = bytearray()
-        with httpx.stream("GET", url, params=params, timeout=self.left()) as response:
+        with self._http.stream("GET", url, params=params, timeout=self.left()) as response:
             response.raise_for_status()
             for chunk in response.iter_bytes():  # httpx limits the wait for each chunk, not the whole answer
                 body += chunk
