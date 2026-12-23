@@ -42,6 +42,7 @@ def conclude(
     *,
     reason: EscalationReason | None = None,
     tokens: int = 0,
+    notes: Iterable[str] = (),
 ) -> RootCauseReport:
     """A fault if one of the proposed causes is confirmed, otherwise what is still open."""
     known = hypotheses(case)
@@ -93,7 +94,9 @@ def conclude(
         }
         for kind in confirmed
     ]
-    ids = dict.fromkeys(i for kind in confirmed for i in verdicts[kind].evidence_ids)
+    ids = dict.fromkeys(i for kind in confirmed for i in verdicts[kind].evidence_ids) | dict.fromkeys(
+        lost(case)
+    )
     return RootCauseReport.model_validate(
         common
         | {
@@ -102,7 +105,7 @@ def conclude(
             "finding_evidence_ids": list(ids),
             "root_causes": claims,
             "candidates": still,
-            "unknowns": gaps + facts,
+            "unknowns": [*gaps, *facts, *notes],
         }
     )
 
@@ -121,9 +124,16 @@ def stuck(case: Casebook, note: str, candidates: Iterable[str] = ()) -> Escalati
     return EscalationReason(kind="no_rule", candidates=list(candidates), note=note)
 
 
+def lost(case: Casebook) -> list[str]:
+    """Evidence of the sources that did not answer."""
+    return [i for reading in case.down.values() for i in reading.evidence_ids]
+
+
 def _common(case: Casebook, limit: Budget, reason: EscalationReason | None, tokens: int) -> dict[str, Any]:
     left = case.tools.budget.left()
     path, impact = PATHS[case.incident.symptom]
+    if case.incident.symptom == "like_gap" and case.incident.subject.viewer_id is None:
+        impact = "这个作品的点赞数据可能不一致"
     return {
         "incident_id": case.incident.incident_id,
         "route": "model" if reason else "rules",  # "model" stands for everything beyond the rules

@@ -14,7 +14,6 @@ from rootcause.tools import models as m
 GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
 LIKE_GROUP = "streamhub-like-write-behind"
 LATE = timedelta(seconds=10)  # for a like, as the lab has it
-LATE_SAMPLES = LATE // timedelta(seconds=m.METRIC_GRID) + 1
 FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
 
 
@@ -63,6 +62,26 @@ class Facts:
 
     def during(self, metric: str, target: str) -> list[float]:
         return self.values(metric, target, self._incident.window)
+
+    def lately(self, metric: str, target: str) -> list[float]:
+        """The samples of the last ten seconds of the window. Nothing, unless every one of them is there."""
+        samples = {
+            sample.at: sample.value
+            for f in self._facts
+            if f.tool == "prom_query_range" and (f.args.metric, f.args.target) == (metric, target)
+            for sample in f.data.samples
+        }
+        window, step = self._incident.window, timedelta(seconds=m.METRIC_GRID)
+        end = max((at for at in samples if at <= window.end), default=window.start)
+        wanted = [end - step * i for i in range(LATE // step + 1)]
+        there = window.end - end < step and all(at in samples and at >= window.start for at in wanted)
+        return [samples[at] for at in wanted] if there else []
+
+    @property
+    def looked_lately(self) -> bool:
+        """At the like, seen from the latest moment that is in evidence."""
+        seen = [at for _, at in self.complaint_seen("get_like_consistency")]
+        return bool(seen) and max(f.observed_at for f in self._facts) - max(seen) < LATE
 
     def last(self, metric: str, target: str) -> float | None:
         """The value at the end of the window. None if that very sample is missing."""
@@ -304,7 +323,7 @@ def _like(**wanted: bool) -> Check:
 def _likes_agree(f: Facts) -> bool:
     """The like of the user is stored, and so is every other one that can be compared."""
     return any(
-        d.viewer_cached is True
+        d.viewer_cached is not False  # None: their shard is not loaded, and the list is read from MySQL
         and d.viewer_stored is True
         and d.cached == d.stored_in_loaded
         and d.stored == d.counter
@@ -327,21 +346,14 @@ def _waits_to_be_sent(late: bool) -> Check:
     return check
 
 
-def _lasts(metric: str, target: str, at_zero: bool) -> Check:
-    """All samples of the last ten seconds are zero, or none is."""
+def _lasts(metric: str, target: str, at_zero: bool, lasts: bool = True) -> Check:
+    """Whether all samples of the last ten seconds are zero, or above. Missing ones show neither."""
 
     def check(f: Facts) -> bool:
-        last = f.during(metric, target)[-LATE_SAMPLES:]
-        there = len(last) == LATE_SAMPLES and f.last(metric, target) is not None
-        return there and all((value == 0) is at_zero for value in last)
+        found = f.lately(metric, target)
+        return bool(found) and all((value == 0) is at_zero for value in found) is lasts
 
     return check
-
-
-def _passes(metric: str, target: str, at_zero: bool) -> Check:
-    """There are samples, and it did not last."""
-    lasts = _lasts(metric, target, at_zero)
-    return lambda f: f.last(metric, target) is not None and not lasts(f)
 
 
 def _likes_pile_up(f: Facts) -> bool:
@@ -354,14 +366,24 @@ def _writer_keeps_up(f: Facts) -> bool:
     return any(d.members and not sum(p.lag for p in d.partitions) for d in groups)
 
 
-_WAITS = {"get_like_consistency": _like(viewer_cached=True, viewer_stored=False)}
+_waits = _like(viewer_cached=True, viewer_stored=False)
+_WAITS = {"get_like_consistency": _waits}
+
+
+def _still_waits(f: Facts) -> bool:
+    return _waits(f) and f.looked_lately
+
+
 LIKE_RULES: dict[str, Rules] = {
     "kafka.consumer_down": Rules(
         accepted=tuple(
             _WAITS | shown | {"prom_query_range:service_up": _lasts("service_up", WORKER, at_zero=True)}
             for shown in (
                 {"kafka_group_describe": _likes_pile_up},
-                {"prom_query_range:group_members": _lasts("group_members", LIKE_GROUP, at_zero=True)},
+                {
+                    "prom_query_range:group_members": _lasts("group_members", LIKE_GROUP, at_zero=True),
+                    "prom_query_range:group_lag": lambda f: (f.last("group_lag", LIKE_GROUP) or 0) > 0,
+                },
             )
         ),
         excludes=({"get_compensation_status": _none_waits_to_be_sent},),
@@ -393,13 +415,26 @@ PATHS = {
             ),
             # Waiting is only harmless once somebody has looked for what would make it last.
             "observing": Rules(
-                accepted=(
-                    _WAITS
-                    | {
+                accepted=tuple(
+                    {
+                        "get_like_consistency": _still_waits,
                         "get_compensation_status": _waits_to_be_sent(late=False),
-                        "prom_query_range:service_up": _passes("service_up", WORKER, at_zero=True),
-                        "prom_query_range:group_lag": _passes("group_lag", LIKE_GROUP, at_zero=False),
-                    },
+                        "prom_query_range:service_up": _lasts("service_up", WORKER, True, lasts=False),
+                        "prom_query_range:group_lag": _lasts("group_lag", LIKE_GROUP, False, lasts=False),
+                    }
+                    | group
+                    for group in (
+                        {
+                            "kafka_group_describe": lambda f: bool(
+                                f.of("kafka_group_describe", group=LIKE_GROUP)
+                            )
+                        },
+                        {
+                            "prom_query_range:group_members": lambda f: bool(
+                                f.lately("group_members", LIKE_GROUP)
+                            )
+                        },
+                    )
                 )
             ),
         },

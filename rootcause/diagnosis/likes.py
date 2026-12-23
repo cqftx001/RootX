@@ -148,21 +148,24 @@ def worker_stays_down(case: Casebook) -> Fact:
     return Fact(not any(up), _ids(series)) if series else UNKNOWN
 
 
-def worker_stays_up(case: Casebook) -> Fact:
-    series, up = _lately(case, "service_up", WORKER)
-    return Fact(all(up), _ids(series)) if series else UNKNOWN
-
-
 def backlog_stays(case: Casebook) -> Fact:
     """Likes pass through the queue in milliseconds. If it never empties, something holds them up."""
     series, lag = _lately(case, "group_lag", GROUP)
     return Fact(all(lag), _ids(series)) if series else UNKNOWN
 
 
+def kafka_answers(case: Casebook) -> Fact:
+    """The metrics can stand in for it, but they are up to a few seconds old."""
+    group = _group(case)
+    return Fact(True, _ids(group)) if group else UNKNOWN
+
+
 def queue_moves(case: Casebook) -> Fact:
     """Otherwise the like may just as well be stuck in the queue."""
-    stays = backlog_stays(case)
-    return Fact(True, stays.evidence_ids) if stays.holds is False else UNKNOWN
+    gone, stays = writer_gone(case), backlog_stays(case)
+    if gone.holds is False and stays.holds is False:
+        return Fact(True, (*gone.evidence_ids, *stays.evidence_ids))
+    return UNKNOWN
 
 
 def none_waits_too(case: Casebook) -> Fact:

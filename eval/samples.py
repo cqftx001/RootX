@@ -3,7 +3,7 @@
 import hashlib
 import json
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Any
 
 from eval.cases import CASES, Case
@@ -12,7 +12,7 @@ from lab.experiment import Params, truth_dir
 from lab.recorder import SERIES_TOOL, snapshot_dir
 from rootcause.contracts.base import TimeWindow
 from rootcause.tools import snapshot
-from rootcause.tools.models import RangeArgs
+from rootcause.tools.models import METRIC_GRID, Series
 from rootcause.tools.snapshot import Snapshot
 
 JUDGED = ("fault", "normal")  # the verdicts the oracle has rules for
@@ -49,7 +49,10 @@ def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
     usable = [
         truth
         for truth in runs
-        if (truth["recording"] or {}).get("usable") and truth["expected_verdict_at_cutoff"] in JUDGED
+        if (truth["recording"] or {}).get("usable")
+        and truth["expected_verdict_at_cutoff"] in JUDGED
+        # Older recordings of it name an early moment at which the like was already stored.
+        and (case.scenario != "like_window" or "stored_by" in truth["recording"]["first_look"])
     ]
     if not usable:
         return f"{len(runs)} runs, none usable: {', '.join(t['reason'] for t in runs)}" if runs else "not run"
@@ -79,11 +82,16 @@ def earlier(recorded: Snapshot, as_of: datetime) -> Snapshot:
     if as_of > recorded.manifest.as_of:
         raise ValueError("the recording ends before this moment")
     readings = tuple(r for r in recorded.readings if max(r.observed_at, r.available_at) <= as_of)
-    asked = [RangeArgs.model_validate(r.args) for r in readings if r.tool == SERIES_TOOL and r.error is None]
-    needed = ("service_up", WORKER), ("group_lag", LIKE_GROUP), ("group_members", LIKE_GROUP)
-    ends = [[a.window.end for a in asked if (a.metric, a.target) == series] for series in needed]
-    end = min((max(found) for found in ends if found), default=None)
-    if end is None or not all(ends) or end - recorded.incident.window.start < LATE:
+    answers = [Series.model_validate(r.data) for r in readings if r.tool == SERIES_TOOL and r.error is None]
+    there = [
+        {s.at for a in answers if (a.metric, a.target) == series for s in a.samples}
+        for series in (("service_up", WORKER), ("group_lag", LIKE_GROUP), ("group_members", LIKE_GROUP))
+    ]
+    end = max(set.intersection(*there), default=recorded.incident.window.start)
+    lately = [end - timedelta(seconds=s) for s in range(0, int(LATE.total_seconds()) + 1, METRIC_GRID)]
+    if min(lately) < recorded.incident.window.start or not all(
+        at in found for found in there for at in lately
+    ):
         raise TooEarly("the metrics of the incident were not recorded by then")
     window = TimeWindow(start=recorded.incident.window.start, end=end)
     # It must not look different from any other: only the harmless waits are asked about early.

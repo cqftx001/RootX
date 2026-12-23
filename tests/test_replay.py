@@ -527,13 +527,15 @@ def like(observed: float, stored: bool | None) -> SnapshotReading:
 def test_the_first_look_knows_the_like_from_redis_only(record: Record, next_try: bool | None) -> None:
     others = [
         reading("get_video_state", {"video_id": "3"}, 20, {"exists": True}),
-        reading("get_compensation_status", {"video_id": "3"}, 20, {"pending": 0}),
+        reading("get_compensation_status", {"video_id": "3"}, 20.2, {"pending": 0}),
         reading("kafka_group_describe", {"group": rec.LIKE_GROUP}, 20, group(0)),
         reading("change_log", {"minutes": 120}, 20, {"changes": []}),
     ]
     snapshot = record(*others, like(20, False), like(25, next_try), like(30, True))
-    first = first_look(snapshot)
-    assert first and at(24) < first < at(25)
+    first = first_look(snapshot, at(21).timestamp())
+    assert first == at(20.2)  # as soon as everything is in
+    # Stored before that, or too shortly after it to be sure: the wait was over.
+    assert first_look(snapshot, at(20.6).timestamp()) is None
     early, late = (ReplayBackend(snapshot, as_of=moment) for moment in (first, at(30)))
     question = ("get_like_consistency", {"video_id": "3", "viewer_id": "1"})
     assert not ask(early, *question).data.viewer_stored and ask(late, *question).data.viewer_stored
@@ -544,7 +546,8 @@ def test_no_first_look_without_a_waiting_like_and_everything_else(
     record: Record, likes: tuple[bool | None, ...]
 ) -> None:
     """In the last case only the other answers are missing."""
-    assert first_look(record(*(like(20 + 5 * i, stored) for i, stored in enumerate(likes)))) is None
+    snapshot = record(*(like(20 + 5 * i, stored) for i, stored in enumerate(likes)))
+    assert first_look(snapshot, at(60).timestamp()) is None
 
 
 def test_a_broken_recorder_does_not_end_as_a_recording() -> None:

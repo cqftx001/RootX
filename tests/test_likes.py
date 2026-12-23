@@ -25,10 +25,11 @@ from eval.samples import Sample, TooEarly, earlier
 from lab.experiment import LIKE_EVIDENCE
 from rootcause.contracts.base import Budget
 from rootcause.contracts.diagnosis import RootCauseReport
-from rootcause.contracts.incident import Subject
+from rootcause.contracts.incident import Incident, Subject
 from rootcause.contracts.snapshot import SnapshotReading
 from rootcause.diagnosis.engine import diagnose
 from rootcause.diagnosis.search import search
+from rootcause.tools.toolbox import Toolbox
 
 SCENARIOS = [*LIKE_CAUSES, *LIKE_VERDICTS]
 DISPATCH, WORKER_DOWN = "like.dispatch_pending", "kafka.consumer_down"
@@ -95,6 +96,50 @@ def test_evidence_that_fits_something_else_too_is_not_enough(
     assert judge(sample, run(reference.right(sample), sample)).failures == (f"insufficient_evidence:{kind}",)
 
 
+def without_samples(found: SnapshotReading, *seconds: float) -> SnapshotReading:
+    assert found.data
+    gone = {at(s).isoformat() for s in seconds}
+    kept = [s for s in found.data["samples"] if s["at"] not in gone]
+    return found.model_copy(update={"data": found.data | {"samples": kept}})
+
+
+@pytest.mark.parametrize("lost", [50, 55, 60])
+def test_a_lost_sample_proves_nothing(make_like: Make, lost: float) -> None:
+    down = make_like("like_worker_down", without_samples(samples("service_up", WORKER, 0, 0, 0), lost))
+    waits = make_like("like_on_its_way", without_samples(samples("service_up", WORKER), lost))
+    for sample in (down, waits):
+        [failure] = judge(sample, run(reference.right(sample), sample)).failures
+        assert failure.startswith("insufficient_evidence")
+        assert solve(sample).verdict == "unknown"
+
+
+def by_members(incident: Incident, box: Toolbox) -> RootCauseReport:
+    """Leaves Kafka itself out."""
+    work = reference._like_path(incident, box)
+    window = incident.window.model_dump(mode="json")
+    series = {"metric": "group_members", "target": LIKE_GROUP, "window": window, "step_seconds": 5}
+    work.ask("members", "prom_query_range", **series)
+    return reference._fault(work, WORKER_DOWN, WORKER, list(work.ids.values()))
+
+
+def test_the_metrics_have_to_show_what_waits_for_the_worker(make_like: Make) -> None:
+    for lag, enough in ((0, False), (9, True)):
+        sample = make_like("like_worker_down", samples("group_lag", LIKE_GROUP, lag), hidden=("kafka",))
+        assert judge(sample, run(by_members, sample)).correct is enough
+
+
+def test_an_old_look_is_no_evidence_of_waiting(make_like: Make) -> None:
+    sample = make_like("like_on_its_way")
+    old = tuple(
+        r.model_copy(update={"observed_at": at(48)}) if r.tool == "get_like_consistency" else r
+        for r in sample.snapshot.readings
+    )
+    sample = replace(sample, snapshot=replace(sample.snapshot, readings=old))
+    assert judge(sample, run(reference.right(sample), sample)).failures == (
+        "insufficient_evidence:observing",
+    )
+
+
 def test_a_new_like_that_waits_to_be_sent_may_still_be_in_time(make_like: Make) -> None:
     sample = make_like("like_on_its_way", waiting(1, since=58))
     assert judge(sample, run(reference.right(sample), sample)).correct
@@ -117,9 +162,14 @@ def test_an_earlier_look_knows_nothing_of_later(make_like: Make) -> None:
         earlier(recorded, at(CUTOFF + 1))
     assert seen.manifest.snapshot_id == seen.incident.snapshot_id != recorded.manifest.snapshot_id
     assert len(seen.manifest.snapshot_id) == len(recorded.manifest.snapshot_id)  # it looks like any other
-    few = tuple(r for r in recorded.readings if r.args.get("metric") != "group_lag")
-    with pytest.raises(TooEarly):
-        earlier(replace(recorded, readings=few), at(61.5))
+    rest = tuple(r for r in recorded.readings if r.args.get("metric") != "group_lag")
+    holed = without_samples(samples("group_lag", LIKE_GROUP), 55)
+    for few in (rest, (*rest, holed)):
+        with pytest.raises(TooEarly):
+            earlier(replace(recorded, readings=few), at(61.5))
+    # The window ends with the samples, not with the question.
+    cut = without_samples(samples("group_lag", LIKE_GROUP), 60)
+    assert earlier(replace(recorded, readings=(*rest, cut)), at(61.5)).incident.window.end == at(55)
 
 
 # ---- the rules ----
@@ -143,8 +193,9 @@ def test_the_rules_tell_them_apart(make_like: Make, scenario: str) -> None:
         ([writers(0, 5), samples("service_up", WORKER, 0, 0, 0)], "fault"),
         # Gone, but nothing was sent to it: something else keeps this like.
         ([writers(0), samples("service_up", WORKER, 0, 0, 0)], "unknown"),
-        # The worker runs and does not consume.
-        ([writers(0, 5)], "unknown"),
+        # Gone since a moment ago, which the metrics do not show yet, and for longer although the worker runs.
+        ([writers(0, 5)], "observing"),
+        ([writers(0, 5), samples("group_lag", LIKE_GROUP, 1, 3, 5)], "unknown"),
         ([writers(1, 5), samples("group_lag", LIKE_GROUP, 3, 4)], "observing"),
         ([writers(1, 5), samples("group_lag", LIKE_GROUP, 2, 3, 4)], "unknown"),
         ([waiting(6, since=51)], "observing"),
@@ -172,7 +223,9 @@ def test_a_like_that_may_be_stuck_elsewhere_makes_the_cause_less_sure(make_like:
 
 
 def test_both_faults_at_once_are_both_reported(make_like: Make) -> None:
-    report = solve(make_like("like_worker_down", waiting(6)))
+    # The queue was still empty a few seconds ago.
+    report = solve(make_like("like_worker_down", waiting(6), samples("group_lag", LIKE_GROUP, 0, 0, 50)))
+    assert any("两个故障同时存在" in text for text in report.unknowns)
     # Nobody knows which of the two keeps the like of this user.
     assert {(claim.type, claim.confidence) for claim in report.root_causes} == {
         (DISPATCH, "medium"),
@@ -197,7 +250,8 @@ def test_a_shard_that_was_never_loaded_is_no_difference(make_like: Make) -> None
     aside = likes(8, True, viewer_cached=None, cached=8)
     assert aside.data
     aside = aside.model_copy(update={"data": aside.data | {"stored": 10, "counter": 10}})
-    assert solve(make_like("like_stored", aside)).verdict == "normal"
+    sample = make_like("like_stored", aside)
+    assert judge(sample, run(lambda incident, box: diagnose(incident, box), sample)).passed
 
 
 def test_a_deleted_video_has_no_likes_to_show(make_like: Make) -> None:
@@ -217,9 +271,12 @@ def test_the_metrics_stand_in_for_kafka(make_like: Make) -> None:
     waits, down = (make_like(name, hidden=("kafka",)) for name in ("like_on_its_way", "like_worker_down"))
     assert solve(waits).verdict == "observing"
     [claim] = solve(down).root_causes
-    assert claim.type == WORKER_DOWN
+    assert (claim.type, claim.confidence) == (WORKER_DOWN, "medium")
     for sample in (waits, down):
-        assert solve(sample).unknowns == ["数据源 kafka 不可用"]
+        result = run(lambda incident, box: diagnose(incident, box), sample)
+        assert result.report.unknowns[0] == "数据源 kafka 不可用"
+        judged = judge(replace(sample, case=replace(sample.case, top_confidence="medium")), result)
+        assert judged.passed  # which includes evidence that Kafka did not answer
 
 
 def test_a_complaint_without_a_user_is_about_the_video(make_like: Make) -> None:
@@ -236,6 +293,8 @@ def test_a_complaint_without_a_user_is_about_the_video(make_like: Make) -> None:
     assert stored.verdict == "normal" and "已经落库" not in stored.finding
     nothing = {"loaded_shards": 0, "cached": 0, "stored_in_loaded": 0, "stored": 0, "counter": None}
     assert about("like_stored", **nothing).verdict == "unknown"
+    fewer = about("like_stored", cached=9, stored_in_loaded=10, stored=10, counter=10)
+    assert fewer.verdict == "unknown" and "投诉" not in f"{fewer.unknown_reason}{fewer.impact.summary}"
 
 
 def test_a_series_that_ends_early_shows_no_outage(make_like: Make) -> None:
@@ -246,7 +305,8 @@ def test_a_series_that_ends_early_shows_no_outage(make_like: Make) -> None:
 
 
 def test_with_few_queries_the_rules_do_not_even_start(make_like: Make) -> None:
-    few = Budget(calls=5, heavy_calls=0, tokens=0, wall_ms=120_000)
-    sample = make_like("like_worker_down", budget=few)
-    result = run(lambda incident, box: diagnose(incident, box), sample)
-    assert result.report.verdict == "unknown" and judge(sample, result).calls == 2
+    for calls, asked, verdict in ((6, 2, "unknown"), (7, 7, "fault")):  # two about the group without Kafka
+        budget = Budget(calls=calls, heavy_calls=0, tokens=0, wall_ms=120_000)
+        sample = make_like("like_worker_down", budget=budget, hidden=("kafka",))
+        result = run(lambda incident, box: diagnose(incident, box), sample)
+        assert (judge(sample, result).calls, result.report.verdict) == (asked, verdict)
