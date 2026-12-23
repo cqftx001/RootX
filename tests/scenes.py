@@ -97,7 +97,7 @@ def fan_out(
 
 
 def follow_seen(lag: int = 0) -> SnapshotReading:
-    about = {"group": FOLLOW_GROUP, "viewer_id": "1", "since": at(FOLLOWED).isoformat()}
+    about = {"group": FOLLOW_GROUP, "viewer_id": "1", "author_id": "2", "since": at(FOLLOWED).isoformat()}
     event = {"partition": 0, "first": 10, "later": 12}
     return reading("kafka_group_describe", about, 60, group(1, queued(lag)) | {"event": event})
 

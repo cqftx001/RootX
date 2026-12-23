@@ -137,12 +137,12 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
             {
                 "mysql_table_indexes": "user_follow lacks idx_followers",
                 "mysql_explain": "the follower page does not use idx_followers",
-                "kafka_group_describe": "the video waits in the queue",
+                "kafka_group_describe": "the video, published and sent, waits in the queue",
             },
             {
                 "mysql_table_indexes": "user_follow lacks idx_followers",
                 "mysql_top_digests": "the follower page examines at least ten times the rows of before",
-                "kafka_group_describe": "the video waits in the queue",
+                "kafka_group_describe": "the video, published and sent, waits in the queue",
             },
         ],
         "refutes_alternatives": [
@@ -165,7 +165,7 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
                 "prom_query_range:produce_rate": "at least twice the rate of before",
                 "prom_query_range:consume_rate": "not below the rate of before",
                 "prom_query_range:group_lag": "grows",
-                "kafka_group_describe": "the video waits in the queue",
+                "kafka_group_describe": "the video, published and sent, waits in the queue",
             }
         ],
         "refutes_alternatives": [
@@ -179,7 +179,7 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
             {
                 "get_fanout_mode": "PULL",
                 "check_follow_relation": "following, and no event about it is unsent",
-                "check_pull_follow": "absent",
+                "check_pull_follow": "absent, also after the look at the queue",
                 "check_inbox_membership": "absent",
                 "get_video_state": "published",
                 "check_outbox_membership": "present",

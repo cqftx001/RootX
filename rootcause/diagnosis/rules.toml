@@ -50,8 +50,8 @@ cause = "mysql.missing_index"
 type = "mysql.missing_index"
 target = "user_follow.idx_followers"
 title = "查询粉丝的索引缺失，分发消费变慢"
-needs = ["undelivered", "index_missing", "page_degraded"]
-distinguishes = ["consumer_checked", "still_queued", "consumption_fell", "page_avoids_index"]
+needs = ["undelivered", "still_queued", "index_missing", "page_degraded"]
+distinguishes = ["consumer_checked", "consumption_fell", "page_avoids_index"]
 refuted_by = ["not index_missing", "page_unchanged", "consumption_held", "waits_in_outbox", "not still_queued"]
 
 [[feed_missing.causes]]
@@ -65,8 +65,7 @@ refuted_by = ["not consumer_gone", "not still_queued", "waits_in_outbox"]
 type = "traffic.surge"
 target = "video.published"
 title = "发布量突增，超过分发消费能力"
-needs = ["undelivered", "arrivals_surged", "consumption_held", "backlog_grew"]
-distinguishes = ["still_queued"]
+needs = ["undelivered", "still_queued", "arrivals_surged", "consumption_held", "backlog_grew"]
 refuted_by = ["not arrivals_rose", "consumption_fell", "consumer_gone", "waits_in_outbox", "not still_queued"]
 
 [[feed_missing.causes]]

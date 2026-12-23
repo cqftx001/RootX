@@ -152,9 +152,12 @@ def follow_settled(case: Casebook) -> Fact:
     relation, pull = _subject(case)[1], _subject(case)[5]
     if relation is None or pull is None or relation.data.since is None:
         return UNKNOWN
-    looked = case.tools.evidence[pull.evidence_ids[0]].observed_at
-    settled = looked - relation.data.since >= timedelta(seconds=LIMITS.settling_seconds)
+    settled = _seen_at(case, pull) - relation.data.since >= timedelta(seconds=LIMITS.settling_seconds)
     return Fact(settled, ids_of(relation, pull))
+
+
+def _seen_at(case: Casebook, reading: Reading) -> datetime:
+    return case.tools.evidence[reading.evidence_ids[0]].observed_at
 
 
 def ask_follow(case: Casebook) -> None:
@@ -170,6 +173,7 @@ def _follow_args(case: Casebook) -> dict[str, object] | None:
     return {
         "group": FOLLOW_GROUP,
         "viewer_id": case.incident.subject.viewer_id,
+        "author_id": case.incident.subject.author_id,
         "since": relation.data.since,
     }
 
@@ -177,7 +181,7 @@ def _follow_args(case: Casebook) -> dict[str, object] | None:
 def follow_not_held_up(case: Casebook) -> Fact:
     """Neither unsent nor in the queue. Otherwise the set lacks the author because the follow has not come
     through yet, which is another fault."""
-    relation, args = _subject(case)[1], _follow_args(case)
+    relation, pull, args = _subject(case)[1], _subject(case)[5], _follow_args(case)
     group = case.look("kafka_group_describe", **args) if args else None
     if relation is None or relation.data.events_unsent is None:
         return UNKNOWN
@@ -185,7 +189,11 @@ def follow_not_held_up(case: Casebook) -> Fact:
         return Fact(False, ids_of(relation))
     if group is None or group.data.event_waits is None:
         return UNKNOWN
-    return Fact(not group.data.event_waits, ids_of(relation, group))
+    if group.data.event_waits:
+        return Fact(False, ids_of(relation, group))
+    if pull is None or _seen_at(case, pull) < _seen_at(case, group):  # it may have come through in between
+        return UNKNOWN
+    return Fact(True, ids_of(relation, group))
 
 
 def not_in_inbox(case: Casebook) -> Fact:
@@ -229,7 +237,7 @@ def still_queued(case: Casebook) -> Fact:
     """The fan-out has not got to the video of the complaint. If it has, neither its pace nor its absence is
     what keeps the video back, however long the queue is by now."""
     video, group = _subject(case)[0], _group(case)
-    if video is None or group is None or group.data.event_waits is None:
+    if video is None or video.data.dispatch_pending or group is None or group.data.event_waits is None:
         return UNKNOWN
     return Fact(group.data.event_waits, ids_of(video, group))
 

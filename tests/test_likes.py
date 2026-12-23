@@ -146,6 +146,18 @@ def test_a_new_like_that_waits_to_be_sent_may_still_be_in_time(make_like: Make) 
     assert judge(sample, run(reference.right(sample), sample)).correct
 
 
+def test_what_waits_may_have_been_withdrawn_since(make_like: Make) -> None:
+    """Liked, taken back, liked again: only the first like still waits to be sent."""
+    readings = [likes(viewer_stored_at=at(50).isoformat()), waiting(1, since=30)]
+    assert solve(make_like("like_dispatch_pending", *readings)).verdict == "observing"
+    refused = make_like("like_dispatch_pending", *readings)
+    assert not judge(refused, run(reference.right(refused), refused)).correct
+    down = make_like("like_worker_down", *readings)
+    [claim] = solve(down).root_causes
+    assert (claim.type, claim.confidence) == (WORKER_DOWN, "high")
+    assert judge(down, run(reference.right(down), down)).correct
+
+
 def test_a_report_about_another_path_is_wrong(make_like: Make) -> None:
     sample = make_like("like_stored")
     good = run(reference.right(sample), sample)

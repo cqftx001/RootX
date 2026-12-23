@@ -1,6 +1,6 @@
 """Where one event is in the queue, worked out from offsets alone. "Nobody can tell" is an answer too."""
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -74,6 +74,7 @@ def test_a_group_that_nobody_asked_about_an_event_knows_nothing() -> None:
         {"group": "streamhub-feed-fanout", "since": NOW},  # which?
         {"group": "streamhub-feed-fanout", "viewer_id": "1", "since": NOW},  # not what it is keyed by
         {"group": "streamhub-feed-follow", "viewer_id": "1", "video_id": "3", "since": NOW},
+        {"group": "streamhub-feed-follow", "viewer_id": "1", "since": NOW},  # of whom?
         {"group": "streamhub-like-write-behind", "video_id": "3", "since": NOW},
     ],
 )
@@ -88,7 +89,7 @@ def test_the_recorder_asks_with_the_latest_times_it_read() -> None:
     seen = [r for r in scene("pull_relation_gap") if r.tool == "get_video_state"]
     seen += [followed(since=10), followed(since=20)]
     published, follow = event_questions(subject, seen)
-    assert published[1]["video_id"] == "3" and follow[1]["viewer_id"] == "1"
+    assert published[1]["video_id"] == "3" and follow[1]["author_id"] == "2"
     assert follow[1]["since"] == at(20).isoformat()
 
 
@@ -134,3 +135,35 @@ def test_the_scoring_rejects_a_video_that_has_left_the_queue(make: Make) -> None
         kept = [r for r in scene("pull_relation_gap") if (r.tool, r.args) != (stuck.tool, stuck.args)]
         sample = make("pull_relation_gap", [*kept, stuck])
         assert not judge(sample, run(reference.right(sample), sample)).correct
+
+
+@pytest.mark.parametrize(
+    "change", [{"status": "DELETED"}, {"deleted_at": at(50).isoformat()}, {"dispatch_pending": True}]
+)
+@pytest.mark.parametrize("scenario", ["missing_index", "publish_surge", "worker_down"])
+def test_a_video_that_is_gone_or_was_never_sent_does_not_wait(
+    make: Make, scenario: str, change: dict[str, Any]
+) -> None:
+    readings = [
+        r.model_copy(update={"data": r.data | change}) if r.tool == "get_video_state" else r
+        for r in scene(scenario)
+    ]
+    sample = make(scenario, readings)
+    assert not judge(sample, run(reference.right(sample), sample)).correct
+    assert not run(lambda i, box: diagnose(i, box), sample).report.root_causes
+
+
+def test_a_set_that_was_read_before_the_queue_proves_nothing(make: Make) -> None:
+    old = [
+        r.model_copy(update={"observed_at": at(58), "available_at": at(58)})
+        if r.tool == "check_pull_follow"
+        else r
+        for r in scene("pull_relation_gap")
+    ]
+    sample = make("pull_relation_gap", old)
+    assert not judge(sample, run(reference.right(sample), sample)).correct
+    assert run(lambda i, box: diagnose(i, box), sample).report.verdict == "unknown"
+
+
+def test_the_span_covers_the_first_time_streamhub_sends_again() -> None:
+    assert timedelta(seconds=60 + 30 + 15) <= m.EVENT_SPAN

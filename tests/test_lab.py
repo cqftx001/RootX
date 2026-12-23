@@ -32,6 +32,7 @@ from rootcause.contracts.incident import Scope
 from rootcause.tools import snapshot
 from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.live import LiveBackend, promql
+from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Toolbox
 
@@ -108,6 +109,7 @@ def mysql() -> Iterator[pymysql.cursors.Cursor]:
         "SELECT * FROM auth_account",
         "SELECT event_id FROM interaction_like_compensation",
         "SELECT payload FROM user_event_outbox",
+        "SELECT partition_key FROM user_event_outbox",
         "DELETE FROM interaction_like_record",
     ],
 )
@@ -210,6 +212,28 @@ def test_consumer_group_and_metrics(box: Toolbox) -> None:
     ]:
         args = {"metric": metric, "target": target, "window": window}
         assert data(box.call("prom_query_range", args)).samples, metric
+
+
+def test_only_the_unsent_events_of_the_pair_are_counted() -> None:
+    """Of people who do not exist, and not due for a day, so StreamHub leaves the row alone."""
+    fan, author = "999001", "999002"
+    try:
+        with seed.app_connection() as connection, connection.cursor() as cursor:
+            cursor.execute(
+                "INSERT INTO user_event_outbox (topic, partition_key, event_type, payload, retry_at)"
+                " VALUES ('user.follow', %s, 'lab', JSON_OBJECT('followeeId', CAST(%s AS UNSIGNED)),"
+                " NOW(3) + INTERVAL 1 DAY)",
+                (fan, author),
+            )
+            connection.commit()
+        for followed, unsent in ((author, 1), ("999003", 0)):
+            pair = TOOLS["check_follow_relation"].args(viewer_id=fan, author_id=followed)
+            found = LiveBackend(settings()).run("check_follow_relation", pair, 5).data
+            assert not found.following and found.events_unsent == unsent
+    finally:
+        with seed.app_connection() as connection, connection.cursor() as cursor:
+            cursor.execute("DELETE FROM user_event_outbox WHERE partition_key = %s", (fan,))
+            connection.commit()
 
 
 def test_an_event_is_where_the_group_looks_for_it() -> None:

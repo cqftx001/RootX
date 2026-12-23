@@ -100,7 +100,7 @@ def _compensation(a: m.CompensationArgs, d: m.CompensationStatus) -> Finding:
 def _group(a: m.GroupArgs, d: m.GroupState) -> Finding:
     text = f"{a.group}: {d.members} members, state {d.state}, lag {d.lag}"
     if d.event:
-        about = f"video {a.video_id}" if a.video_id else f"the follow by {a.viewer_id}"
+        about = f"video {a.video_id}" if a.video_id else f"the follow of {a.author_id} by {a.viewer_id}"
         state = {
             True: "is still in the queue",
             False: "is not in the queue",

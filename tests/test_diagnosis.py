@@ -377,11 +377,10 @@ def test_a_long_queue_did_not_keep_a_video_that_has_left_it(make: Make, scenario
     assert report.verdict == "unknown" and not report.root_causes and not report.candidates
     if strategy is not STRATEGIES["fixed"]:
         assert "死信队列" in f"{report.unknown_reason}"
-    # Between the two marks nobody can tell.
+    # Between the two marks nobody can tell, so nothing is confirmed.
     unclear = [*without(scenario, "kafka_group_describe"), *fan_out(0 if down else 1, 60, 30, 50)]
     report = run(strategy, make(scenario, unclear)).report
-    assert all(claim.confidence == "medium" for claim in report.root_causes)
-    assert not (down and report.root_causes)
+    assert report.verdict == "unknown" and not report.root_causes
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES.values())

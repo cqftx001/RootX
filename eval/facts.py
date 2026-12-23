@@ -41,8 +41,11 @@ class Facts:
 
     def of(self, tool: str, **args: object) -> list[Any]:
         """States, as seen during the incident. What was true before it does not explain it."""
+        return [data for data, _ in self.seen(tool, **args)]
+
+    def seen(self, tool: str, **args: object) -> list[tuple[Any, datetime]]:
         return [
-            f.data
+            (f.data, f.observed_at)
             for f in self._facts
             if f.tool == tool
             and f.observed_at >= self._incident.window.start
@@ -214,26 +217,33 @@ def _video_waits_for_nobody(f: Facts) -> bool:
 
 
 def _about_the_video(f: Facts) -> list[Any]:
-    times = {video.published_at for video in f.about_complaint("get_video_state")}
+    videos = f.about_complaint("get_video_state")
+    if any(video.dispatch_pending or not _is_visible(f, video) for video in videos):
+        return []
+    times = {video.published_at for video in videos if video.published_at}
     return [
-        d
-        for at in times
-        if at
-        for d in f.of("kafka_group_describe", group=GROUP, video_id=f.video_id, since=at)
+        d for at in times for d in f.of("kafka_group_describe", group=GROUP, video_id=f.video_id, since=at)
     ]
 
 
 def _follow_is_through(f: Facts) -> bool:
-    """It was sent, and is not in the queue."""
+    """It was sent, is not in the queue, and the set still lacks the author after that."""
     follows = f.about_complaint("check_follow_relation")
     if not follows or any(not d.following or d.events_unsent != 0 for d in follows):
         return False
+    pair = {"viewer_id": f.viewer_id, "author_id": f.author_id}
     states = [
-        d
+        seen
         for follow in follows
-        for d in f.of("kafka_group_describe", group=FOLLOW_GROUP, viewer_id=f.viewer_id, since=follow.since)
+        for seen in f.seen("kafka_group_describe", group=FOLLOW_GROUP, since=follow.since, **pair)
     ]
-    return bool(states) and all(_out_of_queue(d) for d in states)
+    if not states or not all(_out_of_queue(d) for d, _ in states):
+        return False
+    sets = f.complaint_seen("check_pull_follow")
+    if not sets:
+        return False
+    last, read_at = max(sets, key=lambda seen: seen[1])
+    return not last.present and read_at >= min(at for _, at in states)
 
 
 def _where(d: Any) -> tuple[int, int, int, int] | None:
@@ -290,10 +300,11 @@ def _mode_is_pull(f: Facts) -> bool:
 
 def _video_is_out(f: Facts) -> bool:
     """And the page asked for would show it. An outbox keeps the entry of a deleted video for a while."""
-    return f.asks_for_newest and any(
-        d.exists and d.status == "PUBLISHED" and d.deleted_at is None and d.author_id == f.author_id
-        for d in f.about_complaint("get_video_state")
-    )
+    return f.asks_for_newest and any(_is_visible(f, d) for d in f.about_complaint("get_video_state"))
+
+
+def _is_visible(f: Facts, d: Any) -> bool:
+    return d.exists and d.status == "PUBLISHED" and d.deleted_at is None and d.author_id == f.author_id
 
 
 def _shows(tool: str, field: str, value: bool = True) -> Check:
@@ -395,7 +406,16 @@ def _likes_agree(f: Facts) -> bool:
 
 
 def _none_waits_to_be_sent(f: Facts) -> bool:
-    return any(d.viewer_waits is False for d in f.about_complaint("get_compensation_status"))
+    seen = f.about_complaint("get_compensation_status")
+    return any(d.viewer_waits is not None and _waiting_since(f, d) is None for d in seen)
+
+
+def _waiting_since(f: Facts, d: Any) -> datetime | None:
+    """Unless MySQL knows of a later change by this user: then what waits was withdrawn in between."""
+    stored = [s.viewer_stored_at for s in f.about_complaint("get_like_consistency")]
+    if d.viewer_since and any(at and at >= d.viewer_since for at in stored):
+        return None
+    return d.viewer_since
 
 
 def _waits_to_be_sent(late: bool) -> Check:
@@ -403,7 +423,7 @@ def _waits_to_be_sent(late: bool) -> Check:
 
     def check(f: Facts) -> bool:
         seen = f.complaint_seen("get_compensation_status")
-        since = [(at, d.viewer_since) for d, at in seen if d.viewer_waits is not None]
+        since = [(at, _waiting_since(f, d)) for d, at in seen if d.viewer_waits is not None]
         return any((at - oldest >= LATE if oldest else False) is late for at, oldest in since)
 
     return check

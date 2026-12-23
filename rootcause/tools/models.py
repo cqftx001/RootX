@@ -68,25 +68,29 @@ class CompensationArgs(ContractModel):
 
 # What StreamHub keys the events of a topic by, for the consumer groups where one event can be looked for.
 EVENT_KEYS = {"streamhub-feed-fanout": "video_id", "streamhub-feed-follow": "viewer_id"}
-# An event is in Kafka within this time after what it tells about. If the first attempt fails, StreamHub looks
-# for unsent publications every 30 seconds and waits 15 for an answer.
-EVENT_SPAN = timedelta(seconds=60)
+# An event is in Kafka within this time after what it tells about. After a failed first attempt
+# StreamHub sends a publication again a minute later, looking for those every 30 seconds, and waits 15 for an
+# answer.
+EVENT_SPAN = timedelta(seconds=120)
 
 
 class GroupArgs(ContractModel):
     """With an id and a time, also how far the group is with the event about that object: the publication of a
-    video, or a follow by a viewer."""
+    video, or that a viewer follows an author."""
 
     group: GroupName
     video_id: EntityId | None = None
     viewer_id: EntityId | None = None
+    author_id: EntityId | None = None  # not part of the key, but whose follow ``since`` is about
     since: UtcDatetime | None = None  # when it happened, by the database
 
     @model_validator(mode="after")
     def _check(self) -> Self:
-        given = {name for name in ("video_id", "viewer_id") if getattr(self, name)}
-        if (given or self.since) and (given != {EVENT_KEYS.get(self.group)} or self.since is None):
-            raise ValueError("an event takes the id its topic is keyed by, and a time")
+        given = {name for name in ("video_id", "viewer_id", "author_id") if getattr(self, name)}
+        key = EVENT_KEYS.get(self.group)
+        wanted = {key, "author_id"} if key == "viewer_id" else {key}
+        if (given or self.since) and (given != wanted or self.since is None):
+            raise ValueError("an event takes the ids of what happened, and a time")
         return self
 
     @property

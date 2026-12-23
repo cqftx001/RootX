@@ -3,7 +3,7 @@
 -- readable, and nothing is writable. Applied after Flyway created the tables. A line with two slashes separates statements.
 CREATE DATABASE IF NOT EXISTS rootcause
 //
--- Owner of the procedure and the view below. Nobody can sign in with it.
+-- Owner of the procedures below. Nobody can sign in with it.
 CREATE USER IF NOT EXISTS 'rootcause_explain'@'localhost' ACCOUNT LOCK
 //
 GRANT SELECT ON streamhub.* TO 'rootcause_explain'@'localhost'
@@ -49,10 +49,16 @@ BEGIN
     END IF;
 END
 //
--- Who the unsent follow events are about, without the rest of the events.
-CREATE OR REPLACE DEFINER = 'rootcause_explain'@'localhost' SQL SECURITY DEFINER VIEW rootcause.unsent_follows AS
-    SELECT partition_key AS follower_id, payload->>'$.followeeId' AS followee_id
-    FROM streamhub.user_event_outbox WHERE topic = 'user.follow'
+DROP PROCEDURE IF EXISTS rootcause.count_unsent_follows
+//
+-- How many events about this one pair were not sent yet, without a way to list the others.
+CREATE DEFINER = 'rootcause_explain'@'localhost' PROCEDURE rootcause.count_unsent_follows(
+    IN follower VARCHAR(20), IN followee VARCHAR(20))
+    READS SQL DATA SQL SECURITY DEFINER
+    SELECT COUNT(*) AS events FROM streamhub.user_event_outbox
+    WHERE topic = 'user.follow' AND partition_key = follower AND payload->>'$.followeeId' = followee
+//
+GRANT EXECUTE ON PROCEDURE rootcause.count_unsent_follows TO 'rootcause_explain'@'localhost'
 //
 GRANT EXECUTE ON PROCEDURE rootcause.explain_digest TO 'rootcause_explain'@'localhost'
 //
@@ -77,7 +83,7 @@ GRANT SELECT (video_id, like_count, like_updated_at)
 GRANT SELECT (video_id, user_id, delta, occurred_at, next_attempt_at)
     ON streamhub.interaction_like_compensation TO 'rootcause_ro'@'%'
 //
-GRANT SELECT ON rootcause.unsent_follows TO 'rootcause_ro'@'%'
+GRANT EXECUTE ON PROCEDURE rootcause.count_unsent_follows TO 'rootcause_ro'@'%'
 //
 GRANT SELECT (schema_name, digest, digest_text, count_star, sum_timer_wait, max_timer_wait,
               sum_rows_examined, sum_rows_sent, first_seen)

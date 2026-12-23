@@ -593,6 +593,7 @@ def test_the_recorder_asks_for_an_event_as_soon_as_it_knows_its_time() -> None:
     assert followed[1] == {
         "group": "streamhub-feed-follow",
         "viewer_id": "7",
+        "author_id": "8",
         "since": follow.data["since"],
     }
     assert rec.event_questions(other.model_copy(update={"video_id": "5"}), known) == []

@@ -96,7 +96,8 @@ def event_questions(subject: Subject, readings: Iterable[SnapshotReading]) -> li
     if since := happened.get("published"):
         calls.append((GROUP_TOOL, {"group": GROUP, "video_id": subject.video_id, "since": since}))
     if since := happened.get("followed"):
-        calls.append((GROUP_TOOL, {"group": FOLLOW_GROUP, "viewer_id": subject.viewer_id, "since": since}))
+        about = {"viewer_id": subject.viewer_id, "author_id": subject.author_id, "since": since}
+        calls.append((GROUP_TOOL, {"group": FOLLOW_GROUP} | about))
     return calls
 
 
@@ -179,6 +180,15 @@ class Recorder:
         # Where an event is can only be asked once the time of it is known, so with what was just read.
         for job in [self._pool.submit(self._read, *call) for call in self._events()]:
             job.result()
+        # That a follow has left the queue only means something for a set that was read afterwards.
+        for job in [self._pool.submit(self._read, *call) for call in self._pull_sets()]:
+            job.result()
+
+    def _pull_sets(self) -> list[Call]:
+        if self._path == "likes":
+            return []
+        pairs = {(subject.viewer_id, subject.author_id) for subject in self.watched}
+        return [("check_pull_follow", {"viewer_id": v, "author_id": a}) for v, a in sorted(pairs)]
 
     def _events(self) -> list[Call]:
         if self._path == "likes":

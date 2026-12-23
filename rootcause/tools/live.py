@@ -205,8 +205,7 @@ class _Call:
                 (args.viewer_id, args.author_id),
             ),
             (
-                "SELECT COUNT(*) AS events FROM rootcause.unsent_follows"
-                " WHERE follower_id = %s AND followee_id = %s",
+                "CALL rootcause.count_unsent_follows(%s, %s)",
                 (args.viewer_id, args.author_id),
             ),
         )

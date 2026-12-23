@@ -219,7 +219,8 @@ def _follow_seen(work: _Work) -> None:
         "follows", "check_follow_relation", viewer_id=subject.viewer_id, author_id=subject.author_id
     )
     if follow and follow.since:
-        about = {"viewer_id": subject.viewer_id, "since": follow.since.isoformat()}
+        about = {"viewer_id": subject.viewer_id, "author_id": subject.author_id}
+        about |= {"since": follow.since.isoformat()}
         work.ask("followed", "kafka_group_describe", group=FOLLOW_GROUP, **about)
 
 
