@@ -7,11 +7,11 @@ from datetime import datetime, timedelta
 from rootcause.diagnosis.casebook import Casebook, Reading
 from rootcause.diagnosis.facts import UNKNOWN, WORKER, Fact, series_args
 from rootcause.diagnosis.facts import ids_of as _ids
+from rootcause.diagnosis.table import RULES
 from rootcause.tools import models as m
 
 GROUP = "streamhub-like-write-behind"
-# Healthy likes were stored within 0.1 seconds, and after a routine restart of the worker within 4.
-STORING_LIMIT = timedelta(seconds=10)
+STORING_LIMIT = timedelta(seconds=RULES.limits.storing_seconds)
 
 
 def look(case: Casebook) -> None:

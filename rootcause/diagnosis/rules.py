@@ -5,21 +5,57 @@ from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
 from rootcause.diagnosis import facts as f
 from rootcause.diagnosis import report
 from rootcause.diagnosis.casebook import Casebook
-from rootcause.diagnosis.checks import CHECKS, delivery
-from rootcause.diagnosis.verify import verify
+from rootcause.diagnosis.checks import CHECKS, Check, delivery
+from rootcause.diagnosis.table import RULES
+from rootcause.diagnosis.verify import judge_named, verify
 
-# What the branches below ask at most, after the look at the video: that of the missing index.
-_BRANCH = ("consumer_group", "arrivals", "consumption", "statements", "indexes", "follower_plan")
-LONGEST = Budget(
-    calls=sum(CHECKS[name].calls for name in _BRANCH),
-    heavy_calls=sum(CHECKS[name].heavy for name in _BRANCH),
-    tokens=0,
-    wall_ms=0,
-)
+STEPS = [(step, [judge_named(name, f) for name in step.when]) for step in RULES.feed_missing.steps]
+
+
+def _longest() -> Budget:
+    """What the table asks at most, after the look at the video."""
+    asked: list[Check] = []
+    paths = []
+    for step, _ in STEPS:
+        asked += [CHECKS[name] for name in step.ask]
+        paths.append([*asked, *(CHECKS[name] for name in step.then)])
+    return Budget(
+        calls=max(sum(check.calls for check in path) for path in paths),
+        heavy_calls=max(sum(check.heavy for check in path) for path in paths),
+        tokens=0,
+        wall_ms=0,
+    )
+
+
+LONGEST = _longest()
 
 
 def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReason:
-    """Follows one branch. A branch that evidence refutes has no successor: that is for whoever comes next."""
+    """Follows one step of the table. If evidence refutes it, there is no next one: that is for whoever comes
+    next."""
+    if known := business(case, limit):
+        return known
+
+    left = case.tools.budget.left()
+    if left.calls < LONGEST.calls or left.heavy_calls < LONGEST.heavy_calls:
+        return EscalationReason(
+            kind="budget_insufficient",
+            budget_left=left,
+            note=f"规则清单最多需要 {LONGEST.calls} 次查询，其中重型 {LONGEST.heavy_calls} 次，剩余预算不够",
+        )
+
+    for step, conditions in STEPS:
+        for name in step.ask:
+            CHECKS[name].run(case)
+        if all(judge(case).holds for judge in conditions):
+            for name in step.then:
+                CHECKS[name].run(case)
+            return _settle(case, limit, step.cause)
+    return report.stuck(case, "发布和消费速率不符合任何规则")
+
+
+def business(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReason | None:
+    """What the state of the video, its author and the viewer say by themselves. None: the video is late."""
     delivery(case)
     pulled = f.served_by_pull(case)
     if pulled.holds:
@@ -51,30 +87,7 @@ def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReaso
             )
     if not late.holds:
         return report.stuck(case, "业务状态不符合任何规则")
-
-    left = case.tools.budget.left()
-    if left.calls < LONGEST.calls or left.heavy_calls < LONGEST.heavy_calls:
-        return EscalationReason(
-            kind="budget_insufficient",
-            budget_left=left,
-            note=f"规则清单最多需要 {LONGEST.calls} 次查询，其中重型 {LONGEST.heavy_calls} 次，剩余预算不够",
-        )
-
-    CHECKS["consumer_group"].run(case)
-    if f.consumer_gone(case).holds:
-        CHECKS["worker_up"].run(case)
-        return _settle(case, limit, "kafka.consumer_down")
-    CHECKS["arrivals"].run(case)
-    CHECKS["consumption"].run(case)
-    rose = f.arrivals_rose(case)
-    if rose.holds:
-        CHECKS["backlog"].run(case)
-        return _settle(case, limit, "traffic.surge")
-    if rose.holds is False and f.consumption_fell(case).holds:
-        for name in ("statements", "indexes", "follower_plan"):
-            CHECKS[name].run(case)
-        return _settle(case, limit, "mysql.missing_index")
-    return report.stuck(case, "发布和消费速率不符合任何规则")
+    return None
 
 
 def _settle(case: Casebook, limit: Budget, kind: str) -> RootCauseReport | EscalationReason:

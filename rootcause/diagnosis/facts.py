@@ -1,8 +1,5 @@
 """Statements about an incident that evidence can prove or disprove. ``holds`` is None as long as nobody
 knows: a missing answer is never a "no".
-
-The thresholds were set on the prototype recordings and what healthy traffic looked like there, see
-docs/execution/T1.0.md.
 """
 
 from collections.abc import Callable
@@ -12,19 +9,15 @@ from statistics import fmean
 
 from rootcause.contracts.base import TimeWindow
 from rootcause.diagnosis.casebook import Casebook, Reading, windows
+from rootcause.diagnosis.table import RULES
 from rootcause.tools import models as m
 
 GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
 FOLLOWERS, FOLLOWERS_INDEX = "user_follow", "idx_followers"
 
-DELIVERY_LIMIT = timedelta(seconds=5)  # healthy deliveries took 1.9 seconds at most
+LIMITS = RULES.limits
+DELIVERY_LIMIT = timedelta(seconds=LIMITS.delivery_seconds)
 INBOX_SIZE = 1000  # StreamHub keeps the newest entries of an inbox, and never expires them
-COVERED = 0.8  # of the samples of a window have to be there for an average
-RISEN = 1.3  # worth suspecting a surge
-SURGED = 2.0  # enough to explain a backlog
-SLOWED = 0.8  # of the rate before
-DEGRADED = 10.0  # rows examined for one page, against before
-SIMILAR = 2.0
 
 
 @dataclass(frozen=True)
@@ -35,6 +28,14 @@ class Fact:
 
 UNKNOWN = Fact(None)
 type Judge = Callable[[Casebook], Fact]
+
+
+def negated(judge: Judge) -> Judge:
+    def judge_not(case: Casebook) -> Fact:
+        fact = judge(case)
+        return Fact(None if fact.holds is None else not fact.holds, fact.evidence_ids)
+
+    return judge_not
 
 
 def ids_of(*readings: Reading) -> tuple[str, ...]:
@@ -200,7 +201,7 @@ def _change(case: Casebook, metric: str, target: str) -> tuple[float | None, tup
 
 
 def _covered(series: Reading) -> bool:
-    return len(series.data.samples) >= COVERED * len(series.args.instants)
+    return len(series.data.samples) >= LIMITS.covered * len(series.args.instants)
 
 
 def _compared(metric: str, target: str, test: Callable[[float], bool]) -> Judge:
@@ -211,9 +212,9 @@ def _compared(metric: str, target: str, test: Callable[[float], bool]) -> Judge:
     return judge
 
 
-arrivals_rose = _compared("produce_rate", TOPIC, lambda ratio: ratio >= RISEN)
-arrivals_surged = _compared("produce_rate", TOPIC, lambda ratio: ratio >= SURGED)
-consumption_fell = _compared("consume_rate", GROUP, lambda ratio: ratio < SLOWED)
+arrivals_rose = _compared("produce_rate", TOPIC, lambda ratio: ratio >= LIMITS.risen)
+arrivals_surged = _compared("produce_rate", TOPIC, lambda ratio: ratio >= LIMITS.surged)
+consumption_fell = _compared("consume_rate", GROUP, lambda ratio: ratio < LIMITS.slowed)
 consumption_held = _compared("consume_rate", GROUP, lambda ratio: ratio >= 1)
 
 
@@ -269,12 +270,12 @@ def _page_growth(case: Casebook) -> tuple[float | None, tuple[str, ...]]:
 
 def page_degraded(case: Casebook) -> Fact:
     growth, ids = _page_growth(case)
-    return UNKNOWN if growth is None else Fact(growth >= DEGRADED, ids)
+    return UNKNOWN if growth is None else Fact(growth >= LIMITS.degraded, ids)
 
 
 def page_unchanged(case: Casebook) -> Fact:
     growth, ids = _page_growth(case)
-    return UNKNOWN if growth is None else Fact(growth < SIMILAR, ids)
+    return UNKNOWN if growth is None else Fact(growth < LIMITS.similar, ids)
 
 
 def index_missing(case: Casebook) -> Fact:
