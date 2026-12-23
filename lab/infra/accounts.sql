@@ -63,6 +63,15 @@ GRANT SELECT (follower_id, followee_id, created_at) ON streamhub.user_follow TO 
 GRANT SELECT (user_id, follower_count, fanout_mode, upgrade_requested)
     ON streamhub.user_stat TO 'rootcause_ro'@'%'
 //
+GRANT SELECT (video_id, user_id, shard, status, event_at)
+    ON streamhub.interaction_like_record TO 'rootcause_ro'@'%'
+//
+GRANT SELECT (video_id, like_count, like_updated_at)
+    ON streamhub.interaction_video_counter TO 'rootcause_ro'@'%'
+//
+GRANT SELECT (video_id, occurred_at, next_attempt_at)
+    ON streamhub.interaction_like_compensation TO 'rootcause_ro'@'%'
+//
 GRANT SELECT (schema_name, digest, digest_text, count_star, sum_timer_wait, max_timer_wait,
               sum_rows_examined, sum_rows_sent, first_seen)
     ON performance_schema.events_statements_summary_by_digest TO 'rootcause_ro'@'%'

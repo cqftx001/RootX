@@ -14,7 +14,8 @@ import uuid
 from collections import Counter
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass, fields, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, get_type_hints
 
@@ -24,6 +25,7 @@ from lab.config import AGENT_ENV, STATE
 from lab.faults import (
     Fault,
     IndexThenWorker,
+    LikeDispatchPending,
     MissingIndex,
     NotConfirmed,
     PublishSurge,
@@ -31,13 +33,14 @@ from lab.faults import (
     WorkerDown,
     wait_for_members,
 )
-from lab.probe import Probe
+from lab.probe import GROUP, LIKE_GROUP, Probe
 from lab.recorder import RATE_LOOKBACK, Recorder, compare, gaps, moment
 from lab.stages import HEALTHY_SECONDS, LATE_SECONDS, Stage, judge, summarize, undecided
-from lab.traffic import Publication, Read, Traffic
+from lab.traffic import LikeTraffic, Publication, Read, Traffic
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import TimeWindow
 from rootcause.contracts.incident import ObservationContext, Subject
+from rootcause.contracts.snapshot import SnapshotReading
 from rootcause.resources import INVENTORY
 from rootcause.tools.live import LiveBackend
 from rootcause.tools.snapshot import SnapshotError
@@ -59,14 +62,27 @@ class Params:
     seed: int = 0  # picks those entries
     second_at: float = 25  # index_then_worker only: seconds into the symptom stage
     record: bool = False  # keep what the agent could read, for replay
+    path: str = "feed"  # what the users do and complain about; "likes" also needs mode=PULL
+    like_rate: float = 2  # path=likes only, instead of publish_rate
 
     def __post_init__(self) -> None:
         if self.mode not in ("PUSH", "PULL") or not 0 <= self.unrelated_changes <= len(UNRELATED):
             raise ValueError("mode is PUSH or PULL, unrelated_changes is 0..3")
-        if min(self.publish_rate, self.read_rate, self.baseline, self.hold, self.settle) <= 0:
+        if self.path not in ("feed", "likes") or (self.path == "likes" and self.mode != "PULL"):
+            raise ValueError("path is feed or likes, and likes are given to the videos of mode=PULL")
+        if min(self.publish_rate, self.read_rate, self.like_rate, self.baseline, self.hold, self.settle) <= 0:
             raise ValueError("rates and durations are positive")
         if self.record and self.baseline < 2 * RATE_LOOKBACK:
             raise ValueError(f"a recording needs a baseline of at least {2 * RATE_LOOKBACK} seconds")
+
+    @property
+    def group(self) -> str:
+        """The consumer the path depends on."""
+        return LIKE_GROUP if self.path == "likes" else GROUP
+
+    @property
+    def rate(self) -> float:
+        return self.like_rate if self.path == "likes" else self.publish_rate
 
     @classmethod
     def parse(cls, arguments: list[str]) -> "Params":
@@ -90,12 +106,14 @@ UNRELATED = (
 
 FAULTS: dict[str, Callable[[Params], Fault]] = {
     "missing_index": lambda params: MissingIndex(),
-    "worker_down": lambda params: WorkerDown(),
+    "worker_down": lambda params: WorkerDown(params.group),
     "publish_surge": lambda params: PublishSurge(params.surge_rate),
     "index_then_worker": lambda params: IndexThenWorker(),
     "pull_relation_gap": lambda params: PullRelationGap(),
+    "like_dispatch_pending": lambda params: LikeDispatchPending(),
 }
-SCENARIOS = (*FAULTS, "no_fault", "pull_author")
+ON_LIKES = ("worker_down", "like_dispatch_pending", "no_fault", "like_window")  # with path=likes
+SCENARIOS = (*FAULTS, "no_fault", "pull_author", "like_window")
 
 # Which observations suffice, and which exclude the look-alikes (plan 11.4). Any one of the sets is enough.
 # All of them have to come from the symptom window; "before" is the baseline window.
@@ -168,6 +186,35 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
         "refutes_alternatives": [],
     },
 }
+
+
+LIKE_EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
+    "worker_down": {
+        "accepted": [
+            {
+                "get_like_consistency": "the user's like is in Redis and not in MySQL",
+                "kafka_group_describe": "the write-behind group has no members",
+                "prom_query_range:service_up": "0 for streamhub-worker",
+            },
+            {
+                "get_like_consistency": "the user's like is in Redis and not in MySQL",
+                "prom_query_range:group_members": "0 for the write-behind group",
+                "prom_query_range:service_up": "0 for streamhub-worker",
+            },
+        ],
+        "refutes_alternatives": [{"get_compensation_status": "no like of the video waits to be sent again"}],
+    },
+    "like_dispatch_pending": {
+        "accepted": [
+            {
+                "get_like_consistency": "the user's like is in Redis and not in MySQL",
+                "get_compensation_status": "likes of the video wait to be sent again",
+            }
+        ],
+        "refutes_alternatives": [{"kafka_group_describe": "the write-behind group has a member and no lag"}],
+    },
+}
+FIRST_ALERT = {"feed": "following_feed_delivery_delay", "likes": "like_persistence_delay"}
 
 
 class EnvironmentFailure(Exception):
@@ -275,15 +322,16 @@ def recover_leftover(guard: Callable[[], None]) -> None:
         return
     record = read_journal()
     print(f"undoing {record['scenario']} of the interrupted run {record['incident_id']}")
-    undo(FAULTS[record["scenario"]](Params(**record["params"])), guard)
-    wait_for_backlog()
+    params = Params(**record["params"])
+    undo(FAULTS[record["scenario"]](params), guard)
+    wait_for_backlog(params.group)
     # Whether the business is well is checked next, by the delivery in seed or by the baseline of a run.
     active_file().unlink()
 
 
-def wait_for_backlog(limit: float = 0, timeout: float = 180) -> list[probe.Reading]:
+def wait_for_backlog(group: str = GROUP, limit: float = 0, timeout: float = 180) -> list[probe.Reading]:
     """Until the consumer has caught up. If it does not, the lab is of no use any more."""
-    source, deadline = Probe(), time.monotonic() + timeout
+    source, deadline = Probe(group), time.monotonic() + timeout
     readings = [source.reading()]
     while readings[-1].lag > limit:
         if time.monotonic() > deadline:
@@ -305,6 +353,10 @@ class Run:
             raise ValueError("pull_relation_gap is about authors in mode=PULL")
         if scenario == "index_then_worker" and not 10 <= params.second_at <= params.hold - 20:
             raise ValueError("both parts of the fault need time to show")
+        if params.path == "likes" and scenario not in ON_LIKES:
+            raise ValueError(f"with path=likes choose one of {', '.join(ON_LIKES)}")
+        if scenario in ("like_dispatch_pending", "like_window") and params.path != "likes":
+            raise ValueError(f"{scenario} is about path=likes")
         self.scenario = scenario
         self.params = params
         self.guard = guard  # proves that this is the isolated lab; called before every change
@@ -321,6 +373,7 @@ class Run:
         self.recording: dict[str, Any] | None = None
         self.recording_failure: str | None = None
         self.symptom_from = 0.0  # a complaint is about something published from here on
+        self.worker_gone_at: float | None = None  # like_window asks about the first like after it
         self.started_at: str | None = None
         self.stopped_at: str | None = None
 
@@ -340,8 +393,8 @@ class Run:
         params = self.params
         baseline_seconds = params.baseline
         self.guard()
-        check_ready(params.mode)
-        probe_source = Probe()
+        check_ready(params.mode, params.group)
+        probe_source = Probe(params.group)
         clear_change_log()
         if params.restart_worker:
             self._restart_worker()
@@ -351,13 +404,16 @@ class Run:
         for change in chosen.sample(UNRELATED, params.unrelated_changes):
             self._log_change(now() - chosen.uniform(60, 1500), *change)
 
-        with Traffic(params.mode, params.publish_rate, params.read_rate) as traffic:
+        load = (
+            LikeTraffic(params.like_rate, params.read_rate)
+            if params.path == "likes"
+            else Traffic(params.mode, params.publish_rate, params.read_rate)
+        )
+        with load as traffic:
             live = LiveBackend(agent_settings())
             recorder = None
             if params.record:
-                recorder = Recorder(
-                    live, lambda: [subject(p) for p in candidates(traffic, self.symptom_from)]
-                )
+                recorder = Recorder(live, lambda: [subject(p) for p in self._askable(traffic)], params.path)
             with recorder or contextlib.nullcontext():
                 return self._staged(traffic, probe_source, baseline_seconds, recorder)
 
@@ -384,6 +440,10 @@ class Run:
             symptom = self._hold(probe_source, traffic, recorder)
             self._check_recording()
             return judge(symptom, None)
+        if self.scenario == "like_window":
+            symptom = self._hold(probe_source, traffic, recorder)
+            self._check_recording()
+            return normal.judge_window(symptom)
         fault = self._fault = FAULTS[self.scenario](params)
         self.guard()
         self._open_journal(self.scenario)
@@ -400,7 +460,7 @@ class Run:
                 self.stopped_at = iso(now())
         signature = fault.signature(baseline, symptom)
         self.observed = {"signature": signature}
-        drained = wait_for_backlog(2 * params.publish_rate)
+        drained = wait_for_backlog(params.group, 2 * params.rate)
         write_json(self.folder / "draining.json", [probe.as_record(reading) for reading in drained])
         # The same load has to be served as well as before, not merely the cause be gone.
         after = self._stage("recovered", params.settle, probe_source, traffic)
@@ -414,9 +474,15 @@ class Run:
     def _cut_traffic(self, recorder: Recorder, traffic: Traffic) -> None:
         """The complaint is about a publication that is late by now, if there is one."""
         as_of = self._cut(recorder, None, ObservationContext(refresh=True))
-        video = self.recording["complaint"]["video_id"]
-        publication = next(p for p in list(traffic.publications) if p.video == video)
+        asked = Subject(**self.recording["complaint"])  # a video has many likes, so the user matters, too
+        publication = next(p for p in list(traffic.publications) if subject(p) == asked)
         self.recording["unseen_at_cutoff"] = publication.seen_at is None or publication.seen_at > as_of
+        if self.scenario == "like_window":
+            first = first_look(recorder.readings, asked)
+            if first is None:
+                self.recording = None
+                raise EnvironmentFailure("no reading fell between the like and its storage")
+            self.recording["first_look"] = {"as_of": first.isoformat(), "expected_verdict": "observing"}
 
     def _cut(self, recorder: Recorder, complaint: Subject | None, context: ObservationContext) -> float:
         """Ends the recording while the fault is still there, and compares it with the running system."""
@@ -431,7 +497,7 @@ class Run:
                 window=TimeWindow(start=moment(symptom.start), end=end),
                 as_of=as_of,
             )
-            missing = gaps(recorded, self.params.mode == "PUSH")
+            missing = gaps(recorded, self.params.mode == "PUSH", self.params.path)
             compared = compare(recorded, LiveBackend(agent_settings()))
             write_json(self.folder / "live_check.json", compared)
         except (RuntimeError, SnapshotError, OSError, ValueError) as error:
@@ -456,11 +522,20 @@ class Run:
         self._open_journal("worker_down")
         try:
             services.stop("worker")
+            self.worker_gone_at = now()
         finally:
             with uninterrupted():
-                undo(WorkerDown(), self.guard)
-        wait_for_backlog()
+                undo(WorkerDown(self.params.group), self.guard)
+        wait_for_backlog(self.params.group)
         active_file().unlink()
+
+    def _askable(self, traffic: Traffic) -> list[Publication]:
+        if self.scenario != "like_window":
+            return candidates(traffic, self.symptom_from)
+        if not self.worker_gone_at:
+            return []
+        accepted = [p for p in list(traffic.publications) if p.tracked and p.accepted_at]
+        return [p for p in accepted if p.at >= self.worker_gone_at][:1]
 
     def _open_journal(self, scenario: str) -> None:
         """Before the change, so that there is no moment in which a crash leaves an unknown fault."""
@@ -523,6 +598,10 @@ class Run:
         return stage
 
     def _add_second(self, source: Probe, elapsed: float) -> None:
+        if self.scenario == "like_window" and not self.worker_gone_at and elapsed >= self.params.hold / 3:
+            self.guard()
+            self._log_change(now(), "streamhub-worker", "restart", "worker 例行重启")
+            self._restart_worker()
         if self.scenario == "index_then_worker" and not self.added and elapsed >= self.params.second_at:
             self.guard()
 
@@ -600,9 +679,9 @@ class Run:
             ],
             "effective_causes": causes if effective else [],
             "expected_verdict_at_cutoff": verdict,  # null: not usable as a sample
-            "expected_first_alert": "following_feed_delivery_delay" if effective else None,
+            "expected_first_alert": FIRST_ALERT[self.params.path] if effective else None,
             "affected": self.late,  # the tracked ones; others were late, too
-            "evidence": evidence_of(self.scenario),
+            "evidence": evidence_of(self.scenario, self.params.path),
             "recording": self.recording and self.recording | {"usable": usable},  # null: nothing recorded
             "symptom_window": [iso(window.start), iso(window.end)] if window else None,
             "change_log": self.changes,
@@ -621,7 +700,9 @@ class Run:
         return truth
 
 
-def evidence_of(scenario: str) -> dict[str, Any] | None:
+def evidence_of(scenario: str, path: str = "feed") -> dict[str, Any] | None:
+    if path == "likes":
+        return LIKE_EVIDENCE.get(scenario)
     if scenario == "index_then_worker":  # each cause needs its own; they are not each other's look-alikes
         parts = {"mysql.missing_index": "missing_index", "kafka.consumer_down": "worker_down"}
         return {kind: {"accepted": EVIDENCE[part]["accepted"]} for kind, part in parts.items()}
@@ -642,6 +723,22 @@ def candidates(traffic: Traffic, since: float) -> list[Publication]:
     due = now() - LATE_SECONDS
     old = [p for p in list(traffic.publications) if p.tracked and p.accepted_at and since <= p.at <= due]
     return [p for p in old if p.seen_at is None] or old[-3:]
+
+
+def first_look(readings: list[SnapshotReading], asked: Subject) -> datetime | None:
+    """The last moment at which the recording knows the like from Redis only: right before the next reading
+    of it. Everything else that was read together with it is known by then."""
+    own = {"video_id": asked.video_id, "viewer_id": asked.viewer_id}
+    seen = sorted(
+        (r for r in readings if r.tool == "get_like_consistency" and r.args == own and r.data),
+        key=lambda r: r.observed_at,
+    )
+    waiting = [
+        after.observed_at - timedelta(milliseconds=1)
+        for before, after in pairwise(seen)
+        if before.data["viewer_cached"] and not before.data["viewer_stored"] and after.data["viewer_stored"]
+    ]
+    return waiting[0] if waiting else None
 
 
 def check_generator(traffic: Traffic) -> None:
@@ -684,7 +781,7 @@ def wrong_authors(mode: str) -> list[int]:
     return sorted(wrong)
 
 
-def check_ready(mode: str) -> None:
+def check_ready(mode: str, group: str = GROUP) -> None:
     """The baseline conditions that need no traffic."""
     if quarantine_file().exists():
         reason = json.loads(quarantine_file().read_text(encoding="utf-8"))["reason"]
@@ -695,8 +792,10 @@ def check_ready(mode: str) -> None:
         raise EnvironmentFailure(f"missing indexes: {missing}")
     if wrong := wrong_authors(mode):
         raise EnvironmentFailure(f"the load data of {len(wrong)} {mode} authors is not as seeded, run seed")
-    wait_for_members(1)
-    wait_for_backlog()
+    if waiting := probe.waiting_likes():
+        raise EnvironmentFailure(f"{waiting} likes of an earlier run still wait to be sent again")
+    wait_for_members(1, group)
+    wait_for_backlog(group)
 
 
 # ---- reports ----
@@ -732,7 +831,10 @@ def report() -> None:
     counts: dict[str, Counter[str]] = {}
     for file in sorted(truth_dir().glob("*/truth.json")):
         truth = json.loads(file.read_text(encoding="utf-8"))
-        name = truth["scenario"] + ("" if truth["params"]["mode"] == "PUSH" else " (PULL)")
+        likes = truth["params"].get("path") == "likes"  # older runs do not have the parameter
+        name = truth["scenario"] + (
+            " (likes)" if likes else "" if truth["params"]["mode"] == "PUSH" else " (PULL)"
+        )
         counts.setdefault(name, Counter())[truth["validity"]] += 1
     for name, found in sorted(counts.items()):
         parts = ", ".join(f"{validity} {number}" for validity, number in sorted(found.items()))

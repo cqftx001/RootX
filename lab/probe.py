@@ -15,6 +15,7 @@ from lab.config import KAFKA_BOOTSTRAP, MYSQL_PORT
 from rootcause.resources import INVENTORY
 
 GROUP, TOPIC = "streamhub-feed-fanout", "video.published"
+LIKE_GROUP, LIKE_TOPIC = "streamhub-like-write-behind", "interaction.like"
 FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ? AND `follower_id` > ? %"
 
 
@@ -71,20 +72,21 @@ class Unreadable(Exception):
 
 
 class Probe:
-    def __init__(self) -> None:
+    def __init__(self, group: str = GROUP) -> None:
+        self._group, self._topic = group, INVENTORY.consumer_groups[group]
         self._last: dict[tuple[str, int], int] = {}
         self._admin = AdminClient({"bootstrap.servers": KAFKA_BOOTSTRAP})
-        partitions = self._admin.list_topics(TOPIC, timeout=10).topics[TOPIC].partitions
-        self._partitions = [TopicPartition(TOPIC, number) for number in partitions]
+        partitions = self._admin.list_topics(self._topic, timeout=10).topics[self._topic].partitions
+        self._partitions = [TopicPartition(self._topic, number) for number in partitions]
 
     def reading(self) -> Reading:
         """Consumed before produced, so that the lag is never negative."""
-        request = [ConsumerGroupTopicPartitions(GROUP, self._partitions)]
-        committed = self._admin.list_consumer_group_offsets(request)[GROUP].result(10).topic_partitions
+        request = [ConsumerGroupTopicPartitions(self._group, self._partitions)]
+        committed = self._admin.list_consumer_group_offsets(request)[self._group].result(10).topic_partitions
         ends = self._admin.list_offsets({p: OffsetSpec.latest() for p in self._partitions})
         produced = self._forward("end", {p.partition: ends[p].result(10).offset for p in self._partitions})
         consumed = self._forward("committed", self._positions(committed))
-        group = self._admin.describe_consumer_groups([GROUP])[GROUP].result(10)
+        group = self._admin.describe_consumer_groups([self._group])[self._group].result(10)
         return Reading(now(), produced, consumed, len(group.members))
 
     def _forward(self, kind: str, offsets: dict[int, int]) -> int:
@@ -100,7 +102,7 @@ class Probe:
             raise Unreadable(f"no offset for partition {failed[0].partition}: {failed[0].error}")
         if len(committed) != len(self._partitions):
             raise Unreadable(f"offsets of {len(committed)} partitions, expected {len(self._partitions)}")
-        never = [TopicPartition(TOPIC, p.partition) for p in committed if p.offset < 0]
+        never = [TopicPartition(self._topic, p.partition) for p in committed if p.offset < 0]
         # The group starts reading at the oldest event, so that is where an uncommitted partition stands.
         oldest = self._admin.list_offsets({p: OffsetSpec.earliest() for p in never}) if never else {}
         positions = {p.partition: p.offset for p in committed if p.offset >= 0}
@@ -116,6 +118,25 @@ def missing_indexes(table: str = "user_follow") -> list[str]:
         )
         present = {row[0] for row in cursor.fetchall()}
     return sorted(set(INVENTORY.tables[table]) - present)
+
+
+def waiting_likes() -> int:
+    """Likes that Kafka did not take, in StreamHub's table for sending them again."""
+    with root_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("SELECT COUNT(*) FROM streamhub.interaction_like_compensation")
+        return cursor.fetchone()[0]
+
+
+def stored_likes(pairs: list[tuple[str, int]]) -> set[tuple[str, int]]:
+    """Which of these (video, user) MySQL knows as active likes."""
+    wanted = ", ".join(["(%s, %s)"] * len(pairs))
+    with root_connection() as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT video_id, user_id FROM streamhub.interaction_like_record"
+            f" WHERE status = 1 AND (video_id, user_id) IN ({wanted})",
+            [value for pair in pairs for value in pair],
+        )
+        return {(str(video), user) for video, user in cursor.fetchall()}
 
 
 def follower_page() -> QueryCost | None:

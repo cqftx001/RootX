@@ -18,6 +18,7 @@ import rootcause.tools.live as live
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow
 from rootcause.contracts.incident import Scope
+from rootcause.resources import redis_keys
 from rootcause.tools import models as m
 from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.digests import between
@@ -285,6 +286,55 @@ def test_unknown_numbers_stay_out_of_the_evidence() -> None:
     assert "rows_examined_per_scan" not in explained.values and "key" not in explained.values
     mode = box.evidence[box.call("get_fanout_mode", {"author_id": "202"}).evidence_ids[0]]
     assert mode.values == {}
+
+
+class FakeRedis:
+    """Answers a pipeline of SCARD and SISMEMBER from plain sets."""
+
+    def __init__(self, sets: dict[str, set[str]]) -> None:
+        self._sets = sets
+        self._answers: list[int] = []
+
+    def __enter__(self) -> "FakeRedis":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        pass
+
+    def pipeline(self) -> "FakeRedis":
+        return self
+
+    def scard(self, key: str) -> None:
+        self._answers.append(len(self._sets.get(key, ())))
+
+    def sismember(self, key: str, member: str) -> None:
+        self._answers.append(int(member in self._sets.get(key, ())))
+
+    def execute(self) -> list[int]:
+        return self._answers
+
+
+def likes(monkeypatch: pytest.MonkeyPatch, loaded: dict[int, set[str]], viewer: str) -> m.LikeConsistency:
+    """MySQL has one like in every shard, and the counter was never written."""
+    sets = {redis_keys.like_set("303", shard): users for shard, users in loaded.items()}
+    call = live._Call(ReadOnlySettings.model_construct(), None, 5)
+    monkeypatch.setattr(call, "_redis", lambda: FakeRedis(sets))
+    rows = {"GROUP BY shard": [{"shard": s, "users": 1} for s in range(16)], "like_count": [], "user_id": []}
+    monkeypatch.setattr(
+        call, "_query", lambda sql, _: next(answer for part, answer in rows.items() if part in sql)
+    )
+    return call.answer("get_like_consistency", m.LikeArgs(video_id="303", viewer_id=viewer))
+
+
+def test_a_like_shard_that_is_not_loaded_is_not_empty(monkeypatch: pytest.MonkeyPatch) -> None:
+    own = redis_keys.like_shard("101")
+    seen = likes(monkeypatch, {own: {"0", "101"}, (own + 1) % 16: {"0"}}, "101")
+    assert (seen.loaded_shards, seen.cached, seen.stored_in_loaded, seen.stored) == (2, 1, 2, 16)
+    assert (seen.viewer_cached, seen.viewer_stored) == (True, False)
+    assert seen.counter is None  # not zero
+
+    elsewhere = likes(monkeypatch, {(own + 1) % 16: {"0"}}, "101")
+    assert elsewhere.viewer_cached is None and elsewhere.viewer_stored is False
 
 
 def test_a_group_that_never_committed_is_behind_not_up_to_date() -> None:

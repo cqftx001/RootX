@@ -280,6 +280,8 @@ ARGS: dict[str, dict[str, Any]] = {
     "check_inbox_membership": {"viewer_id": "1", "video_id": "3"},
     "check_outbox_membership": {"author_id": "2", "video_id": "3"},
     "check_pull_follow": {"viewer_id": "1", "author_id": "2"},
+    "get_like_consistency": {"video_id": "3", "viewer_id": "1"},
+    "get_compensation_status": {"video_id": "3"},
     "kafka_group_describe": {"group": GROUP},
     "mysql_top_digests": {},
     "mysql_explain": {"digest_id": DIGESTS[0]},
@@ -514,6 +516,7 @@ def test_a_broken_recorder_does_not_end_as_a_recording() -> None:
 
 def test_the_recorder_asks_the_same_in_every_scenario() -> None:
     """Every tool is covered, and nothing depends on what was injected."""
-    asked = {tool for tool, _ in [*rec.STANDING, *rec.questions(INCIDENT.subject)]}
+    own = [call for path in ("feed", "likes") for call in rec.questions(INCIDENT.subject, path)]
+    asked = {tool for tool, _ in [*rec.STANDING, *own]}
     assert asked | {"mysql_explain", "prom_query_range"} == TOOLS.keys()
     assert json.loads(json.dumps(rec.STANDING))  # plain values only

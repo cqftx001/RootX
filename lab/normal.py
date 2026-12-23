@@ -1,9 +1,11 @@
-"""N01: a PULL author's new video is not in the fan's inbox, and that is how it should be."""
+"""Two cases that look wrong and are not. N01: a PULL author's new video is not in the fan's inbox. N02: a
+like is in Redis and not yet in MySQL, here because the worker is being restarted."""
 
 import time
 from typing import Any
 
 from lab import probe, seed
+from lab.stages import LATE_SECONDS, Stage
 from lab.traffic import Client
 
 PAGE = 10
@@ -88,3 +90,12 @@ def judge(observed: dict[str, Any]) -> tuple[str, str]:
     if wrong := [name for name, value in EXPECTED.items() if observed.get(name) != value]:
         return "environment_failure", f"not the normal PULL path: {', '.join(wrong)}"
     return "control", "visible through the outbox, absent from the inbox"
+
+
+def judge_window(symptom: Stage) -> tuple[str, str]:
+    """Some likes had to wait for the worker, but none for as long as a user would call late."""
+    slowest = f"the slowest like took {symptom.delay_max or 0:.1f} s"
+    in_time = symptom.unseen == 0 and symptom.delay_max is not None and symptom.delay_max < LATE_SECONDS
+    if symptom.requests_failed or not in_time:
+        return "environment_failure", f"{slowest}, {symptom.unseen} were not seen: no harmless window"
+    return "control", slowest

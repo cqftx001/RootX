@@ -17,7 +17,7 @@ from typing import Any, Self
 
 from lab.clock import now
 from lab.config import STATE
-from lab.probe import GROUP, TOPIC
+from lab.probe import GROUP, LIKE_GROUP, LIKE_TOPIC, TOPIC
 from rootcause.contracts.base import ErrorCode, TimeWindow
 from rootcause.contracts.incident import Incident, ObservationContext, Scope, Subject
 from rootcause.contracts.snapshot import SamplingCost, SnapshotReading
@@ -56,8 +56,14 @@ def on_grid(at: datetime) -> datetime:
     return datetime.fromtimestamp(at.timestamp() // METRIC_GRID * METRIC_GRID, UTC)
 
 
-def questions(subject: Subject) -> list[Call]:
+def questions(subject: Subject, path: str = "feed") -> list[Call]:
     viewer, author, video = subject.viewer_id, subject.author_id, subject.video_id
+    if path == "likes":
+        return [
+            ("get_video_state", {"video_id": video}),
+            ("get_like_consistency", {"video_id": video, "viewer_id": viewer}),
+            ("get_compensation_status", {"video_id": video}),
+        ]
     return [
         ("get_video_state", {"video_id": video}),
         ("check_follow_relation", {"viewer_id": viewer, "author_id": author}),
@@ -81,12 +87,15 @@ class Recorder:
     """Runs from __enter__ until ``cut``. ``candidates`` names what a user could complain about by now, the
     latest last. A few of them are watched, so that the one in the end has a history."""
 
-    def __init__(self, backend: Backend, candidates: Callable[[], Sequence[Subject]]) -> None:
+    def __init__(
+        self, backend: Backend, candidates: Callable[[], Sequence[Subject]], path: str = "feed"
+    ) -> None:
         self.readings: list[SnapshotReading] = []
         self.watched: list[Subject] = []
         self.broken: str | None = None
         self._backend = backend
         self._candidates = candidates
+        self._path = path
         self._costs: dict[str, list[float]] = {}
         self._failed: Counter[str] = Counter()
         self._digests: list[str] = []
@@ -136,7 +145,7 @@ class Recorder:
             else:
                 calls = [call for call in calls if call[0] != tool]
         for subject in self.watched:
-            calls += [call for call in questions(subject) if call not in calls]
+            calls += [call for call in questions(subject, self._path) if call not in calls]
         jobs = [self._pool.submit(self._read, *call) for call in calls]
         jobs += [self._pool.submit(self._read_series, *series, metrics_until) for series in SERIES]
         for job in jobs:
@@ -207,7 +216,7 @@ class Recorder:
         incident = Incident(
             incident_id=incident_id,
             entry="complaint",
-            symptom="feed_missing",
+            symptom="like_gap" if self._path == "likes" else "feed_missing",
             observed_at=window.end,
             subject=complaint,
             context=context,
@@ -224,7 +233,7 @@ class Recorder:
             video_ids={complaint.video_id},
         )
         # Whatever else was watched is nobody's business, and out of scope anyway.
-        own = questions(complaint)
+        own = questions(complaint, self._path)
         personal = {tool for tool, _ in own}
         kept = [r for r in self.readings if r.tool not in personal or (r.tool, r.args) in own]
         sampling = {
@@ -262,22 +271,23 @@ def series_calls(window: TimeWindow, series: Sequence[tuple[str, str]] = SERIES)
     ]
 
 
-def gaps(recorded: snapshot.Snapshot, fan_out: bool = True) -> list[str]:
+def gaps(recorded: snapshot.Snapshot, fan_out: bool = True, path: str = "feed") -> list[str]:
     """What the diagnosis of any of the scenarios needs and this recording cannot answer.
 
     Without this, a recording of a dead data source would pass, since every question was asked. ``fan_out``:
     the load makes the worker page through followers, so MySQL has to know the statement and its plan."""
+    group, topic = (LIKE_GROUP, LIKE_TOPIC) if path == "likes" else (GROUP, TOPIC)
     needed = [
-        ("produce_rate", TOPIC),
-        ("consume_rate", GROUP),
-        ("group_lag", GROUP),
-        ("group_members", GROUP),
+        ("produce_rate", topic),
+        ("consume_rate", group),
+        ("group_lag", group),
+        ("group_members", group),
     ]
     needed += [("service_up", service) for service in sorted(INVENTORY.services)]
     calls = [
-        *questions(recorded.incident.subject),
-        ("kafka_group_describe", {"group": GROUP}),
-        ("mysql_table_indexes", {"table": "user_follow"}),
+        *questions(recorded.incident.subject, path),
+        ("kafka_group_describe", {"group": group}),
+        ("mysql_table_indexes", {"table": "interaction_like_record" if path == "likes" else "user_follow"}),
         ("change_log", {}),
     ]
     for window in (recorded.incident.baseline, recorded.incident.window):

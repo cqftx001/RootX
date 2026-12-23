@@ -1,2 +1,2 @@
 user default on >streamhub ~* &* +@all
-user rootcause_ro on >rootcause_ro resetchannels -@all +ping +info +command +cluster|slots +cluster|shards +cluster|nodes +cluster|myid +client|setinfo +client|setname +readonly (%R~inbox:* %R~outbox:* -@all +zscore +zcard +zrange) (%R~pull_follow:* -@all +sismember +scard) (%R~fanout_mode:* -@all +get) (%R~feed:deleted:* -@all +exists)
+user rootcause_ro on >rootcause_ro resetchannels -@all +ping +info +command +cluster|slots +cluster|shards +cluster|nodes +cluster|myid +client|setinfo +client|setname +readonly (%R~inbox:* %R~outbox:* -@all +zscore +zcard +zrange) (%R~pull_follow:* -@all +sismember +scard) (%R~like:* -@all +sismember +scard) (%R~fanout_mode:* -@all +get) (%R~feed:deleted:* -@all +exists)

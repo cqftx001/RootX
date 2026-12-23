@@ -1,4 +1,5 @@
-"""Fixed business load through StreamHub's own API: authors publish, fans read their following feed.
+"""Fixed business load through StreamHub's own API: authors publish, fans read their following feed. Or fans
+like videos, and read the list of what they liked.
 
 Both run open loop: a slow server does not slow the arrivals down, so it cannot hide its own delay. If the
 generator itself cannot keep up, it says so in `broken` and the run is void.
@@ -13,7 +14,7 @@ from typing import Any, Literal, Self
 
 import httpx
 
-from lab import seed
+from lab import probe, seed
 from lab.clock import now
 from lab.config import SERVICE_PORTS
 
@@ -76,6 +77,16 @@ class Client:
         response.raise_for_status()
         return response.json()["data"]
 
+    def like(self, user: int, video: str) -> None:
+        self._http.post(f"/videos/{video}/like", headers=self._headers(user)).raise_for_status()
+
+    def liked(self, user: int, cursor: str | None = None, size: int = 10) -> dict[str, Any]:
+        """StreamHub reads this list from MySQL, so a like is missing here until the worker stored it."""
+        params = {"size": size} | ({"cursor": cursor} if cursor else {})
+        response = self._http.get("/users/me/likes", params=params, headers=self._headers(user))
+        response.raise_for_status()
+        return response.json()["data"]
+
     def close(self) -> None:
         self._http.close()
 
@@ -109,6 +120,7 @@ class Traffic:
 
     def __enter__(self) -> Self:
         self._client = Client([*self._authors, *seed.READERS])
+        self._prepare()
         # Separate workers: slow reads must not delay the publications, or the other way round.
         self._pools = [ThreadPoolExecutor(WORKERS) for _ in range(2)]
         authors, readers = rounds(self._authors), rounds(seed.READERS)
@@ -132,6 +144,12 @@ class Traffic:
             thread.start()
             self._threads.append(thread)
         return self
+
+    def _prepare(self) -> None:
+        self._redis = seed.app_redis()
+
+    def _list(self, user: int, cursor: str | None, size: int) -> dict[str, Any]:
+        return self._client.feed(user, cursor, size)
 
     def __exit__(self, *_: object) -> None:
         self._stop.set()
@@ -173,11 +191,7 @@ class Traffic:
             self._stop.wait(max(0, due - now()))
 
     def _publish(self, author: int, at: float) -> Callable[[], None]:
-        tracked = not self._tracked or at - self._tracked[-1].at >= 0.2 - 1e-6
-        publication = Publication(author, self._last_fan[author], at, tracked)
-        self.publications.append(publication)
-        if tracked:
-            self._tracked.append(publication)
+        publication = self._plan(author, self._last_fan[author], at)
 
         def send() -> None:
             try:
@@ -188,6 +202,14 @@ class Traffic:
 
         return send
 
+    def _plan(self, author: int, fan: int, at: float) -> Publication:
+        tracked = not self._tracked or at - self._tracked[-1].at >= 0.2 - 1e-6
+        publication = Publication(author, fan, at, tracked)
+        self.publications.append(publication)
+        if tracked:
+            self._tracked.append(publication)
+        return publication
+
     def _read(self, user: int, at: float) -> Callable[[], None]:
         read = Read(at)
         self.reads.append(read)
@@ -197,7 +219,7 @@ class Traffic:
             cursor = None
             try:
                 for _ in range(FEED_PAGES):
-                    page = self._client.feed(user, cursor, FEED_PAGE)
+                    page = self._list(user, cursor, FEED_PAGE)
                     answered = now()
                     if read.ms is None:
                         read.ms = (answered - at) * 1000
@@ -217,16 +239,56 @@ class Traffic:
         return send
 
     def _probe(self) -> None:
-        redis = seed.app_redis()
         while not self._stop.wait(0.2):
             pending = [p for p in list(self._tracked) if p.video and p.delivered_at is None]
-            if not pending:
-                continue
-            pipeline = redis.pipeline()
-            for p in pending:
-                pipeline.zscore(f"inbox:{p.fan}" if self.mode == "PUSH" else f"outbox:{p.author}", p.video)
-            scores = pipeline.execute()
-            answered = now()
-            for p, score in zip(pending, scores, strict=True):
-                if score is not None:
-                    p.delivered_at = answered
+            if pending:
+                self._look(pending)
+
+    def _look(self, pending: list[Publication]) -> None:
+        pipeline = self._redis.pipeline()
+        for p in pending:
+            pipeline.zscore(f"inbox:{p.fan}" if self.mode == "PUSH" else f"outbox:{p.author}", p.video)
+        scores = pipeline.execute()
+        answered = now()
+        for p, score in zip(pending, scores, strict=True):
+            if score is not None:
+                p.delivered_at = answered
+
+
+class LikeTraffic(Traffic):
+    """The same shape for likes: a "publication" is a like, delivered once MySQL has it, and seen once it is
+    in the user's own list. Every like is a new relation; a second one would change nothing."""
+
+    VIDEOS = 200  # times ten readers: enough for 16 minutes at two likes per second
+
+    def __init__(self, like_rate: float, read_rate: float) -> None:
+        super().__init__("PULL", like_rate, read_rate)  # a PULL author's video costs no fan-out
+
+    def _prepare(self) -> None:
+        authors = [self._authors[i % len(self._authors)] for i in range(self.VIDEOS)]
+        with ThreadPoolExecutor(4) as pool:
+            videos = list(zip(authors, pool.map(self._client.publish, authors), strict=True))
+        self._pairs = ((author, video, fan) for author, video in videos for fan in seed.READERS)
+
+    def _list(self, user: int, cursor: str | None, size: int) -> dict[str, Any]:
+        return self._client.liked(user, cursor, size)
+
+    def _publish(self, _: int, at: float) -> Callable[[], None]:
+        author, video, fan = next(self._pairs)
+        like = self._plan(author, fan, at)
+
+        def send() -> None:
+            try:
+                self._client.like(fan, video)
+                like.video, like.accepted_at = video, now()
+            except httpx.HTTPError:
+                like.rejected = True
+
+        return send
+
+    def _look(self, pending: list[Publication]) -> None:
+        stored = probe.stored_likes([(p.video, p.fan) for p in pending if p.video])
+        answered = now()
+        for p in pending:
+            if (p.video, p.fan) in stored:
+                p.delivered_at = answered
