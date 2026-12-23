@@ -39,14 +39,16 @@ class Facts:
         ]
 
     def values(self, metric: str, target: str, window: TimeWindow) -> list[float]:
-        return [
-            sample.value
+        """In the order of time, each instant once, however the window was split over the evidence."""
+        samples = {
+            sample.at: sample.value
             for f in self._facts
             if f.tool == "prom_query_range"
             and (f.args.metric, f.args.target) == (metric, target)
             and _within(f.args.window, window)
             for sample in f.data.samples
-        ]
+        }
+        return [samples[at] for at in sorted(samples)]
 
     def before(self, metric: str, target: str) -> list[float]:
         return self.values(metric, target, self._incident.baseline)
@@ -60,12 +62,16 @@ class Facts:
         return fmean(during) / fmean(before) if before and during and fmean(before) else None
 
     def rows_per_page(self, window: TimeWindow) -> float | None:
-        for f in self._facts:
-            if f.tool == "mysql_top_digests" and f.args.window and _within(f.args.window, window):
-                for row in f.data.digests:
-                    if row.statement.startswith(FOLLOWER_PAGE) and row.executions:
-                        return row.rows_examined / row.executions
-        return None
+        """From the evidence that saw most of them, if there are several pieces."""
+        rows = [
+            row
+            for f in self._facts
+            if f.tool == "mysql_top_digests" and f.args.window and _within(f.args.window, window)
+            for row in f.data.digests
+            if row.statement.startswith(FOLLOWER_PAGE) and row.executions
+        ]
+        most = max(rows, key=lambda row: row.executions, default=None)
+        return most.rows_examined / most.executions if most else None
 
     def page_growth(self) -> float | None:
         before = self.rows_per_page(self._incident.baseline)
@@ -137,8 +143,9 @@ def _ends_at_zero(metric: str, target: str) -> Check:
 
 
 def _lag_grows(f: Facts) -> bool:
-    lag = f.during("group_lag", GROUP)
-    return len(lag) > 1 and lag[-1] > lag[0]
+    """By five seconds of normal traffic at least, as the lab demands of a surge."""
+    lag, before = f.during("group_lag", GROUP), f.before("produce_rate", TOPIC)
+    return len(lag) > 1 and bool(before) and lag[-1] - lag[0] >= 5 * fmean(before)
 
 
 def _consumes_less(f: Facts) -> bool:
@@ -192,7 +199,7 @@ RULES: dict[str, Rules] = {
         accepted=(
             {
                 "prom_query_range:produce_rate": lambda f: _at_least(f.ratio("produce_rate", TOPIC), 2),
-                "prom_query_range:consume_rate": lambda f: _at_least(f.ratio("consume_rate", GROUP), 0.9),
+                "prom_query_range:consume_rate": lambda f: _at_least(f.ratio("consume_rate", GROUP), 1),
                 "prom_query_range:group_lag": _lag_grows,
             },
         ),
@@ -227,7 +234,7 @@ def only_unrelated_changes(kind: str, facts: Facts) -> bool:
 
 
 # What a report has to cite to reject an explanation that fits at first sight.
-REFUTES: dict[str, Check] = {"traffic.surge": _consumes_less}
+REFUTES: dict[tuple[str, str], Check] = {("traffic.surge", TOPIC): _consumes_less}
 
 
 def confirmed(rules: Rules, facts: Facts) -> bool:

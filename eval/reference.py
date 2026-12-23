@@ -92,8 +92,9 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
     work.ask("plan", "mysql_explain", digest_id=page)
     # With the metrics hidden, "consumed" is the evidence that they are.
     rejected = [
-        {"hyp_id": kind, "type": kind, "reason": "reference", "evidence_ids": work.cite("consumed")}
-        for kind in sample.case.rule_out
+        {"hyp_id": kind, "type": kind, "target": target, "reason": "reference"}
+        | {"evidence_ids": work.cite("consumed")}
+        for kind, target in sample.case.rule_out
     ]
     return _fault(
         work,

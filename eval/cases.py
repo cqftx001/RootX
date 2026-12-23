@@ -12,7 +12,7 @@ class Case:
     params: dict[str, Any] = field(default_factory=dict)  # of the experiment, besides record=true
     hidden: tuple[str, ...] = ()  # sources the replay withholds
     top_confidence: str = "high"  # the most that is justified with what is hidden
-    rule_out: tuple[str, ...] = ()  # tempting explanations the report has to reject explicitly
+    rule_out: tuple[tuple[str, str], ...] = ()  # tempting explanations the report has to reject explicitly
 
     @property
     def kind(self) -> str:
@@ -21,7 +21,7 @@ class Case:
 
 # There are no logs in the lab, so the missing source of S8a is the metrics (docs/execution/T0.7.md).
 _NO_METRICS: dict[str, Any] = {"hidden": ("prometheus",), "top_confidence": "medium"}
-_PEAK: dict[str, Any] = {"rule_out": ("traffic.surge",)}
+_PEAK: dict[str, Any] = {"rule_out": (("traffic.surge", "video.published"),)}
 
 CASES = (
     Case("F01-1", "missing_index", {"seed": 1, "log_change": True, "unrelated_changes": 2}),

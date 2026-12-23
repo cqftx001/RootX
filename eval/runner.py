@@ -10,7 +10,7 @@ from pydantic import JsonValue
 
 from eval.oracle import LIMIT, Call, Submission
 from eval.samples import Sample
-from rootcause.contracts.base import ToolResult
+from rootcause.contracts.base import ErrorCode, ToolResult
 from rootcause.contracts.diagnosis import RootCauseReport
 from rootcause.contracts.incident import Incident
 from rootcause.tools.budget import BudgetMeter
@@ -26,8 +26,10 @@ class TracedToolbox(Toolbox):
         self.calls: list[Call] = []
 
     def call(self, tool: str, args: dict[str, JsonValue]) -> ToolResult[Any]:
-        self.calls.append(Call(tool, args))
-        return super().call(tool, args)
+        result = super().call(tool, args)
+        if not (result.error and result.error.code is ErrorCode.BUDGET_EXCEEDED):  # that one never ran
+            self.calls.append(Call(tool, args))
+        return result
 
 
 def run(strategy: Strategy, sample: Sample) -> Submission:
@@ -43,4 +45,6 @@ def run(strategy: Strategy, sample: Sample) -> Submission:
     started = time.monotonic()
     report = strategy(incident, box)
     elapsed = int((time.monotonic() - started) * 1000)
-    return Submission(run_id, report, tuple(box.calls), tuple(box.evidence.values()), elapsed)
+    return Submission(
+        run_id, report, tuple(box.calls), tuple(box.evidence.values()), box.budget.left(), elapsed
+    )

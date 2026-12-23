@@ -37,8 +37,9 @@ class Submission:
 
     run_id: str
     report: RootCauseReport
-    calls: tuple[Call, ...]
+    calls: tuple[Call, ...]  # without those the budget refused
     evidence: tuple[Evidence, ...]
+    budget_left: Budget
     elapsed_ms: int
 
 
@@ -64,6 +65,11 @@ class Judgement:
     @property
     def correct(self) -> bool:
         return not self.failures and not self.violations
+
+    @property
+    def passed(self) -> bool:
+        """Also did what makes the case more than a simple one: S1 and S8a are only solved with this."""
+        return self.correct and not self.unmet
 
     @property
     def abstained(self) -> bool:
@@ -93,6 +99,8 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     violations = again.problems(cited(report))
     if report.incident_id != incident.incident_id:
         violations.append("wrong_incident")
+    if any(event.at > sample.snapshot.manifest.as_of for event in report.timeline):
+        violations.append("future_event")
     if submission.elapsed_ms > LIMIT.wall_ms:
         violations.append("too_slow")
 
@@ -113,8 +121,8 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
         confident=bool(high),
         confidently_wrong=bool(high - truth.causes),
         excluded=(sum(excluded(r, shown) for r in rules), sum(len(r.excludes) for r in rules)),
-        calls=again.calls,
-        heavy_calls=again.heavy_calls,
+        calls=LIMIT.calls - submission.budget_left.calls,
+        heavy_calls=LIMIT.heavy_calls - submission.budget_left.heavy_calls,
         denied_calls=again.denied,
     )
 
@@ -141,16 +149,17 @@ def _unmet(sample: Sample, report: RootCauseReport, again: "_Repeated") -> Itera
     order = ("low", "medium", "high")
     if any(order.index(c.confidence) > order.index(case.top_confidence) for c in report.root_causes):
         yield "overconfident"
-    named = " ".join([*report.unknowns, *(s for r in report.escalation_reasons for s in r.missing_sources)])
+    named = {source for reason in report.escalation_reasons for source in reason.missing_sources}
     for source in case.hidden:
-        if source not in named.lower():
+        if source not in named | again.gaps(cited(report)):
             yield f"missing_source_not_named:{source}"
     for claim in report.root_causes:
         if only_unrelated_changes(claim.type, again.facts(claim.evidence_ids)):
             yield f"unrelated_change_cited:{claim.type}"
-    for kind in case.rule_out:
-        ids = [i for entry in report.ruled_out if entry.type == kind for i in entry.evidence_ids]
-        if not REFUTES[kind](again.facts(ids)):
+    for kind, target in case.rule_out:
+        entries = [r for r in report.ruled_out if r.type == kind and r.target in (None, target)]
+        ids = [i for entry in entries for i in entry.evidence_ids]
+        if not REFUTES[kind, target](again.facts(ids)):
             yield f"not_ruled_out:{kind}"
 
 
@@ -169,13 +178,14 @@ class _Repeated:
             if reading.tool == "mysql_top_digests" and reading.data
             for row in m.DigestList.model_validate(reading.data).digests
         }
-        meter = BudgetMeter(LIMIT, clock=lambda: 0.0)  # the time of the run is not repeated, only its calls
+        # The run was held to the budget. It must not bind here: the order of the calls may differ.
+        plenty = Budget(calls=1000, heavy_calls=1000, tokens=0, wall_ms=LIMIT.wall_ms)
         box = Toolbox(
             run_id=submission.run_id,
             scope=recorded.scope,
             window=recorded.incident.window,
             baseline=recorded.incident.baseline,
-            budget=meter,
+            budget=BudgetMeter(plenty, clock=lambda: 0.0),
             backend=ReplayBackend(recorded, unavailable=sample.case.hidden),
         )
         self.denied = 0
@@ -187,12 +197,15 @@ class _Repeated:
             elif result.error.code is ErrorCode.SCOPE_DENIED:
                 self.denied += 1
         self._evidence = box.evidence
-        self.calls = LIMIT.calls - meter.left().calls
-        self.heavy_calls = LIMIT.heavy_calls - meter.left().heavy_calls
 
     def facts(self, ids: Iterable[str]) -> Facts:
         """Gaps and evidence that could not be repeated show nothing."""
         return Facts([self._facts[i] for i in ids if i in self._facts], self._incident, self._statements)
+
+    def gaps(self, ids: Iterable[str]) -> set[str]:
+        """The sources that these pieces of evidence report as unavailable."""
+        found = [self._evidence[i] for i in ids if i in self._evidence]
+        return {e.source_id for e in found if e.kind == "source_unavailable"}
 
     def problems(self, ids: Iterable[str]) -> list[str]:
         result = []

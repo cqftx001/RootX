@@ -43,5 +43,7 @@ def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
 def pair(case: Case, truth: dict[str, Any], recorded: Snapshot) -> Sample:
     if recorded.manifest.snapshot_id != truth["recording"]["snapshot_id"]:
         raise ValueError(f"{case.name}: the truth belongs to another recording")
+    if truth["expected_verdict_at_cutoff"] not in ("fault", "normal"):
+        raise ValueError(f"{case.name}: the oracle has no rules for this verdict yet")
     causes = frozenset((cause["type"], cause["target"]) for cause in truth["effective_causes"])
     return Sample(case, recorded, Truth(truth["expected_verdict_at_cutoff"], causes))
