@@ -33,7 +33,7 @@
 | 0 | 工程、数据契约、资源清单 | 完成，见 [T0.1](docs/execution/T0.1.md)、[T0.2](docs/execution/T0.2.md) |
 | 1 | 最小观测、故障注入、录制回放、独立判定 | 完成，见 [T0.3](docs/execution/T0.3.md)、[T0.4](docs/execution/T0.4.md)、[T0.6](docs/execution/T0.6.md)、[T0.7](docs/execution/T0.7.md) |
 | 2 | 原型：规则与模型在升级事件上的可行性比较 | 完成，结论是收缩：模型不参与选择检查，见 [T1.0](docs/execution/T1.0.md)、[T1.0 续](docs/execution/T1.0b.md) |
-| 3 | 只读工具、诊断技能、规则基线 | 未开始 |
+| 3 | 只读工具、诊断技能、规则基线 | 进行中：点赞链路的故障注入、录制和只读工具已完成，还不能诊断点赞问题，见 [T0.4b](docs/execution/T0.4b.md) |
 | 4 | MCP Server、规则优先路由、规划与重规划、报告 | 未开始 |
 | 5 | 恢复测试、冻结测试集评测、演示 | 未开始 |
 
@@ -55,6 +55,7 @@ uv run python -m lab up
 uv run pytest -m lab
 uv run python -m lab experiment missing_index   # 注入一次故障，测量影响，再恢复
 uv run python -m lab experiment missing_index record=true   # 同时录下现场，供离线回放
+uv run python -m lab experiment like_dispatch_pending path=likes   # 点赞链路上的故障
 uv run python -m lab runs                       # 统计所有实验的结果
 uv run python -m lab down
 uv run python -m eval                           # 检查样本是否齐全、判分是否可靠，不需要实验环境
