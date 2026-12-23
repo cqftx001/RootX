@@ -1,6 +1,5 @@
 """How an experiment is judged, undone and counted. No Docker needed."""
 
-import contextlib
 import json
 import os
 import signal
@@ -714,12 +713,26 @@ def test_a_complaint_is_about_something_published_during_the_symptom() -> None:
 def test_a_failed_recording_does_not_cut_the_recovery_short(
     fault: FakeFault, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def lost(*_: object) -> None:
-        raise EnvironmentFailure("the recording lacks everything")
+    class Recorder:
+        def __init__(self, *_: object) -> None:
+            pass
 
-    monkeypatch.setattr(experiment, "Recorder", lambda *_: contextlib.nullcontext(object()))
-    monkeypatch.setattr(experiment.Run, "_cut_traffic", lost)
-    monkeypatch.setattr(experiment.Run, "_stage", lambda _, name, *__: BASELINE)
+        def __enter__(self) -> None:
+            pass
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def cut(self, _: object) -> None:
+            raise PermissionError(13, "the disk lacks everything")
+
+    monkeypatch.setattr(experiment, "Recorder", Recorder)
+
+    def measure(self: experiment.Run, *_: object) -> Stage:
+        self.stages.append(BASELINE)
+        return BASELINE
+
+    monkeypatch.setattr(experiment.Run, "_stage", measure)
     truth = experiment.Run("worker_down", Params(record=True), nothing).execute()
     assert truth["validity"] == "environment_failure" and "lacks everything" in truth["reason"]
     assert truth["recording"] is None and truth["recovery_confirmed"]

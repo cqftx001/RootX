@@ -450,6 +450,33 @@ def test_a_recording_of_a_dead_source_is_noticed(record: Record) -> None:
     assert not any(gap.startswith("kafka_group_describe") for gap in missing)
 
 
+def test_a_follower_query_without_a_history_is_noticed(record: Record) -> None:
+    page = digests(0, (DIGESTS[0], 9, 9, -9)).data["digests"][0] | {
+        "statement": f"{rec.FOLLOWER_PAGE} LIMIT ?"
+    }
+    totals = ((0, 9, -9), (29, 20, -9), (59, 1, 40))  # reset at 40
+    rows = [
+        reading(
+            "mysql_top_digests",
+            {"limit": 20},
+            t,
+            {
+                "digests": [
+                    page | {"executions": n, "rows_examined": n * 10, "first_seen": at(first).isoformat()}
+                ]
+            },
+        )
+        for t, n, first in totals
+    ]
+    explain = {"digest_id": DIGESTS[0]}
+    access = {"table": "t", "access_type": "ALL", "key": None, "possible_keys": []}
+    unknown = {"rows_examined_per_scan": None, "filtered_percent": None}
+    old = reading("mysql_explain", explain, 20, explain | {"accesses": [access | unknown]})
+    missing = rec.gaps(record(old, *rows))
+    assert "mysql_top_digests: the follower query is unknown in the window" in missing
+    assert "mysql_explain: no plan of the follower query from the window" in missing
+
+
 def test_a_broken_recorder_does_not_end_as_a_recording() -> None:
     def fail() -> list[Subject]:
         raise KeyError("no traffic")

@@ -400,12 +400,13 @@ class Run:
                 window=TimeWindow(start=moment(symptom.start), end=end),
                 as_of=as_of,
             )
+            missing = gaps(recorded, self.params.mode == "PUSH")
+            compared = compare(recorded, LiveBackend(agent_settings()))
+            write_json(self.folder / "live_check.json", compared)
         except (RuntimeError, SnapshotError, OSError, ValueError) as error:
             raise EnvironmentFailure(f"the recording failed: {error}") from error
-        if missing := gaps(recorded, self.params.mode == "PUSH"):
+        if missing:
             raise EnvironmentFailure(f"the recording lacks {'; '.join(missing)}")
-        compared = compare(recorded, LiveBackend(agent_settings()))
-        write_json(self.folder / "live_check.json", compared)
         self.recording = {
             "snapshot_id": recorded.manifest.snapshot_id,
             "as_of": iso(as_of.timestamp()),
@@ -440,7 +441,6 @@ class Run:
         if self.params.peak_rate:
             traffic.publish_rate = self.params.peak_rate
         try:
-            self.symptom_from = now()
             symptom = self._stage("symptom", self.params.hold, source, traffic)
             if recorder:  # still under the same load
                 try:
@@ -458,6 +458,8 @@ class Run:
     def _stage(self, name: str, seconds: float, source: Probe, traffic: Traffic) -> Stage:
         costs = [probe.follower_page()]
         readings = [source.reading()]
+        if name == "symptom":
+            self.symptom_from = readings[0].at
         try:
             if traffic.mode == "PUSH":
                 self.plans[name] = probe.follower_plan(seed.PUSH_AUTHORS[0])

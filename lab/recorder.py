@@ -282,13 +282,17 @@ def gaps(recorded: snapshot.Snapshot, fan_out: bool = True) -> list[str]:
     failed = [(call, answer) for call in calls if "error" in (answer := _answer(replay, call))]
     missing = [f"{tool} {args.get('metric', '')}: {answer['error']}" for (tool, args), answer in failed]
     if fan_out:
-        baseline = recorded.incident.baseline.model_dump(mode="json")
-        rows = _answer(replay, ("mysql_top_digests", {"limit": 20, "window": baseline})).get("digests", [])
-        page = [r for r in rows if r["statement"].startswith(FOLLOWER_PAGE) and r["executions"]]
+        spans = [w.model_dump(mode="json") for w in (recorded.incident.baseline, recorded.incident.window)]
+        before, during = (_answer(replay, ("mysql_top_digests", {"limit": 20, "window": w})) for w in spans)
+        rows = before.get("digests", [])
+        page = [r["digest_id"] for r in rows if r["statement"].startswith(FOLLOWER_PAGE) and r["executions"]]
         if not page:
-            missing.append("mysql_top_digests: no follower query in the baseline")
-        elif "error" in (plan := _answer(replay, ("mysql_explain", {"digest_id": page[0]["digest_id"]}))):
-            missing.append(f"mysql_explain of the follower query: {plan['error']}")
+            return [*missing, "mysql_top_digests: no follower query in the baseline"]
+        if page[0] not in {r["digest_id"] for r in during.get("digests", [])}:  # zero executions are fine
+            missing.append("mysql_top_digests: the follower query is unknown in the window")
+        plan = _answer(replay, ("mysql_explain", {"digest_id": page[0]}))
+        if "error" in plan or plan["observed_at"] < recorded.incident.window.start:
+            missing.append("mysql_explain: no plan of the follower query from the window")
     return missing
 
 
@@ -327,7 +331,7 @@ def compare(recorded: snapshot.Snapshot, live: Backend) -> list[dict[str, Any]]:
         sides = {"live": now_live, "replay": then}
         about = {
             name: {side: str(a[name]) if name in a else None for side, a in sides.items()}
-            for name in ("error", "observed_at", "complete")
+            for name in ("error", "no_data", "observed_at", "complete")
         }
         # The times differ by design. That a side is incomplete is a difference like any other.
         fields = sorted(k for k in then.keys() & now_live.keys() - {"observed_at"} if then[k] != now_live[k])
