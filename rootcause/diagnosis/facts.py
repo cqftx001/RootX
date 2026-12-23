@@ -145,6 +145,17 @@ def pull_entry_missing(case: Casebook) -> Fact:
     return Fact(not pull.data.present, ids_of(pull)) if pull else UNKNOWN
 
 
+def follow_settled(case: Casebook) -> Fact:
+    """The set of PULL authors follows the relation in MySQL with a delay. Just after a follow it may still
+    lack the author without anything being wrong."""
+    relation, pull = _subject(case)[1], _subject(case)[5]
+    if relation is None or pull is None or relation.data.since is None:
+        return UNKNOWN
+    looked = case.tools.evidence[pull.evidence_ids[0]].observed_at
+    settled = looked - relation.data.since >= timedelta(seconds=LIMITS.settling_seconds)
+    return Fact(settled, ids_of(relation, pull))
+
+
 def not_in_inbox(case: Casebook) -> Fact:
     inbox = _subject(case)[3]
     return Fact(not inbox.data.present, ids_of(inbox)) if inbox else UNKNOWN
@@ -164,6 +175,12 @@ def waits_in_outbox(case: Casebook) -> Fact:
 def consumer_gone(case: Casebook) -> Fact:
     group = case.look("kafka_group_describe", group=GROUP)
     return Fact(group.data.members == 0, ids_of(group)) if group else UNKNOWN
+
+
+def work_queued(case: Casebook) -> Fact:
+    """If everything is consumed, the video is, too, and the consumer is not what it waits for."""
+    group = case.look("kafka_group_describe", group=GROUP)
+    return Fact(group.data.lag > 0, ids_of(group)) if group else UNKNOWN
 
 
 def consumer_checked(case: Casebook) -> Fact:

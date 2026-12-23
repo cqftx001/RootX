@@ -7,6 +7,7 @@
 
 [limits]
 delivery_seconds = 5    # from publishing to the inbox; healthy deliveries took 1.9 seconds at most
+settling_seconds = 10   # from a follow to the set of PULL authors, which the worker fills like the others here
 storing_seconds = 10    # from Redis to MySQL; a routine restart of the worker took 4 seconds at most
 outage_seconds = 10     # the worker has to be gone that long: a routine restart took 4 seconds at most
 covered = 0.8           # of the samples of a window have to be there for an average
@@ -21,7 +22,7 @@ similar = 2.0           # below that, the page costs what it always did
 # Tried in this order. The first one that fits names the only cause that is examined.
 # A step without checks needs nothing but the state of the video, its author and the viewer.
 [[feed_missing.steps]]
-when = ["waits_in_outbox", "pull_entry_missing"]
+when = ["waits_in_outbox", "pull_entry_missing", "follow_settled"]
 cause = "feed.pull_relation_gap"
 
 [[feed_missing.steps]]
@@ -56,8 +57,8 @@ refuted_by = ["not index_missing", "page_unchanged", "consumption_held", "waits_
 type = "kafka.consumer_down"
 target = "streamhub-worker"
 title = "分发消费组没有成员，worker 已停止"
-needs = ["undelivered", "consumer_gone", "worker_stopped"]
-refuted_by = ["not consumer_gone", "waits_in_outbox"]
+needs = ["undelivered", "consumer_gone", "worker_stopped", "work_queued"]
+refuted_by = ["not consumer_gone", "not work_queued", "waits_in_outbox"]
 
 [[feed_missing.causes]]
 type = "traffic.surge"
@@ -70,7 +71,7 @@ refuted_by = ["not arrivals_rose", "consumption_fell", "consumer_gone", "waits_i
 type = "feed.pull_relation_gap"
 target = "pull_follow"
 title = "粉丝仍关注 PULL 作者，但拉取集合里缺少这个作者"
-needs = ["entitled", "asked_for_newest", "author_pulls", "in_outbox", "pull_entry_missing", "not_in_inbox"]
+needs = ["entitled", "asked_for_newest", "author_pulls", "in_outbox", "pull_entry_missing", "not_in_inbox", "follow_settled"]
 refuted_by = ["not author_pulls", "not pull_entry_missing", "not not_in_inbox"]
 
 # ---- a like is missing from the user's list ----

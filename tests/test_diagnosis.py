@@ -4,11 +4,25 @@ import json
 from typing import Any
 
 import pytest
-from scenes import FANOUT, PAGE, TWO, WHO, Make, at, author_mode, reading, scene, series, statements
+from scenes import (
+    FANOUT,
+    PAGE,
+    TWO,
+    WHO,
+    Make,
+    at,
+    author_mode,
+    group,
+    queued,
+    reading,
+    scene,
+    series,
+    statements,
+)
 
 from eval.cases import TIGHT
 from eval.compare import attempt, strategies
-from eval.facts import TOPIC, WORKER
+from eval.facts import GROUP, TOPIC, WORKER
 from eval.oracle import LIMIT, judge
 from eval.runner import run
 from eval.samples import Sample
@@ -316,6 +330,20 @@ def test_a_lost_pull_relation_needs_no_look_at_the_fan_out(make: Make, budget: B
     result = run(lambda incident, box: diagnose(incident, box), sample)
     assert judge(sample, result).passed and result.report.route == "rules"
     assert {call.tool for call in result.calls}.isdisjoint({"kafka_group_describe", "prom_query_range"})
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES.values())
+def test_a_follow_that_is_seconds_old_is_no_lost_relation(make: Make, strategy: Any) -> None:
+    fresh = reading("check_follow_relation", WHO, 60, {"following": True, "since": at(55).isoformat()})
+    readings = [*without("pull_relation_gap", "check_follow_relation"), fresh]
+    assert run(strategy, make("pull_relation_gap", readings)).report.verdict == "unknown"
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES.values())
+def test_a_worker_with_nothing_left_to_do_did_not_keep_the_video(make: Make, strategy: Any) -> None:
+    done = reading("kafka_group_describe", {"group": GROUP}, 60, group(0, queued(0)))
+    readings = [*without("worker_down", "kafka_group_describe"), done]
+    assert run(strategy, make("worker_down", readings)).report.verdict == "unknown"
 
 
 @pytest.mark.parametrize("strategy", STRATEGIES.values())

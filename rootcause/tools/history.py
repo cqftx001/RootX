@@ -86,12 +86,12 @@ def _read(line: bytes) -> SnapshotReading:
 def _ask(backend: Backend) -> SnapshotReading:
     """A failure is kept, too. Otherwise an older reading would pass for the one that is missing."""
     about = {"tool": TOOL, "args": ARGS.model_dump(mode="json")}
+    asked_at = backend.now()  # what a failed reading is about: until then the last one was good
     try:
         seen = backend.run(TOOL, ARGS, PERIOD / 3)
     except ToolFailure as failure:
-        at = backend.now()
         wrong = {"error": failure.code, "message": failure.message, "no_data": failure.no_data}
-        return SnapshotReading(**about, observed_at=at, available_at=at, **wrong)
+        return SnapshotReading(**about, observed_at=asked_at, available_at=backend.now(), **wrong)
     return SnapshotReading(
         **about,
         observed_at=seen.observed_at,

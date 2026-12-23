@@ -13,6 +13,7 @@ from rootcause.contracts.diagnosis import RootCauseType
 
 class Limits(ContractModel):
     delivery_seconds: float = Field(gt=0)
+    settling_seconds: float = Field(gt=0)
     storing_seconds: float = Field(gt=0)
     outage_seconds: float = Field(gt=0)
     covered: float = Field(gt=0, le=1)

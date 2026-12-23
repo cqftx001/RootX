@@ -87,7 +87,7 @@ def scene(scenario: str) -> list[SnapshotReading]:
     video = {"exists": True, "author_id": "2", "status": "PUBLISHED", "published_at": at(40).isoformat()}
     return [
         reading("get_video_state", {"video_id": "3"}, 60, video),
-        reading("check_follow_relation", who, 60, {"following": True}),
+        reading("check_follow_relation", who, 60, {"following": True, "since": at(-900).isoformat()}),
         reading("get_fanout_mode", {"author_id": "2"}, 60, author_mode("PULL" if pull else "PUSH")),
         reading(
             "check_inbox_membership", {"viewer_id": "1", "video_id": "3"}, 60, timeline | {"present": there}
@@ -96,7 +96,9 @@ def scene(scenario: str) -> list[SnapshotReading]:
         reading(
             "check_outbox_membership", {"author_id": "2", "video_id": "3"}, 60, timeline | {"present": pull}
         ),
-        reading("kafka_group_describe", {"group": GROUP}, 60, group(0 if down else 1)),
+        reading(
+            "kafka_group_describe", {"group": GROUP}, 60, group(0 if down else 1, queued(60 if late else 0))
+        ),
         reading(
             "mysql_table_indexes",
             {"table": "user_follow"},
@@ -143,8 +145,7 @@ def waiting(pending: int, since: float = 35) -> SnapshotReading:
 
 
 def writers(members: int, lag: int = 0) -> SnapshotReading:
-    partitions = [{"partition": 0, "start": 0, "end": 100, "committed": 100 - lag}]
-    return reading("kafka_group_describe", {"group": LIKE_GROUP}, 60, group(members, partitions))
+    return reading("kafka_group_describe", {"group": LIKE_GROUP}, 60, group(members, queued(lag)))
 
 
 def like_scene(scenario: str) -> list[SnapshotReading]:
@@ -176,6 +177,10 @@ def record_like(tmp_path: Path, scenario: str, *replaced: SnapshotReading, **cas
 
 def author_mode(mode: str) -> dict[str, Any]:
     return {"stored_mode": mode, "cached_mode": mode, "upgrade_requested": False, "follower_count": 9}
+
+
+def queued(lag: int) -> list[dict[str, int]]:
+    return [{"partition": 0, "start": 0, "end": 100, "committed": 100 - lag}]
 
 
 def group(members: int, partitions: list[dict[str, int]] | None = None) -> dict[str, Any]:

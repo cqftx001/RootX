@@ -12,7 +12,7 @@ from rootcause.diagnosis.verify import HYPOTHESES, verify
 
 # What each check can establish, by the names in ``verify``.
 SHOWS = {
-    "consumer_group": {"consumer_gone", "consumer_checked"},
+    "consumer_group": {"consumer_gone", "consumer_checked", "work_queued"},
     "worker_up": {"worker_stopped"},
     "arrivals": {"arrivals_surged"},
     "consumption": {"consumption_held", "consumption_fell"},

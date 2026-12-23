@@ -217,11 +217,12 @@ def test_a_reading_that_failed_is_not_replaced_by_an_older_one(tmp_path: Path) -
         tool="mysql_top_digests",
         args={"limit": 20},
         observed_at=at(15),
-        available_at=at(15),
+        available_at=at(20),
         error=ErrorCode.TIMEOUT,
         message="mysql timed out",
     )
-    asked = m.TopDigestsArgs(limit=20, window=TimeWindow(start=at(25), end=at(45)))
+    # The question failed at 20, but it was asked at 15: a window from 17 is not told from the reading at 0.
+    asked = m.TopDigestsArgs(limit=20, window=TimeWindow(start=at(17), end=at(45)))
     for one in (statements(0, 1, 1), missed, statements(30, 2, 2)):
         history.add(one)
     with pytest.raises(ToolFailure, match="timed out"):
@@ -231,7 +232,7 @@ def test_a_reading_that_failed_is_not_replaced_by_an_older_one(tmp_path: Path) -
     for one in (statements(0, 1, 1), statements(30, 2, 2)):
         gap.add(one)
     with pytest.raises(ToolFailure, match="not read before and after"):
-        gap.window(asked)
+        gap.window(asked.model_copy(update={"window": TimeWindow(start=at(25), end=at(45))}))
 
 
 def test_only_one_writes_a_history(tmp_path: Path) -> None:
@@ -251,7 +252,7 @@ def test_watching_survives_an_outage(tmp_path: Path) -> None:
         source, snapshot_id = "live", None
 
         def now(self) -> datetime:
-            return at(15)
+            return at(15 if len(answers) == 2 else 20)
 
         def run(self, tool: str, args: Any, timeout: float) -> Observation:
             answer = answers.pop(0)
@@ -263,7 +264,7 @@ def test_watching_survives_an_outage(tmp_path: Path) -> None:
     watch(Flaky(), history, told.append, rounds=3, sleep=waits.append)
     assert [(r.observed_at, r.error) for r in history.readings()] == [
         (at(0), None),
-        (at(15), ErrorCode.TIMEOUT),
+        (at(15), ErrorCode.TIMEOUT),  # when it was asked, not when it gave up
         (at(30), None),
     ]
     assert len(told) == 1 and "mysql timed out" in told[0]
