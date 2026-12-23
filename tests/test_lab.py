@@ -412,6 +412,7 @@ def test_a_lost_pull_relation_is_put_back() -> None:
 
 def test_a_like_that_kafka_refuses_waits_and_arrives_later() -> None:
     """Also what the two like tools answer before, during and after it."""
+    assert not experiment.active_file().exists()  # an earlier fault; its journal would be overwritten
     author, (early, late) = seed.PULL_AUTHORS[0], seed.READERS[:2]
     client = Client([author, early, late])
     video = client.publish(author)
@@ -436,7 +437,6 @@ def test_a_like_that_kafka_refuses_waits_and_arrives_later() -> None:
     assert (seen.cached, seen.stored_in_loaded, seen.stored, seen.counter) == (1, 1, 1, 1)
     assert seen.viewer_cached and seen.loaded_shards >= 1
 
-    assert not experiment.active_file().exists()  # it would be overwritten
     fault = LikeDispatchPending()
     params = experiment.Params.parse(["path=likes"])
     experiment.Run("like_dispatch_pending", params, lambda: None)._open_journal("like_dispatch_pending")
