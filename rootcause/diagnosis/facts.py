@@ -1,0 +1,244 @@
+"""Statements about an incident that evidence can prove or disprove. ``holds`` is None as long as nobody
+knows: a missing answer is never a "no".
+
+The thresholds were set on the prototype recordings and what healthy traffic looked like there, see
+docs/execution/T1.0.md.
+"""
+
+from collections.abc import Callable
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from statistics import fmean
+
+from rootcause.contracts.base import TimeWindow
+from rootcause.diagnosis.casebook import Casebook, Reading, windows
+from rootcause.tools import models as m
+
+GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
+FOLLOWERS, FOLLOWERS_INDEX = "user_follow", "idx_followers"
+
+DELIVERY_LIMIT = timedelta(seconds=5)  # healthy deliveries took 1.9 seconds at most
+INBOX_SIZE = 1000  # StreamHub keeps the newest entries of an inbox, and never expires them
+COVERED = 0.8  # of the samples of a window have to be there for an average
+RISEN = 1.3  # worth suspecting a surge
+SURGED = 2.0  # enough to explain a backlog
+SLOWED = 0.8  # of the rate before
+DEGRADED = 10.0  # rows examined for one page, against before
+SIMILAR = 2.0
+
+
+@dataclass(frozen=True)
+class Fact:
+    holds: bool | None
+    evidence_ids: tuple[str, ...] = ()
+
+
+UNKNOWN = Fact(None)
+type Judge = Callable[[Casebook], Fact]
+
+
+def _ids(*readings: Reading) -> tuple[str, ...]:
+    return tuple(i for reading in readings for i in reading.evidence_ids)
+
+
+# ---- the video, the viewer and the author ----
+
+
+def _subject(case: Casebook) -> tuple[Reading | None, ...]:
+    """Video, relation, mode, inbox, outbox, pull set: whatever of it was asked."""
+    s = case.incident.subject
+    pair = {"viewer_id": s.viewer_id, "author_id": s.author_id}
+    return (
+        case.look("get_video_state", video_id=s.video_id),
+        case.look("check_follow_relation", **pair),
+        case.look("get_fanout_mode", author_id=s.author_id),
+        case.look("check_inbox_membership", viewer_id=s.viewer_id, video_id=s.video_id),
+        case.look("check_outbox_membership", author_id=s.author_id, video_id=s.video_id),
+        case.look("check_pull_follow", **pair),
+    )
+
+
+def mode(case: Casebook) -> str | None:
+    """None while it is unknown, and during an upgrade, when both copies disagree."""
+    reading = _subject(case)[2]
+    if reading is None or reading.data.cached_mode not in (None, reading.data.stored_mode):
+        return None
+    return reading.data.stored_mode
+
+
+def entitled(case: Casebook) -> Fact:
+    """The video is out, and the viewer follows its author."""
+    video, relation = _subject(case)[:2]
+    if video is None or relation is None:
+        return UNKNOWN
+    public = video.data.exists and video.data.status == "PUBLISHED" and video.data.deleted_at is None
+    same = video.data.author_id == case.incident.subject.author_id
+    return Fact(public and same and relation.data.following, _ids(video, relation))
+
+
+def undelivered(case: Casebook) -> Fact:
+    """The fan-out should have put the video into this inbox by now, and it is not there."""
+    return _awaited(case)[0]
+
+
+def due_at(case: Casebook) -> datetime | None:
+    """Until then a missing video is no fault. None: it is not being waited for."""
+    fact, limit = _awaited(case)
+    return limit if fact.holds is False else None
+
+
+def _awaited(case: Casebook) -> tuple[Fact, datetime | None]:
+    video, relation, author, inbox, *_ = _subject(case)
+    due = entitled(case)
+    if not due.holds or video is None or relation is None or author is None or inbox is None:
+        return UNKNOWN, None
+    if mode(case) is None:
+        return UNKNOWN, None
+    ids = (*due.evidence_ids, *_ids(author, inbox))
+    if mode(case) == "PULL" or inbox.data.present:
+        return Fact(False, ids), None
+    published = video.data.published_at
+    full = inbox.data.size >= INBOX_SIZE
+    trimmed = full and inbox.data.oldest_at and published and published < inbox.data.oldest_at
+    # Never sent to the fan-out, or published before the viewer followed: other paths, other faults.
+    since = relation.data.since
+    elsewhere = video.data.dispatch_pending or (since and published and since > published)
+    if published is None or trimmed or elsewhere:
+        return UNKNOWN, None
+    # Due before anything was wrong: what is broken now is not what kept it back then.
+    if published + DELIVERY_LIMIT < case.incident.window.start:
+        return UNKNOWN, None
+    # The age at the time of the look, not of the complaint: those are different moments.
+    looked = case.tools.evidence[inbox.evidence_ids[0]].observed_at
+    return Fact(looked - published >= DELIVERY_LIMIT, ids), published + DELIVERY_LIMIT
+
+
+def served_by_pull(case: Casebook) -> Fact:
+    """A PULL author's video belongs in the outbox. That the inbox lacks it is how it should be."""
+    _, _, author, _, outbox, pull = _subject(case)
+    due = entitled(case)
+    if not due.holds or author is None or outbox is None or pull is None or mode(case) != "PULL":
+        return UNKNOWN
+    return Fact(outbox.data.present and pull.data.present, (*due.evidence_ids, *_ids(author, outbox, pull)))
+
+
+# ---- the fan-out consumer ----
+
+
+def consumer_gone(case: Casebook) -> Fact:
+    group = case.look("kafka_group_describe", group=GROUP)
+    return Fact(group.data.members == 0, _ids(group)) if group else UNKNOWN
+
+
+def worker_stopped(case: Casebook) -> Fact:
+    up = _series(case, "service_up", WORKER)[1]
+    if up is None or up.data.samples[-1].at != up.args.instants[-1]:
+        return UNKNOWN  # down at some point is not down now
+    return Fact(up.data.samples[-1].value == 0, _ids(up))
+
+
+def series_args(metric: str, target: str, window: TimeWindow) -> dict[str, object]:
+    """In the finest steps there are: coarser ones may miss the end of the window, where it matters most."""
+    return {"metric": metric, "target": target, "window": window, "step_seconds": m.METRIC_GRID}
+
+
+def _series(case: Casebook, metric: str, target: str) -> tuple[Reading | None, Reading | None]:
+    before, during = (
+        case.look("prom_query_range", **series_args(metric, target, window))
+        for window in windows(case.incident)
+    )
+    return before, during
+
+
+def _change(case: Casebook, metric: str, target: str) -> tuple[float | None, tuple[str, ...]]:
+    before, during = _series(case, metric, target)
+    if before is None or during is None or not (_covered(before) and _covered(during)):
+        return None, ()
+    normal = fmean(s.value for s in before.data.samples)
+    now = fmean(s.value for s in during.data.samples)
+    return (now / normal if normal else None), _ids(before, during)
+
+
+def _covered(series: Reading) -> bool:
+    return len(series.data.samples) >= COVERED * len(series.args.instants)
+
+
+def _compared(metric: str, target: str, test: Callable[[float], bool]) -> Judge:
+    def judge(case: Casebook) -> Fact:
+        ratio, ids = _change(case, metric, target)
+        return UNKNOWN if ratio is None else Fact(test(ratio), ids)
+
+    return judge
+
+
+arrivals_rose = _compared("produce_rate", TOPIC, lambda ratio: ratio >= RISEN)
+arrivals_surged = _compared("produce_rate", TOPIC, lambda ratio: ratio >= SURGED)
+consumption_fell = _compared("consume_rate", GROUP, lambda ratio: ratio < SLOWED)
+consumption_held = _compared("consume_rate", GROUP, lambda ratio: ratio >= 1)
+
+
+def backlog_grew(case: Casebook) -> Fact:
+    """By five seconds of normal traffic at least."""
+    lag, normal = _series(case, "group_lag", GROUP)[1], _series(case, "produce_rate", TOPIC)[0]
+    if lag is None or normal is None or not (_covered(lag) and _covered(normal)):
+        return UNKNOWN
+    grown = lag.data.samples[-1].value - lag.data.samples[0].value
+    usual = fmean(s.value for s in normal.data.samples)
+    return Fact(grown >= 5 * usual, _ids(lag, normal))
+
+
+# ---- its database ----
+
+
+def follower_page(case: Casebook) -> str | None:
+    """The digest of the query that reads an author's followers: the busiest one, if it comes in variants."""
+    pages = _pages(_statements(case)[1])
+    return max(pages.values(), key=lambda row: (row.executions, row.digest_id)).digest_id if pages else None
+
+
+def _pages(reading: Reading | None) -> dict[str, m.DigestStat]:
+    rows = reading.data.digests if reading else []
+    return {row.digest_id: row for row in rows if _reads_followers(row) and row.executions}
+
+
+def _reads_followers(row: m.DigestStat) -> bool:
+    return f"FROM `{FOLLOWERS}` WHERE `followee_id` = ?" in row.statement
+
+
+def _statements(case: Casebook) -> tuple[Reading | None, Reading | None]:
+    before, during = (
+        case.look("mysql_top_digests", limit=20, window=window) for window in windows(case.incident)
+    )
+    return before, during
+
+
+def _page_growth(case: Casebook) -> tuple[float | None, tuple[str, ...]]:
+    before, during = _statements(case)
+    digest = follower_page(case)
+    usual, now = _pages(before).get(digest or ""), _pages(during).get(digest or "")
+    if before is None or during is None or usual is None or now is None or not usual.rows_examined:
+        return None, ()  # two variants of the query differ in cost without anything being wrong
+    growth = (now.rows_examined / now.executions) / (usual.rows_examined / usual.executions)
+    return growth, _ids(before, during)
+
+
+def page_degraded(case: Casebook) -> Fact:
+    growth, ids = _page_growth(case)
+    return UNKNOWN if growth is None else Fact(growth >= DEGRADED, ids)
+
+
+def page_unchanged(case: Casebook) -> Fact:
+    growth, ids = _page_growth(case)
+    return UNKNOWN if growth is None else Fact(growth < SIMILAR, ids)
+
+
+def index_missing(case: Casebook) -> Fact:
+    indexes = case.look("mysql_table_indexes", table=FOLLOWERS)
+    return Fact(FOLLOWERS_INDEX in indexes.data.missing, _ids(indexes)) if indexes else UNKNOWN
+
+
+def page_avoids_index(case: Casebook) -> Fact:
+    digest = follower_page(case)
+    plan = case.look("mysql_explain", digest_id=digest) if digest else None
+    used = [a.key for a in plan.data.accesses if a.table == FOLLOWERS] if plan else []
+    return Fact(FOLLOWERS_INDEX not in used, _ids(plan)) if plan and used else UNKNOWN

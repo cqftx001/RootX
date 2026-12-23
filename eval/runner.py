@@ -34,6 +34,16 @@ class TracedToolbox(Toolbox):
         return result
 
 
+class StrategyFailed(Exception):
+    def __init__(self, elapsed_ms: int, message: str) -> None:
+        super().__init__(message)
+        self.elapsed_ms = elapsed_ms
+
+
+def _since(started: float) -> int:
+    return int((time.monotonic() - started) * 1000)
+
+
 def run(strategy: Strategy, sample: Sample) -> Submission:
     incident, run_id = sample.snapshot.incident, str(uuid.uuid4())
     box = TracedToolbox(
@@ -45,8 +55,11 @@ def run(strategy: Strategy, sample: Sample) -> Submission:
         backend=ReplayBackend(sample.snapshot, unavailable=sample.case.hidden),
     )
     started = time.monotonic()
-    report = strategy(incident, box)
-    elapsed = int((time.monotonic() - started) * 1000)
+    try:
+        report = strategy(incident, box)
+    except Exception as error:
+        raise StrategyFailed(_since(started), f"{type(error).__name__}: {error}") from error
+    elapsed = _since(started)
     return Submission(
         run_id, report, tuple(box.calls), tuple(box.evidence.values()), box.budget.left(), elapsed
     )

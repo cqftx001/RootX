@@ -25,7 +25,7 @@ from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Toolbox
 
-LIMIT = Budget(calls=20, heavy_calls=2, tokens=0, wall_ms=120_000)  # plan 13.4, the same for everybody
+LIMIT = Budget(calls=20, heavy_calls=2, tokens=30_000, wall_ms=120_000)  # plan 13.4, the same for everybody
 
 
 @dataclass(frozen=True)
@@ -93,8 +93,8 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     failures += [f"missed_cause:{kind}" for kind, _ in sorted(truth.causes - claims.keys())]
     failures += [
         f"insufficient_evidence:{kind}"
-        for (kind, target), claim in sorted(claims.items())
-        if (kind, target) in truth.causes and not confirmed(RULES[kind], again.facts(claim.evidence_ids))
+        for (kind, _), claim in sorted(claims.items())
+        if kind not in RULES or not confirmed(RULES[kind], again.facts(claim.evidence_ids))
     ]
     normal = report.verdict == truth.verdict == "normal"
     if normal and not confirmed(NORMAL, again.facts(report.finding_evidence_ids)):

@@ -1,0 +1,107 @@
+"""Builds the report. Verdict, causes and evidence come from ``verify``, and the text from templates: nobody
+has checked what a model writes."""
+
+from collections.abc import Iterable
+from typing import Any, Literal
+
+from rootcause.contracts.base import Budget
+from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
+from rootcause.diagnosis.casebook import Casebook
+from rootcause.diagnosis.verify import HYPOTHESES, verify
+
+BUSINESS_PATH = "B1"
+
+
+def write(
+    case: Casebook,
+    limit: Budget,
+    *,
+    verdict: Literal["normal", "observing", "unknown"],
+    finding: str,
+    evidence_ids: Iterable[str],
+    reason: EscalationReason | None = None,
+    tokens: int = 0,
+    **parts: Any,
+) -> RootCauseReport:
+    return RootCauseReport.model_validate(
+        _common(case, limit, reason, tokens)
+        | {"verdict": verdict, "finding": finding, "finding_evidence_ids": list(evidence_ids)}
+        | parts
+    )
+
+
+def conclude(
+    case: Casebook,
+    limit: Budget,
+    causes: Iterable[str],
+    *,
+    reason: EscalationReason | None = None,
+    tokens: int = 0,
+) -> RootCauseReport:
+    """A fault if one of the proposed causes is confirmed, otherwise what is still open."""
+    verdicts = {kind: verify(kind, case) for kind in HYPOTHESES}
+    confirmed = [kind for kind in dict.fromkeys(causes) if verdicts[kind].status == "confirmed"]
+    rejected = [
+        {
+            "hyp_id": kind,
+            "type": kind,
+            "target": HYPOTHESES[kind].target,
+            "reason": f"被证据推翻：{HYPOTHESES[kind].title}",
+            "evidence_ids": list(verdict.evidence_ids),
+        }
+        for kind, verdict in verdicts.items()
+        if verdict.status == "refuted"
+    ]
+    gaps = [f"数据源 {source} 不可用" for source in case.down]
+    common = _common(case, limit, reason, tokens) | {"ruled_out": rejected}
+    if not confirmed:
+        still = [kind for kind, verdict in verdicts.items() if verdict.status == "open"]
+        facts = [f"{kind} 待确认：{', '.join(verdicts[kind].unknown) or '证据不足'}" for kind in still]
+        return RootCauseReport.model_validate(
+            common
+            | {
+                "verdict": "unknown",
+                "finding": "现有证据不足以确认根因",
+                "candidates": still,
+                "unknown_reason": reason.note if reason else "没有根因通过核验",
+                "unknowns": gaps + facts or ["没有剩余的候选原因"],
+            }
+        )
+    claims = [
+        {
+            "type": kind,
+            "target": HYPOTHESES[kind].target,
+            "confidence": verdicts[kind].confidence,
+            "evidence_ids": list(verdicts[kind].evidence_ids),
+            "explanation": HYPOTHESES[kind].title,
+        }
+        for kind in confirmed
+    ]
+    ids = dict.fromkeys(i for kind in confirmed for i in verdicts[kind].evidence_ids)
+    return RootCauseReport.model_validate(
+        common
+        | {
+            "verdict": "fault",
+            "finding": "；".join(HYPOTHESES[kind].title for kind in confirmed),
+            "finding_evidence_ids": list(ids),
+            "root_causes": claims,
+            "unknowns": gaps,
+        }
+    )
+
+
+def _common(case: Casebook, limit: Budget, reason: EscalationReason | None, tokens: int) -> dict[str, Any]:
+    left = case.tools.budget.left()
+    return {
+        "incident_id": case.incident.incident_id,
+        "route": "model" if reason else "rules",  # "model" stands for everything beyond the rules
+        "escalation_reasons": [reason] if reason else [],
+        "business_path": BUSINESS_PATH,
+        "impact": {"summary": "投诉人的关注流缺少一条已发布的作品"},
+        "cost": {
+            "calls": limit.calls - left.calls,
+            "heavy_calls": limit.heavy_calls - left.heavy_calls,
+            "tokens": tokens,
+            "elapsed_ms": limit.wall_ms - left.wall_ms,
+        },
+    }

@@ -1,0 +1,153 @@
+"""Small recordings written by hand, one for each scenario of the prototype."""
+
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from eval.cases import Case
+from eval.facts import FOLLOWER_PAGE, GROUP, TOPIC, WORKER
+from eval.samples import Sample, Truth
+from rootcause.contracts.base import TimeWindow
+from rootcause.contracts.incident import Incident, Scope, Subject
+from rootcause.contracts.snapshot import SnapshotReading
+from rootcause.tools import snapshot as store
+from rootcause.tools.registry import TOOLS
+
+type Make = Callable[..., Sample]
+
+START = datetime(2026, 12, 22, 10, 0, tzinfo=UTC)
+CUTOFF = 62
+PAGE, OTHER = "a" * 64, "b" * 64
+WHO = {"viewer_id": "1", "author_id": "2"}
+INDEX = ("mysql.missing_index", "user_follow.idx_followers")
+CAUSES = {
+    "missing_index": INDEX,
+    "worker_down": ("kafka.consumer_down", WORKER),
+    "publish_surge": ("traffic.surge", TOPIC),
+}
+
+
+def at(seconds: float) -> datetime:
+    return START + timedelta(seconds=seconds)
+
+
+def reading(tool: str, args: dict[str, Any], seconds: float, data: dict[str, Any]) -> SnapshotReading:
+    parsed = TOOLS[tool].args.model_validate(args).model_dump(mode="json")
+    return SnapshotReading(
+        tool=tool, args=parsed, observed_at=at(seconds), available_at=at(seconds), data=data
+    )
+
+
+def series(metric: str, target: str, before: float, after: float) -> SnapshotReading:
+    window = {"start": at(0).isoformat(), "end": at(60).isoformat()}
+    args = {"metric": metric, "target": target, "window": window, "step_seconds": 5}
+    rising = metric == "group_lag"
+    samples = [
+        {"at": at(t).isoformat(), "value": before if t <= 30 else after * (t if rising else 1)}
+        for t in range(0, 61, 5)
+    ]
+    return reading("prom_query_range", args, 61, {"metric": metric, "target": target, "samples": samples})
+
+
+def statements(seconds: float, pages: int, rows: int) -> SnapshotReading:
+    def row(digest: str, statement: str, executions: int, examined: int) -> dict[str, Any]:
+        counters = {"executions": executions, "total_ms": executions, "max_ms": 1, "rows_sent": 1}
+        first = at(-900).isoformat()
+        text = {"digest_id": digest, "statement": statement, "first_seen": first}
+        return text | counters | {"rows_examined": examined}
+
+    rows_seen = [
+        row(PAGE, f"{FOLLOWER_PAGE} LIMIT ?", pages, rows),
+        row(OTHER, "SELECT `followee_id` FROM `user_follow` WHERE `follower_id` = ?", 9, 9),
+    ]
+    return reading("mysql_top_digests", {"limit": 20}, seconds, {"digests": rows_seen})
+
+
+def plan(digest: str, key: str | None) -> SnapshotReading:
+    access = {"table": "user_follow", "access_type": "ref", "key": key, "possible_keys": []}
+    unknown = {"rows_examined_per_scan": None, "filtered_percent": None}
+    data = {"digest_id": digest, "accesses": [access | unknown]}
+    return reading("mysql_explain", {"digest_id": digest}, 59, data)
+
+
+def scene(scenario: str) -> list[SnapshotReading]:
+    gone, down = scenario == "missing_index", scenario == "worker_down"
+    surge, pull = scenario == "publish_surge", scenario == "pull_author"
+    who = WHO
+    indexes = {"idx_followers": ["followee_id", "follower_id"]}
+    late = gone or down or surge
+    there = not (late or pull)
+    timeline = {"size": 1, "published_at": None}
+    video = {"exists": True, "author_id": "2", "status": "PUBLISHED", "published_at": at(40).isoformat()}
+    return [
+        reading("get_video_state", {"video_id": "3"}, 60, video),
+        reading("check_follow_relation", who, 60, {"following": True}),
+        reading("get_fanout_mode", {"author_id": "2"}, 60, author_mode("PULL" if pull else "PUSH")),
+        reading(
+            "check_inbox_membership", {"viewer_id": "1", "video_id": "3"}, 60, timeline | {"present": there}
+        ),
+        reading("check_pull_follow", who, 60, {"present": pull, "size": 1}),
+        reading(
+            "check_outbox_membership", {"author_id": "2", "video_id": "3"}, 60, timeline | {"present": pull}
+        ),
+        reading("kafka_group_describe", {"group": GROUP}, 60, group(0 if down else 1)),
+        reading(
+            "mysql_table_indexes",
+            {"table": "user_follow"},
+            60,
+            {
+                "table": "user_follow",
+                "indexes": {} if gone else indexes,
+                "missing": ["idx_followers"] if gone else [],
+            },
+        ),
+        plan(PAGE, None if gone else "idx_followers"),
+        plan(OTHER, "PRIMARY"),
+        statements(-1, 100, 50_000),
+        statements(29, 200, 100_000),
+        statements(59, 300, 100_000 + (40_000_000 if gone else 50_000)),
+        series("produce_rate", TOPIC, 5, 50 if surge else 5),
+        series("consume_rate", GROUP, 5, 0 if down else 2 if gone else 6 if surge else 5),
+        series("group_lag", GROUP, 0, 1 if late else 0),
+        series("group_members", GROUP, 1, 0 if down else 1),
+        series("service_up", WORKER, 1, 0 if down else 1),
+    ]
+
+
+def author_mode(mode: str) -> dict[str, Any]:
+    return {"stored_mode": mode, "cached_mode": mode, "upgrade_requested": False, "follower_count": 9}
+
+
+def group(members: int) -> dict[str, Any]:
+    return {"state": "STABLE" if members else "EMPTY", "members": members, "partitions": []}
+
+
+def record(
+    tmp_path: Path, scenario: str, readings: list[SnapshotReading] | None = None, **case: Any
+) -> Sample:
+    recorded = store.save(
+        tmp_path / f"{len(list(tmp_path.iterdir()))}",
+        incident=Incident(
+            incident_id="i",
+            entry="complaint",
+            symptom="feed_missing",
+            observed_at=at(60),
+            subject=Subject(viewer_id="1", author_id="2", video_id="3"),
+            context={},
+            window=TimeWindow(start=at(30), end=at(60)),
+            baseline=TimeWindow(start=at(0), end=at(29.5)),
+            services=[],
+            scope_ref="s",
+        ),
+        scope=Scope(
+            scope_ref="s", environment="lab", viewer_ids={"1"}, author_ids={"2", "4"}, video_ids={"3"}
+        ),
+        readings=scene(scenario) if readings is None else readings,
+        as_of=at(CUTOFF),
+        streamhub_commit="c",
+        sampling={},
+    )
+    causes = frozenset({CAUSES[scenario]} if scenario in CAUSES else ())
+    truth = Truth("fault" if causes else "normal", causes)
+    return Sample(Case("T-1", scenario, **case), recorded, truth)
