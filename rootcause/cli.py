@@ -21,7 +21,8 @@ from rootcause.render import as_text
 from rootcause.resources import INVENTORY
 from rootcause.tools import snapshot
 from rootcause.tools.budget import BudgetMeter
-from rootcause.tools.history import StatementHistory, watch
+from rootcause.tools.errors import ToolFailure
+from rootcause.tools.history import BusyError, StatementHistory, watch
 from rootcause.tools.live import LiveBackend
 from rootcause.tools.models import METRIC_GRID
 from rootcause.tools.registry import TOOLS
@@ -162,15 +163,21 @@ def keep_watching(options: argparse.Namespace) -> None:
         raise Refused("ROOTCAUSE_STATEMENT_HISTORY has to name the file to write")
     print(f"writing {connection.statement_history}, stop with Ctrl-C", file=sys.stderr, flush=True)
     history = StatementHistory(connection.statement_history)
-    watch(LiveBackend(connection), history, lambda text: print(text, file=sys.stderr, flush=True))
+    try:
+        watch(LiveBackend(connection), history, lambda text: print(text, file=sys.stderr, flush=True))
+    except (BusyError, OSError, ToolFailure) as error:
+        raise Refused(str(error)) from None
 
 
 def show_rules(options: argparse.Namespace) -> None:
     print(f"rules.toml sha256 {RULES_HASH}")
+    steps = RULES.feed_missing.steps
     for symptom, path in (("feed_missing", RULES.feed_missing), ("like_gap", RULES.like_gap)):
-        print(f"\n{symptom}：{len(path.steps)} 个分支，{len(path.causes)} 种根因")
-        for step in path.steps:
-            print(f"  如果 {' 且 '.join(step.when)}，核验 {step.cause}")
+        print(f"\n{symptom}：{len(path.causes)} 种根因")
+        if path is RULES.feed_missing:
+            print(f"  {len(steps)} 个分支，按顺序：")
+            for step in steps:
+                print(f"    如果 {' 且 '.join(step.when)}，核验 {step.cause}")
         for cause in path.causes:
             print(f"  {cause.type}（{cause.target}）：{cause.title}")
 

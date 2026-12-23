@@ -18,6 +18,9 @@ def as_text(report: RootCauseReport, evidence: Mapping[str, Evidence]) -> str:
     lines = [f"结论：{VERDICTS[report.verdict]}", report.finding]
     if report.unknown_reason and report.unknown_reason != report.finding:
         lines.append(f"原因：{report.unknown_reason}")
+    for reason in report.escalation_reasons:
+        if reason.note != report.unknown_reason:
+            lines.append(f"规则没有定论，继续搜索的原因：{reason.note}")
     if report.recheck_at:
         lines.append(f"复查时间：{report.recheck_at:%Y-%m-%d %H:%M:%S} UTC")
     for claim in report.root_causes:
@@ -30,7 +33,11 @@ def as_text(report: RootCauseReport, evidence: Mapping[str, Evidence]) -> str:
         lines += ["", "其他依据：" if told else "依据：", *cited(rest)]
     if report.ruled_out:
         lines += ["", "已排除："]
-        lines += [f"  - {gone.reason.removeprefix(REFUTED)}（{gone.type}）" for gone in report.ruled_out]
+        shown = {*told, *report.finding_evidence_ids}
+        for gone in report.ruled_out:
+            lines.append(f"  - {gone.reason.removeprefix(REFUTED)}（{gone.type}：{gone.target}）")
+            lines += [f"  {line}" for line in cited(i for i in gone.evidence_ids if i not in shown)]
+            shown |= {*gone.evidence_ids}
     if report.candidates:
         lines += ["", f"仍有可能：{'、'.join(report.candidates)}"]
     if report.unknowns:

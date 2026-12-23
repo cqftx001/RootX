@@ -7,19 +7,21 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from scenes import FANOUT, Make, at, statements
+from pydantic import ValidationError
+from scenes import FANOUT, TWO, Make, at, statements
 
 from rootcause import cli
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import ErrorCode, TimeWindow
 from rootcause.contracts.diagnosis import RootCauseReport
+from rootcause.contracts.snapshot import SnapshotReading
 from rootcause.diagnosis import facts, fixed, likes
 from rootcause.diagnosis.engine import STRATEGIES
-from rootcause.diagnosis.table import RULES, RULES_HASH
+from rootcause.diagnosis.table import RULES, RULES_HASH, RuleTable
 from rootcause.diagnosis.verify import judge_named
 from rootcause.tools import models as m
 from rootcause.tools.errors import ToolFailure
-from rootcause.tools.history import KEEP, StatementHistory, watch
+from rootcause.tools.history import KEEP, BusyError, StatementHistory, watch
 from rootcause.tools.live import LiveBackend
 from rootcause.tools.toolbox import Observation
 
@@ -82,7 +84,8 @@ def test_the_text_shows_the_evidence_for_the_cause(
     assert "mysql.missing_index（user_follow.idx_followers），置信度高" in text
     # The same statement, before and during: this is what the cause rests on.
     assert "500 per run by SELECT `follower_id`" in text and "400000 per run by SELECT `follower_id`" in text
-    assert "已排除" in text and "次查询" in text
+    ruled_out = text[text.index("已排除") :]
+    assert "produce_rate of video.published: 5 -> 5" in ruled_out and "次查询" in ruled_out
 
 
 def test_a_source_can_be_taken_away(folder: Callable[..., str], capsys: pytest.CaptureFixture[str]) -> None:
@@ -169,19 +172,19 @@ def seen(seconds: float, pages: int, rows: int) -> Observation:
 
 
 def test_a_history_tells_what_a_query_cost_in_a_window(tmp_path: Path) -> None:
-    file = tmp_path / "deep" / "history.jsonl"
+    file = tmp_path / "history.jsonl"
     history = StatementHistory(file)
     window = TimeWindow(start=at(30), end=at(60))
     asked = m.TopDigestsArgs(limit=20, window=window)
     settings = ReadOnlySettings.model_construct(statement_history=file)
-    for readings in ([], [seen(29, 200, 100_000)]):
+    for readings in ([], [statements(29, 200, 100_000)]):
         for one in readings:
             history.add(one)
         with pytest.raises(ToolFailure) as failure:
             LiveBackend(settings).run("mysql_top_digests", asked, 1)
         # MySQL is not down, it just cannot know.
         assert failure.value.code is ErrorCode.SOURCE_UNAVAILABLE and failure.value.no_data
-    history.add(seen(59, 300, 40_100_000))
+    history.add(statements(59, 300, 40_100_000))
     answer = LiveBackend(settings).run("mysql_top_digests", asked, 1)
     page = answer.data.digests[0]
     assert (page.executions, page.rows_examined) == (100, 40_000_000)
@@ -191,16 +194,50 @@ def test_a_history_tells_what_a_query_cost_in_a_window(tmp_path: Path) -> None:
 def test_a_history_forgets_what_is_too_old(tmp_path: Path) -> None:
     history = StatementHistory(tmp_path / "history.jsonl")
     for seconds in (0, 15, KEEP.total_seconds() + 10):
-        history.add(seen(seconds, 1, 1))
+        history.add(statements(seconds, 1, 1))
     assert [r.observed_at for r in history.readings()] == [at(15), at(KEEP.total_seconds() + 10)]
-    assert [f.name for f in tmp_path.iterdir()] == ["history.jsonl"]
+    assert [f.name for f in tmp_path.iterdir()] == ["history.jsonl"]  # no draft is left
 
 
 def test_a_damaged_history_is_a_missing_source(tmp_path: Path) -> None:
     file = tmp_path / "history.jsonl"
-    file.write_text("{}\n")
-    with pytest.raises(ToolFailure, match="damaged"):
-        StatementHistory(file).readings()
+    good = statements(0, 1, 1)
+    other = good.model_copy(update={"tool": "change_log"})
+    hollow = good.model_copy(update={"data": {"digests": [{"digest_id": "x"}]}})
+    for line in ("{}", good.model_dump_json()[:-9], other.model_dump_json(), hollow.model_dump_json()):
+        file.write_text(f"{line}\n")
+        with pytest.raises(ToolFailure, match="damaged"):
+            StatementHistory(file).readings()
+
+
+def test_a_reading_that_failed_is_not_replaced_by_an_older_one(tmp_path: Path) -> None:
+    """The totals of 0 and 30 say nothing about what ran from 25 to 45."""
+    history = StatementHistory(tmp_path / "h.jsonl")
+    missed = SnapshotReading(
+        tool="mysql_top_digests",
+        args={"limit": 20},
+        observed_at=at(15),
+        available_at=at(15),
+        error=ErrorCode.TIMEOUT,
+        message="mysql timed out",
+    )
+    asked = m.TopDigestsArgs(limit=20, window=TimeWindow(start=at(25), end=at(45)))
+    for one in (statements(0, 1, 1), missed, statements(30, 2, 2)):
+        history.add(one)
+    with pytest.raises(ToolFailure, match="timed out"):
+        history.window(asked)
+    # Nobody read at 15, because nothing ran: the edge is too far from what is known.
+    gap = StatementHistory(tmp_path / "gap.jsonl")
+    for one in (statements(0, 1, 1), statements(30, 2, 2)):
+        gap.add(one)
+    with pytest.raises(ToolFailure, match="not read before and after"):
+        gap.window(asked)
+
+
+def test_only_one_writes_a_history(tmp_path: Path) -> None:
+    file = tmp_path / "h.jsonl"
+    with StatementHistory(file).only_writer(), pytest.raises(BusyError):
+        watch(LiveBackend(ReadOnlySettings.model_construct()), StatementHistory(file), print, rounds=1)
 
 
 def test_watching_survives_an_outage(tmp_path: Path) -> None:
@@ -214,7 +251,7 @@ def test_watching_survives_an_outage(tmp_path: Path) -> None:
         source, snapshot_id = "live", None
 
         def now(self) -> datetime:
-            return NOW
+            return at(15)
 
         def run(self, tool: str, args: Any, timeout: float) -> Observation:
             answer = answers.pop(0)
@@ -222,9 +259,13 @@ def test_watching_survives_an_outage(tmp_path: Path) -> None:
                 raise answer
             return answer
 
-    history, told, waits = StatementHistory(tmp_path / "h.jsonl"), [], []
+    history, told, waits = StatementHistory(tmp_path / "deep" / "h.jsonl"), [], []
     watch(Flaky(), history, told.append, rounds=3, sleep=waits.append)
-    assert [r.observed_at for r in history.readings()] == [at(0), at(30)]
+    assert [(r.observed_at, r.error) for r in history.readings()] == [
+        (at(0), None),
+        (at(15), ErrorCode.TIMEOUT),
+        (at(30), None),
+    ]
     assert len(told) == 1 and "mysql timed out" in told[0]
     assert len(waits) == 2 and all(0 < wait <= 15 for wait in waits)
 
@@ -237,9 +278,21 @@ def test_every_name_in_the_table_means_something() -> None:
         for cause in path.causes:
             for name in (*cause.needs, *cause.distinguishes, *cause.refuted_by):
                 assert callable(judge_named(name, names))
-        assert {step.cause for step in path.steps} <= {cause.type for cause in path.causes}
-    with pytest.raises(ValueError, match="no finding 'typo'"):
-        judge_named("not typo", facts)
+    for wrong in ("typo", "follower_page", "GROUP"):  # nothing, something else that is there, a constant
+        with pytest.raises(ValueError, match=f"no finding '{wrong}'"):
+            judge_named(f"not {wrong}", facts)
+
+
+def test_a_table_that_contradicts_itself_does_not_load() -> None:
+    table = RULES.model_dump()
+    feed, likes_ = table["feed_missing"], table["like_gap"]
+    for broken in (
+        {"feed_missing": feed | {"causes": [*feed["causes"], feed["causes"][0]]}},
+        {"feed_missing": feed | {"causes": feed["causes"][1:]}},  # a step leads to the one left out
+        {"like_gap": likes_ | {"steps": feed["steps"]}},  # nobody would follow them
+    ):
+        with pytest.raises(ValidationError):
+            RuleTable.model_validate(table | broken)
 
 
 def test_the_fixed_order_leaves_nothing_out(make: Make) -> None:
@@ -249,4 +302,16 @@ def test_the_fixed_order_leaves_nothing_out(make: Make) -> None:
 def test_the_rules_can_be_shown(capsys: pytest.CaptureFixture[str]) -> None:
     assert cli.main(["rules"]) == 0
     text = capsys.readouterr().out
-    assert RULES_HASH in text and "feed_missing：3 个分支，4 种根因" in text
+    assert RULES_HASH in text and "feed_missing：4 种根因\n  4 个分支" in text
+
+
+def test_the_text_says_why_the_rules_were_not_enough(
+    folder: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = folder(TWO)
+    assert cli.main(["replay", path]) == 0
+    text = capsys.readouterr().out
+    assert text.count("置信度") == 2
+    assert "规则没有定论，继续搜索的原因：规则确认了 kafka.consumer_down" in text
+    assert cli.main(["replay", path, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["report"]["route"] == "search"

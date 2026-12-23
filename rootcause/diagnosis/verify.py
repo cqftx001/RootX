@@ -3,7 +3,7 @@ has to pass it, whoever came up with the hypothesis."""
 
 from dataclasses import dataclass
 from types import ModuleType
-from typing import Literal
+from typing import Literal, get_type_hints
 
 from rootcause.diagnosis import facts as f
 from rootcause.diagnosis import likes
@@ -29,7 +29,7 @@ def judge_named(name: str, names: ModuleType) -> f.Judge:
     """A finding by its name in rules.toml."""
     positive = name.removeprefix("not ")
     judge = getattr(names, positive, None)
-    if not callable(judge):
+    if not callable(judge) or get_type_hints(judge).get("return") is not f.Fact:
         raise ValueError(f"rules.toml: {names.__name__} has no finding {positive!r}")
     return judge if positive == name else f.negated(judge)
 

@@ -8,6 +8,7 @@
 [limits]
 delivery_seconds = 5    # from publishing to the inbox; healthy deliveries took 1.9 seconds at most
 storing_seconds = 10    # from Redis to MySQL; a routine restart of the worker took 4 seconds at most
+outage_seconds = 10     # the worker has to be gone that long: a routine restart took 4 seconds at most
 covered = 0.8           # of the samples of a window have to be there for an average
 risen = 1.3             # arrivals against before: worth suspecting a surge
 surged = 2.0            # enough to explain a backlog
@@ -18,6 +19,11 @@ similar = 2.0           # below that, the page costs what it always did
 # ---- a video is missing from the following feed ----
 
 # Tried in this order. The first one that fits names the only cause that is examined.
+# A step without checks needs nothing but the state of the video, its author and the viewer.
+[[feed_missing.steps]]
+when = ["waits_in_outbox", "pull_entry_missing"]
+cause = "feed.pull_relation_gap"
+
 [[feed_missing.steps]]
 ask = ["consumer_group"]
 when = ["consumer_gone"]

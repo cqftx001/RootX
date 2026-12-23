@@ -1,13 +1,12 @@
 """Keeps earlier readings of MySQL's statement statistics. MySQL only has totals that grow, so what a query
 cost in a time window can only be told by someone who read them at both ends of it."""
 
-import os
+import contextlib
+import fcntl
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from datetime import timedelta
 from pathlib import Path
-
-from pydantic import ValidationError
 
 from rootcause.contracts.base import ErrorCode
 from rootcause.contracts.snapshot import SnapshotReading
@@ -18,8 +17,13 @@ from rootcause.tools.toolbox import Backend, Observation
 
 TOOL = "mysql_top_digests"
 PERIOD = 15  # seconds, as in a recording
+MAX_AGE = 20  # seconds between the edge of a window and the reading before it; more, and one is missing
 KEEP = timedelta(minutes=90)
 ARGS = m.TopDigestsArgs(limit=20)
+
+
+class BusyError(Exception):
+    pass
 
 
 class StatementHistory:
@@ -36,36 +40,65 @@ class StatementHistory:
         except OSError as error:
             raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "the statement history is unreadable") from error
         try:
-            return [SnapshotReading.model_validate_json(line) for line in lines]
-        except ValidationError as error:
+            return [_read(line) for line in lines]
+        except ValueError as error:
             message = "the statement history is damaged"
             raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, message) from error
 
-    def add(self, seen: Observation) -> None:
-        """Replaces the file as a whole, so that nobody reads half a line."""
-        new = SnapshotReading(
-            tool=TOOL,
-            args=ARGS.model_dump(mode="json"),
-            observed_at=seen.observed_at,
-            available_at=seen.available_at,
-            complete=seen.complete,
-            data=seen.data.model_dump(mode="json"),
-        )
-        kept = [r for r in self.readings() if new.observed_at - r.observed_at <= KEEP]
+    @contextlib.contextmanager
+    def only_writer(self) -> Iterator[None]:
+        """Two of them would overwrite each other's readings."""
         self._file.parent.mkdir(parents=True, exist_ok=True)
-        draft = self._file.with_name(f"{self._file.name}.{os.getpid()}")
+        with self._file.with_name(f"{self._file.name}.lock").open("w") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise BusyError(f"{self._file} is already being written") from None
+            yield
+
+    def add(self, new: SnapshotReading) -> None:
+        """Replaces the file as a whole, so that nobody reads half a line."""
+        kept = [r for r in self.readings() if new.observed_at - r.observed_at <= KEEP]
+        draft = self._file.with_name(f"{self._file.name}.new")
         draft.write_text("".join(f"{r.model_dump_json(exclude_defaults=True)}\n" for r in (*kept, new)))
         draft.replace(self._file)
 
     def window(self, args: m.TopDigestsArgs) -> Observation:
         assert args.window
         try:
-            return statements(self.readings(), args.window, args.limit)
+            return statements(self.readings(), args.window, args.limit, MAX_AGE)
         except ToolFailure as failure:
-            if failure.code is not ErrorCode.NOT_IN_SNAPSHOT:
+            if failure.code not in (ErrorCode.NOT_IN_SNAPSHOT, ErrorCode.STALE_DATA):
                 raise
             message = "the statement statistics were not read before and after this window"
             raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, message, no_data=True) from None
+
+
+def _read(line: bytes) -> SnapshotReading:
+    reading = SnapshotReading.model_validate_json(line)
+    if reading.tool != TOOL:
+        raise ValueError(f"a reading of {reading.tool}")
+    if reading.data is not None:
+        m.DigestList.model_validate(reading.data)
+    return reading
+
+
+def _ask(backend: Backend) -> SnapshotReading:
+    """A failure is kept, too. Otherwise an older reading would pass for the one that is missing."""
+    about = {"tool": TOOL, "args": ARGS.model_dump(mode="json")}
+    try:
+        seen = backend.run(TOOL, ARGS, PERIOD / 3)
+    except ToolFailure as failure:
+        at = backend.now()
+        wrong = {"error": failure.code, "message": failure.message, "no_data": failure.no_data}
+        return SnapshotReading(**about, observed_at=at, available_at=at, **wrong)
+    return SnapshotReading(
+        **about,
+        observed_at=seen.observed_at,
+        available_at=seen.available_at,
+        complete=seen.complete,
+        data=seen.data.model_dump(mode="json"),
+    )
 
 
 def watch(
@@ -75,14 +108,14 @@ def watch(
     rounds: int | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> None:
-    """Until it is stopped. A reading that fails is left out: the windows that need it stay unanswered."""
+    """Until it is stopped."""
     done = 0
-    while rounds is None or done < rounds:
-        started = time.monotonic()
-        try:
-            history.add(backend.run(TOOL, ARGS, PERIOD / 3))
-        except ToolFailure as failure:
-            tell(f"{backend.now():%H:%M:%S} {failure.code}: {failure.message}")
-        done += 1
-        if done != rounds:
-            sleep(max(0.0, PERIOD - (time.monotonic() - started)))
+    with history.only_writer():
+        while rounds is None or done < rounds:
+            started = time.monotonic()
+            history.add(new := _ask(backend))
+            if new.error:
+                tell(f"{new.observed_at:%H:%M:%S} {new.error}: {new.message}")
+            done += 1
+            if done != rounds:
+                sleep(max(0.0, PERIOD - (time.monotonic() - started)))

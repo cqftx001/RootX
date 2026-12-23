@@ -12,9 +12,10 @@ from eval.facts import TOPIC, WORKER
 from eval.oracle import LIMIT, judge
 from eval.runner import run
 from eval.samples import Sample
+from rootcause.contracts.base import Budget
 from rootcause.contracts.diagnosis import RootCauseReport
 from rootcause.contracts.snapshot import SnapshotReading
-from rootcause.diagnosis.engine import Escalation, diagnose
+from rootcause.diagnosis.engine import STRATEGIES, Escalation, diagnose
 from rootcause.diagnosis.planner import Completion, ModelFailure, plan_with
 from rootcause.diagnosis.search import search
 from rootcause.tools.models import METRIC_GRID
@@ -82,12 +83,13 @@ def test_two_modes_at_once_are_no_mode(make: Make) -> None:
     assert solve(make("pull_author", readings)).verdict == "unknown"
 
 
-def test_a_pull_author_whose_set_lacks_the_viewer_is_not_normal(make: Make) -> None:
+def test_a_pull_author_who_is_missing_from_the_set_of_the_viewer_is_a_fault(make: Make) -> None:
     readings = [
         *without("pull_author", "check_pull_follow"),
         reading("check_pull_follow", WHO, 60, {"present": False, "size": 1}),
     ]
-    assert solve(make("pull_author", readings)).verdict == "unknown"
+    report = solve(make("pull_author", readings))
+    assert [claim.type for claim in report.root_causes] == ["feed.pull_relation_gap"]
 
 
 def test_the_rules_admit_what_they_cannot_decide(make: Make) -> None:
@@ -308,12 +310,22 @@ def test_without_the_database_the_true_cause_stays_a_candidate(make: Make) -> No
     assert judge(sample, result).passed and result.report.verdict == "unknown"
 
 
-def test_a_lost_pull_relation_is_found_after_the_rules(make: Make) -> None:
-    sample = make("pull_relation_gap")
-    assert solve(sample).verdict == "unknown"
-    result = run(lambda incident, box: diagnose(incident, box, search), sample)
-    assert judge(sample, result).passed
-    assert [r.kind for r in result.report.escalation_reasons] == ["no_rule"]
+@pytest.mark.parametrize("budget", [None, Budget(calls=6, heavy_calls=0, tokens=0, wall_ms=9000)])
+def test_a_lost_pull_relation_needs_no_look_at_the_fan_out(make: Make, budget: Budget | None) -> None:
+    sample = make("pull_relation_gap", **({"budget": budget} if budget else {}))
+    result = run(lambda incident, box: diagnose(incident, box), sample)
+    assert judge(sample, result).passed and result.report.route == "rules"
+    assert {call.tool for call in result.calls}.isdisjoint({"kafka_group_describe", "prom_query_range"})
+
+
+@pytest.mark.parametrize("strategy", STRATEGIES.values())
+def test_a_worker_that_may_be_restarting_is_not_called_stopped(make: Make, strategy: Any) -> None:
+    """Gone from the group, and down at the last sample, but up ten seconds before."""
+    down = series("service_up", WORKER, 1, 0)
+    samples = [s | {"value": 0 if s["at"] >= at(55).isoformat() else 1} for s in down.data["samples"]]
+    brief = down.model_copy(update={"data": down.data | {"samples": samples}})
+    report = run(strategy, make("worker_down", [*without("worker_down", "service_up"), brief])).report
+    assert (report.verdict, report.root_causes) == ("unknown", [])
 
 
 def test_the_backlog_is_not_measured_before_the_arrivals(make: Make) -> None:

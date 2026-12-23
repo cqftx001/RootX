@@ -85,14 +85,19 @@ def business(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReaso
                 finding="作品已经在粉丝的收件箱里",
                 evidence_ids=late.evidence_ids,
             )
-    if not late.holds:
-        return report.stuck(case, "业务状态不符合任何规则")
-    return None
+    if late.holds:
+        return None
+    for step, conditions in STEPS:
+        if not (step.ask or step.then) and all(judge(case).holds for judge in conditions):
+            return _settle(case, limit, step.cause)
+    return report.stuck(case, "业务状态不符合任何规则")
 
 
 def _settle(case: Casebook, limit: Budget, kind: str) -> RootCauseReport | EscalationReason:
     found = verify(kind, case)
     if found.status == "confirmed" and found.confidence == "high":
+        if f.waits_in_outbox(case).holds:  # so the fan-out has no part in it, whatever state it is in
+            return report.conclude(case, limit, [kind])
         # One cause is found. Whether it is the only one takes a look at the other component.
         CHECKS["indexes"].run(case)
         gone = f.index_missing(case)

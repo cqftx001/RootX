@@ -17,6 +17,7 @@ FOLLOWERS, FOLLOWERS_INDEX = "user_follow", "idx_followers"
 
 LIMITS = RULES.limits
 DELIVERY_LIMIT = timedelta(seconds=LIMITS.delivery_seconds)
+OUTAGE_LIMIT = timedelta(seconds=LIMITS.outage_seconds)
 INBOX_SIZE = 1000  # StreamHub keeps the newest entries of an inbox, and never expires them
 
 
@@ -172,10 +173,24 @@ def consumer_checked(case: Casebook) -> Fact:
 
 
 def worker_stopped(case: Casebook) -> Fact:
-    up = _series(case, "service_up", WORKER)[1]
-    if up is None or up.data.samples[-1].at != up.args.instants[-1]:
-        return UNKNOWN  # down at some point is not down now
-    return Fact(up.data.samples[-1].value == 0, ids_of(up))
+    """Down at some point is not down now, and down for a moment may be a restart."""
+    series, up = lately(case, "service_up", WORKER)
+    if series is None or (any(up) and not up[-1]):
+        return UNKNOWN
+    return Fact(not up[-1], ids_of(series))
+
+
+def lately(case: Casebook, metric: str, target: str) -> tuple[Reading | None, list[float]]:
+    """The samples of the last seconds of the window. None if one of them is missing."""
+    series = case.look("prom_query_range", **series_args(metric, target, case.incident.window))
+    if series is None:
+        return None, []
+    count = OUTAGE_LIMIT // timedelta(seconds=m.METRIC_GRID) + 1
+    wanted = series.args.instants[-count:]
+    values = {sample.at: sample.value for sample in series.data.samples}
+    if len(wanted) < count or any(at not in values for at in wanted):
+        return None, []
+    return series, [values[at] for at in wanted]
 
 
 def series_args(metric: str, target: str, window: TimeWindow) -> dict[str, object]:

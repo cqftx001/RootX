@@ -27,12 +27,10 @@ def write(
     verdict: Literal["normal", "observing", "unknown"],
     finding: str,
     evidence_ids: Iterable[str],
-    reason: EscalationReason | None = None,
-    tokens: int = 0,
     **parts: Any,
 ) -> RootCauseReport:
     return RootCauseReport.model_validate(
-        _common(case, limit, reason, tokens)
+        _common(case, limit, None, 0, "rules")
         | {"verdict": verdict, "finding": finding, "finding_evidence_ids": list(evidence_ids)}
         | parts
     )
@@ -43,6 +41,7 @@ def conclude(
     limit: Budget,
     causes: Iterable[str],
     *,
+    route: Literal["rules", "search", "model"] = "rules",
     reason: EscalationReason | None = None,
     tokens: int = 0,
     notes: Iterable[str] = (),
@@ -63,7 +62,7 @@ def conclude(
         if verdict.status == "refuted"
     ]
     gaps = [f"数据源 {source} 不可用" for source in case.down]
-    common = _common(case, limit, reason, tokens) | {"ruled_out": rejected}
+    common = _common(case, limit, reason, tokens, route) | {"ruled_out": rejected}
     still = [kind for kind, v in verdicts.items() if v.status != "refuted" and kind not in confirmed]
     facts = [
         f"{kind} 已通过核验（置信度 {verdicts[kind].confidence}），但没有被提名为根因，"
@@ -136,14 +135,16 @@ def lost(case: Casebook) -> list[str]:
     return [i for reading in case.readings if reading.data is None for i in reading.evidence_ids]
 
 
-def _common(case: Casebook, limit: Budget, reason: EscalationReason | None, tokens: int) -> dict[str, Any]:
+def _common(
+    case: Casebook, limit: Budget, reason: EscalationReason | None, tokens: int, route: str
+) -> dict[str, Any]:
     left = case.tools.budget.left()
     path, impact = PATHS[case.incident.symptom]
     if case.incident.symptom == "like_gap" and case.incident.subject.viewer_id is None:
         impact = "这个作品的点赞数据可能不一致"
     return {
         "incident_id": case.incident.incident_id,
-        "route": "model" if reason else "rules",  # "model" stands for everything beyond the rules
+        "route": route,
         "escalation_reasons": [reason] if reason else [],
         "business_path": path,
         "impact": {"summary": impact},

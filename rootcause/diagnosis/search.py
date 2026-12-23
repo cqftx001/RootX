@@ -49,7 +49,7 @@ def search(case: Casebook, limit: Budget, reason: EscalationReason) -> RootCause
         ]
         if not options or not (undecided or unsure):
             confirmed = [kind for kind, verdict in verdicts.items() if verdict.status == "confirmed"]
-            return report.conclude(case, limit, confirmed, reason=reason)
+            return report.conclude(case, limit, confirmed, route="search", reason=reason)
         open_facts = [verdicts[kind].needed for kind in undecided] + [verdicts[k].unknown for k in unsure]
         best = min(options, key=lambda check: _rank(check, undecided, open_facts))
         best.run(case)

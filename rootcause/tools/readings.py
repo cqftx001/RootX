@@ -16,23 +16,27 @@ def later(reading: SnapshotReading) -> tuple[datetime, datetime]:
     return reading.observed_at, reading.available_at
 
 
-def latest(tool: str, readings: Iterable[SnapshotReading], at: datetime) -> SnapshotReading:
+def latest(
+    tool: str, readings: Iterable[SnapshotReading], at: datetime, max_age: float | None = None
+) -> SnapshotReading:
     """The newest reading at or before ``at``. A nearer one after it is the future."""
     past = [r for r in readings if r.observed_at <= at]
     if not past:
         raise ToolFailure(ErrorCode.NOT_IN_SNAPSHOT, "there is no reading of this up to that time")
     found = max(reversed(past), key=later)  # of equal ones, the one recorded last
-    if at - found.observed_at > timedelta(seconds=TOOLS[tool].ttl_seconds):
+    if at - found.observed_at > timedelta(seconds=max_age or TOOLS[tool].ttl_seconds):
         raise ToolFailure(ErrorCode.STALE_DATA, "the last reading of this is too old")
     if found.error is not None:
         raise ToolFailure(found.error, found.message or "failed", no_data=found.no_data)
     return found
 
 
-def statements(readings: Sequence[SnapshotReading], window: TimeWindow, limit: int) -> Observation:
+def statements(
+    readings: Sequence[SnapshotReading], window: TimeWindow, limit: int, max_age: float | None = None
+) -> Observation:
     """What ran in the window: MySQL itself only knows the totals of the moment."""
     tool = "mysql_top_digests"
-    end, start = latest(tool, readings, window.end), latest(tool, readings, window.start)
+    end, start = (latest(tool, readings, at, max_age) for at in (window.end, window.start))
     if start.observed_at == end.observed_at:
         raise ToolFailure(ErrorCode.NOT_IN_SNAPSHOT, "the window lies between two readings")
     rows = between(m.DigestList.model_validate(start.data), m.DigestList.model_validate(end.data))
