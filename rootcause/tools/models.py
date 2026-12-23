@@ -1,4 +1,4 @@
-"""Arguments and results of the atomic tools for the following feed (B1)."""
+"""Arguments and results of the atomic tools for the following feed (B1) and the likes (B2)."""
 
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Literal, Self
@@ -54,6 +54,11 @@ class InboxArgs(ContractModel):
 class OutboxArgs(ContractModel):
     author_id: EntityId
     video_id: EntityId
+
+
+class LikeArgs(ContractModel):
+    video_id: EntityId
+    viewer_id: EntityId | None = None  # also look for this user's own like
 
 
 class GroupArgs(ContractModel):
@@ -153,6 +158,31 @@ class TimelineMembership(ContractModel):
 class PullFollowState(ContractModel):
     present: bool
     size: int
+
+
+class LikeConsistency(ContractModel):
+    """Likes are written to Redis first and to MySQL behind it. Redis keeps them in 16 shards, and a shard
+    that is not loaded is not empty: StreamHub fills it from MySQL when somebody asks. So only loaded shards
+    are compared. Redis is read first, MySQL milliseconds later on one snapshot."""
+
+    loaded_shards: int = Field(ge=0, le=16)
+    cached: int  # users in the loaded shards, without StreamHub's placeholder
+    stored_in_loaded: int  # active relations in MySQL that belong to the same shards
+    stored: int  # active relations in all shards
+    counter: int | None  # None: no counter row yet
+    counter_updated_at: UtcDatetime | None = None
+    # Of the user asked about. None: nobody asked, or (in Redis) their shard is not loaded.
+    viewer_cached: bool | None = None
+    viewer_stored: bool | None = None
+    viewer_stored_at: UtcDatetime | None = None  # last change MySQL knows of, a like or its withdrawal
+
+
+class CompensationStatus(ContractModel):
+    """Likes that Kafka did not confirm wait in a table until the worker sends them again."""
+
+    pending: int
+    oldest_at: UtcDatetime | None = None  # when the oldest of them was given
+    next_attempt_at: UtcDatetime | None = None
 
 
 class PartitionOffset(ContractModel):

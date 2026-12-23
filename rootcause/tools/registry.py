@@ -82,6 +82,19 @@ def _pull(a: m.RelationArgs, d: m.PullFollowState) -> Finding:
     return Finding(key, f"{key} {'has' if d.present else 'lacks'} author {a.author_id}", _known(**dict(d)))
 
 
+def _likes(a: m.LikeArgs, d: m.LikeConsistency) -> Finding:
+    text = (
+        f"video {a.video_id}: {d.cached} likes in {d.loaded_shards} loaded shards of Redis,"
+        f" {d.stored_in_loaded} of them in MySQL, counter {d.counter}"
+    )
+    return Finding(f"like:{a.video_id}", text, _known(**dict(d)))
+
+
+def _compensation(a: m.VideoArgs, d: m.CompensationStatus) -> Finding:
+    text = f"video {a.video_id}: {d.pending} likes wait to be sent again"
+    return Finding(f"like_compensation:{a.video_id}", text, _known(**dict(d)))
+
+
 def _group(a: m.GroupArgs, d: m.GroupState) -> Finding:
     return Finding(
         a.group,
@@ -173,6 +186,24 @@ TOOLS: dict[str, ToolSpec] = {
         ),
         ToolSpec(
             "check_pull_follow", "cheap", "redis", "feed_path", m.RelationArgs, m.PullFollowState, _pull
+        ),
+        ToolSpec(
+            "get_like_consistency",
+            "cheap",
+            "mysql+redis",
+            "like_state",
+            m.LikeArgs,
+            m.LikeConsistency,
+            _likes,
+        ),
+        ToolSpec(
+            "get_compensation_status",
+            "cheap",
+            "mysql",
+            "compensation",
+            m.VideoArgs,
+            m.CompensationStatus,
+            _compensation,
         ),
         ToolSpec(
             "kafka_group_describe", "cheap", "kafka", "consumer_state", m.GroupArgs, m.GroupState, _group

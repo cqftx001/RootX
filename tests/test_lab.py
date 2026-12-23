@@ -21,7 +21,10 @@ from redis.retry import Retry
 
 from lab import experiment, faults, normal, probe, seed, services
 from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
+from lab.faults import LikeDispatchPending
+from lab.probe import LIKE_GROUP
 from lab.recorder import snapshot_dir
+from lab.traffic import Client
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
 from rootcause.contracts.incident import Scope
@@ -45,14 +48,14 @@ def settings(**changes: Any) -> ReadOnlySettings:
     return ReadOnlySettings(**(values | changes))
 
 
-def toolbox(config: ReadOnlySettings, wall_ms: int = 120_000) -> Toolbox:
+def toolbox(config: ReadOnlySettings, wall_ms: int = 120_000, video: str = "999") -> Toolbox:
     now = datetime.now(UTC)
     scope = Scope(
         scope_ref="lab",
         environment="lab",
-        viewer_ids={VIEWER, STRANGER},
+        viewer_ids={VIEWER, STRANGER, *map(str, seed.READERS[:2])},
         author_ids={PUSH_AUTHOR, PULL_AUTHOR},
-        video_ids={PUSH_VIDEO, PULL_VIDEO, "999"},
+        video_ids={PUSH_VIDEO, PULL_VIDEO, video},
     )
     return Toolbox(
         run_id="lab",
@@ -102,6 +105,8 @@ def mysql() -> Iterator[pymysql.cursors.Cursor]:
         "SELECT title FROM video_info",
         "SELECT query_sample_text FROM performance_schema.events_statements_summary_by_digest",
         "SELECT * FROM auth_account",
+        "SELECT event_id FROM interaction_like_compensation",
+        "DELETE FROM interaction_like_record",
     ],
 )
 def test_mysql_account_refuses(mysql: pymysql.cursors.Cursor, statement: str) -> None:
@@ -120,6 +125,8 @@ def test_mysql_account_refuses(mysql: pymysql.cursors.Cursor, statement: str) ->
         ("DEL", f"inbox:{VIEWER}"),
         ("GET", "refresh:token"),
         ("SMEMBERS", f"pull_follow:{VIEWER}"),
+        ("SMEMBERS", "like:{1:0}"),
+        ("SADD", "like:{1:0}", "1"),
         ("KEYS", "*"),
         ("CONFIG", "GET", "*"),
         ("FLUSHALL",),
@@ -401,6 +408,56 @@ def test_a_lost_pull_relation_is_put_back() -> None:
     finally:
         fault.recover()
     assert fault.verify_recovered()["relations_present"] > 0
+
+
+def test_a_like_that_kafka_refuses_waits_and_arrives_later() -> None:
+    """Also what the two like tools answer before, during and after it."""
+    assert not experiment.active_file().exists()  # an earlier fault; its journal would be overwritten
+    author, (early, late) = seed.PULL_AUTHORS[0], seed.READERS[:2]
+    client = Client([author, early, late])
+    video = client.publish(author)
+    box = toolbox(settings(), video=video)
+
+    def likes(user: int) -> Any:
+        return data(box.call("get_like_consistency", {"video_id": video, "viewer_id": str(user)}))
+
+    def waiting() -> Any:
+        return data(box.call("get_compensation_status", {"video_id": video}))
+
+    def wait_until_stored(user: int, seconds: float) -> None:
+        deadline = time.monotonic() + seconds
+        while not likes(user).viewer_stored:
+            assert time.monotonic() < deadline
+            time.sleep(0.5)
+
+    assert likes(early).counter is None and waiting().pending == 0
+    client.like(early, video)
+    wait_until_stored(early, 15)
+    seen = likes(early)
+    assert (seen.cached, seen.stored_in_loaded, seen.stored, seen.counter) == (1, 1, 1, 1)
+    assert seen.viewer_cached and seen.loaded_shards >= 1
+
+    fault = LikeDispatchPending()
+    params = experiment.Params.parse(["path=likes"])
+    experiment.Run("like_dispatch_pending", params, lambda: None)._open_journal("like_dispatch_pending")
+    try:  # if this test is killed, the next lab command undoes the fault
+        fault.inject(None)
+        client.like(late, video)  # accepted all the same
+        assert fault.verify_injected()["waiting_likes"] >= 1
+        seen, pending = likes(late), waiting()
+        assert (seen.cached, seen.stored_in_loaded, seen.counter) == (2, 1, 1)
+        assert seen.viewer_cached and not seen.viewer_stored
+        assert pending.pending == 1 and pending.oldest_at <= datetime.now(UTC)
+        group = data(box.call("kafka_group_describe", {"group": LIKE_GROUP}))
+        assert group.members and group.lag == 0
+    finally:
+        with experiment.uninterrupted():
+            fault.recover()
+            fault.verify_recovered()
+            experiment.active_file().unlink()
+        client.close()
+    wait_until_stored(late, 15)
+    assert waiting().pending == 0 and likes(late).counter == 2
 
 
 def test_the_normal_pull_path() -> None:

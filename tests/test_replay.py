@@ -10,6 +10,7 @@ from typing import Any
 import pytest
 
 from lab import recorder as rec
+from lab.experiment import first_look
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
 from rootcause.contracts.incident import Incident, Scope, Subject
 from rootcause.contracts.snapshot import SamplingCost, SnapshotReading
@@ -280,6 +281,8 @@ ARGS: dict[str, dict[str, Any]] = {
     "check_inbox_membership": {"viewer_id": "1", "video_id": "3"},
     "check_outbox_membership": {"author_id": "2", "video_id": "3"},
     "check_pull_follow": {"viewer_id": "1", "author_id": "2"},
+    "get_like_consistency": {"video_id": "3", "viewer_id": "1"},
+    "get_compensation_status": {"video_id": "3"},
     "kafka_group_describe": {"group": GROUP},
     "mysql_top_digests": {},
     "mysql_explain": {"digest_id": DIGESTS[0]},
@@ -503,6 +506,47 @@ def test_a_source_that_was_unreachable_at_the_cutoff_is_noticed(
     assert ("get_video_state: the source was unreachable at the cutoff" in missing) == noticed
 
 
+def like(observed: float, stored: bool | None) -> SnapshotReading:
+    """None: the question failed."""
+    args = {"video_id": "3", "viewer_id": "1"}
+    if stored is None:
+        return reading("get_like_consistency", args, observed, error=ErrorCode.TIMEOUT, message="slow")
+    known = m.LikeConsistency(
+        loaded_shards=1,
+        cached=1,
+        stored_in_loaded=0,
+        stored=0,
+        counter=None,
+        viewer_cached=True,
+        viewer_stored=stored,
+    )
+    return reading("get_like_consistency", args, observed, known.model_dump(mode="json"))
+
+
+@pytest.mark.parametrize("next_try", [True, None])
+def test_the_first_look_knows_the_like_from_redis_only(record: Record, next_try: bool | None) -> None:
+    others = [
+        reading("get_video_state", {"video_id": "3"}, 20, {"exists": True}),
+        reading("get_compensation_status", {"video_id": "3"}, 20, {"pending": 0}),
+        reading("kafka_group_describe", {"group": rec.LIKE_GROUP}, 20, group(0)),
+        reading("change_log", {"minutes": 120}, 20, {"changes": []}),
+    ]
+    snapshot = record(*others, like(20, False), like(25, next_try), like(30, True))
+    first = first_look(snapshot)
+    assert first and at(24) < first < at(25)
+    early, late = (ReplayBackend(snapshot, as_of=moment) for moment in (first, at(30)))
+    question = ("get_like_consistency", {"video_id": "3", "viewer_id": "1"})
+    assert not ask(early, *question).data.viewer_stored and ask(late, *question).data.viewer_stored
+
+
+@pytest.mark.parametrize("likes", [(True, True), (None, True), (False,), (False, None, False), (False, True)])
+def test_no_first_look_without_a_waiting_like_and_everything_else(
+    record: Record, likes: tuple[bool | None, ...]
+) -> None:
+    """In the last case only the other answers are missing."""
+    assert first_look(record(*(like(20 + 5 * i, stored) for i, stored in enumerate(likes)))) is None
+
+
 def test_a_broken_recorder_does_not_end_as_a_recording() -> None:
     def fail() -> list[Subject]:
         raise KeyError("no traffic")
@@ -514,6 +558,7 @@ def test_a_broken_recorder_does_not_end_as_a_recording() -> None:
 
 def test_the_recorder_asks_the_same_in_every_scenario() -> None:
     """Every tool is covered, and nothing depends on what was injected."""
-    asked = {tool for tool, _ in [*rec.STANDING, *rec.questions(INCIDENT.subject)]}
+    own = [call for path in ("feed", "likes") for call in rec.questions(INCIDENT.subject, path)]
+    asked = {tool for tool, _ in [*rec.STANDING, *own]}
     assert asked | {"mysql_explain", "prom_query_range"} == TOOLS.keys()
     assert json.loads(json.dumps(rec.STANDING))  # plain values only

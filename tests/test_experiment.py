@@ -19,12 +19,13 @@ import pytest
 from confluent_kafka import KafkaError, TopicPartition
 
 import lab.__main__ as control
-from lab import experiment, normal, seed, services
+from lab import experiment, faults, normal, seed, services
 from lab import traffic as load
 from lab.experiment import EnvironmentFailure, Params
 from lab.faults import (
     Fault,
     IndexThenWorker,
+    LikeDispatchPending,
     MissingIndex,
     NotConfirmed,
     PublishSurge,
@@ -33,7 +34,7 @@ from lab.faults import (
 )
 from lab.probe import Probe, QueryCost, Reading, Unreadable
 from lab.stages import Stage, judge, summarize
-from lab.traffic import Publication, Read, Traffic
+from lab.traffic import LikeTraffic, Publication, Read, Traffic
 from rootcause.resources import INVENTORY
 
 
@@ -200,7 +201,7 @@ class FakeAdmin:
 
 def test_an_offset_is_never_made_up() -> None:
     source = object.__new__(Probe)
-    source._admin = FakeAdmin(oldest=40)
+    source._admin, source._topic = FakeAdmin(oldest=40), "video.published"
     source._partitions = [TopicPartition("video.published", i) for i in range(2)]
     source._last = {}
     good, never = TopicPartition("video.published", 0, 7), TopicPartition("video.published", 1, -1001)
@@ -269,6 +270,22 @@ def test_a_read_looks_for_delivered_videos_only_as_far_as_needed() -> None:
     assert generator._client.asked == [None, "1"]
     assert delivered.seen_at and not waiting.seen_at and not foreign.seen_at
     assert generator.reads[0].ok and generator.reads[0].ms is not None
+
+
+def test_every_like_is_new_and_counts_once_mysql_has_it(monkeypatch: pytest.MonkeyPatch) -> None:
+    generator = LikeTraffic(2, 10)
+    accepted: list[tuple[int, str]] = []
+    generator._client = SimpleNamespace(
+        publish=lambda author: f"v{author}-{len(accepted)}", like=lambda *pair: accepted.append(pair)
+    )
+    generator._prepare()
+    for number in range(30):
+        generator._publish(0, float(number))()
+    assert len(set(accepted)) == 30 and {fan for fan, _ in accepted} == set(seed.READERS)
+    first, second = generator._tracked[:2]
+    monkeypatch.setattr(load.probe, "stored_likes", lambda pairs: {pairs[0]})
+    generator._look([first, second])
+    assert first.delivered_at and second.delivered_at is None
 
 
 def test_a_generator_that_cannot_keep_up_says_so(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -403,7 +420,7 @@ def fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeFault:
     monkeypatch.setattr(experiment, "STATE", tmp_path)
     monkeypatch.setitem(experiment.FAULTS, "worker_down", lambda _: fake)
     monkeypatch.setattr(experiment, "Traffic", FakeTraffic)
-    monkeypatch.setattr(experiment, "Probe", lambda: None)
+    monkeypatch.setattr(experiment, "Probe", lambda *_: None)
     monkeypatch.setattr(experiment, "check_ready", lambda *_: None)
     monkeypatch.setattr(experiment, "clear_change_log", nothing)
     monkeypatch.setattr(experiment, "wait_for_backlog", lambda *_: [])
@@ -519,6 +536,75 @@ def test_a_failed_recovery_closes_the_lab(fault: FakeFault, monkeypatch: pytest.
     assert experiment.active_file().exists()  # a later command can still try
 
 
+@pytest.mark.parametrize(
+    ("scenario", "params"),
+    [("missing_index", {"path": "likes", "mode": "PULL"}), ("like_dispatch_pending", {})],
+)
+def test_a_scenario_runs_only_on_its_own_path(scenario: str, params: dict[str, str]) -> None:
+    with pytest.raises(ValueError, match="path=likes"):
+        experiment.Run(scenario, Params(**params), nothing)
+
+
+def test_likes_need_the_videos_of_pull_authors() -> None:
+    with pytest.raises(ValueError, match="path"):
+        Params(path="likes")
+    likes, feed = Params.parse(["path=likes"]), Params()
+    assert (likes.group, likes.rate) == ("streamhub-like-write-behind", 2)
+    assert (feed.group, feed.rate) == ("streamhub-feed-fanout", 5)
+
+
+def test_unsent_likes_are_told_from_a_dead_worker() -> None:
+    unsent, dead = LikeDispatchPending(), WorkerDown("streamhub-like-write-behind")
+    nothing_sent = stage(delay_p95=57, produce_rate=0, consume_rate=0)
+    no_worker = stage(delay_p95=57, consume_rate=0, min_members=0, max_members=0, lag_at_end=80)
+    assert judge(nothing_sent, unsent.signature(BASELINE, nothing_sent))[0] == "effective"
+    assert judge(no_worker, dead.signature(BASELINE, no_worker))[0] == "effective"
+    assert judge(no_worker, unsent.signature(BASELINE, no_worker))[0] == "indistinguishable"
+    assert judge(nothing_sent, dead.signature(BASELINE, nothing_sent))[0] == "indistinguishable"
+
+
+def test_the_likes_are_recovered_once_none_waits(monkeypatch: pytest.MonkeyPatch) -> None:
+    fault, left = LikeDispatchPending(), [3, 1, 0]
+    monkeypatch.setattr(faults.time, "sleep", lambda _: None)
+    monkeypatch.setattr(faults.probe, "waiting_likes", lambda: left.pop(0))
+    monkeypatch.setattr(fault, "_limit", lambda: "1048588")
+    assert fault.verify_recovered()["waiting_likes"] == 0 and not left
+    monkeypatch.setattr(fault, "_limit", lambda: "1")
+    with pytest.raises(NotConfirmed, match="still 1"):
+        fault.verify_recovered()
+
+
+def test_a_harmless_window_is_short(monkeypatch: pytest.MonkeyPatch) -> None:
+    assert normal.judge_window(stage(delay_max=8.0))[0] == "control"
+    for wrong in ({"delay_max": 10.0}, {"delay_max": 4.0, "unseen": 1}, {"delay_max": None}, {"rejected": 1}):
+        assert normal.judge_window(stage(**wrong))[0] == "environment_failure", wrong
+
+
+def test_fresh_likes_are_watched_and_the_slowest_kept() -> None:
+    quick, slow = publication(10, 10.5), publication(11, 14)
+    fresh = [publication(20 + i) for i in range(4)]
+    before = publication(1)
+    generator = SimpleNamespace(publications=[before, slow, quick, *fresh])
+    # However many are fresh, the one that waited in a restart is not pushed out.
+    assert experiment.candidates_for_likes(generator, 5) == [quick, slow, fresh[0]]
+
+
+def test_a_like_is_looked_up_by_its_user_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Ten users like the same video. That one of them sees it says nothing about the complaint."""
+    now = experiment.now()
+    theirs = publication(now - 30, now - 29, fan=8, video="7", accepted_at=now - 30)
+    asked = publication(now - 20, None, fan=9, video="7", accepted_at=now - 20)
+    run = experiment.Run("no_fault", Params(path="likes", mode="PULL"), nothing)
+
+    def cut(*_: object) -> float:
+        run.recording = {"complaint": experiment.subject(asked).model_dump(exclude_none=True)}
+        return now
+
+    monkeypatch.setattr(run, "_cut", cut)
+    run._cut_traffic(None, SimpleNamespace(publications=[theirs, asked]))
+    assert run.recording["unseen_at_cutoff"]
+
+
 def test_a_quarantined_lab_refuses(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(experiment, "STATE", tmp_path)
     experiment.quarantine("still broken")
@@ -553,7 +639,7 @@ def test_a_worker_restart_is_undone_like_a_stopped_worker(
         raise KeyboardInterrupt
 
     monkeypatch.setattr(experiment.services, "stop", interrupted)
-    monkeypatch.setattr(experiment, "WorkerDown", lambda: fault)
+    monkeypatch.setattr(experiment, "WorkerDown", lambda *_: fault)
     with pytest.raises(KeyboardInterrupt):
         experiment.Run("no_fault", Params(restart_worker=True), nothing).execute()
     assert fault.log == ["recover", "verify_recovered"] and experiment.active_file().exists()

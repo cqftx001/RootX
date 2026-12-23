@@ -123,6 +123,8 @@ class _Call:
             "check_inbox_membership": lambda a: self._membership(redis_keys.inbox(a.viewer_id), a.video_id),
             "check_outbox_membership": lambda a: self._membership(redis_keys.outbox(a.author_id), a.video_id),
             "check_pull_follow": self._pull_follow,
+            "get_like_consistency": self._like_consistency,
+            "get_compensation_status": self._compensation,
             "kafka_group_describe": self._group,
             "mysql_top_digests": self._top_digests,
             "mysql_explain": self._explain,
@@ -141,8 +143,11 @@ class _Call:
     # ---- MySQL ----
 
     def _query(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
-        """Runs one statement. There is no default schema, so the agent's own queries stay out of StreamHub's
-        statement statistics."""
+        return self._queries((sql, params))[0]
+
+    def _queries(self, *statements: tuple[str, tuple[Any, ...]]) -> list[list[dict[str, Any]]]:
+        """Runs the statements on one snapshot of the data. There is no default schema, so the agent's own
+        queries stay out of StreamHub's statement statistics."""
         left = self.left()
         connection = pymysql.connect(
             host=self._settings.mysql_host,
@@ -156,9 +161,17 @@ class _Call:
             autocommit=True,
             cursorclass=DictCursor,
         )
+        answers = []
         with connection, connection.cursor() as cursor:
-            cursor.execute(sql, params or None)
-            return list(cursor.fetchall())
+            if len(statements) > 1:
+                cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
+            for sql, params in statements:
+                if len(statements) > 1:  # each may only use what the ones before it left
+                    cursor.execute("SET SESSION max_execution_time = %s", (max(1, int(self.left() * 1000)),))
+                    self.left()
+                cursor.execute(sql, params or None)
+                answers.append(list(cursor.fetchall()))
+        return answers
 
     def _video_state(self, args: m.VideoArgs) -> m.VideoState:
         rows = self._query(
@@ -199,6 +212,59 @@ class _Call:
             cached_mode=cached,
             upgrade_requested=bool(row["upgrade_requested"]) if row else None,
             follower_count=row["follower_count"] if row else None,
+        )
+
+    def _like_consistency(self, args: m.LikeArgs) -> m.LikeConsistency:
+        keys = redis_keys.like_sets(args.video_id)
+        with self._redis() as redis:
+            pipe = redis.pipeline()  # across nodes: the cluster client splits it
+            for key in keys:
+                pipe.scard(key)
+            if args.viewer_id:
+                pipe.sismember(redis_keys.like_set_for(args.video_id, args.viewer_id), args.viewer_id)
+            sizes = pipe.execute()
+        member = bool(sizes.pop()) if args.viewer_id else None
+        loaded = {shard for shard, size in enumerate(sizes) if size}  # a loaded one holds a placeholder
+        # After Redis: a like that is on its way is then rather seen as stored than as missing.
+        shards, counters, own = self._queries(
+            (
+                f"SELECT shard, COUNT(*) AS users FROM {SCHEMA}.interaction_like_record"
+                " WHERE video_id = %s AND status = 1 GROUP BY shard",
+                (args.video_id,),
+            ),
+            (
+                f"SELECT like_count, like_updated_at FROM {SCHEMA}.interaction_video_counter"
+                " WHERE video_id = %s",
+                (args.video_id,),
+            ),
+            (
+                f"SELECT status, event_at FROM {SCHEMA}.interaction_like_record"
+                " WHERE video_id = %s AND user_id = %s",
+                (args.video_id, args.viewer_id),  # without a user no row matches
+            ),
+        )
+        if args.viewer_id and redis_keys.like_shard(args.viewer_id) not in loaded:
+            member = None
+        return m.LikeConsistency(
+            loaded_shards=len(loaded),
+            cached=sum(sizes[shard] - 1 for shard in loaded),
+            stored_in_loaded=sum(row["users"] for row in shards if row["shard"] in loaded),
+            stored=sum(row["users"] for row in shards),
+            counter=counters[0]["like_count"] if counters else None,
+            counter_updated_at=_utc(counters[0]["like_updated_at"]) if counters else None,
+            viewer_cached=member,
+            viewer_stored=bool(own and own[0]["status"]) if args.viewer_id else None,
+            viewer_stored_at=_utc(own[0]["event_at"]) if own else None,
+        )
+
+    def _compensation(self, args: m.VideoArgs) -> m.CompensationStatus:
+        [row] = self._query(
+            "SELECT COUNT(*) AS pending, MIN(occurred_at) AS oldest, MIN(next_attempt_at) AS next"
+            f" FROM {SCHEMA}.interaction_like_compensation WHERE video_id = %s",
+            (args.video_id,),
+        )
+        return m.CompensationStatus(
+            pending=row["pending"], oldest_at=_utc(row["oldest"]), next_attempt_at=_utc(row["next"])
         )
 
     def _top_digests(self, args: m.TopDigestsArgs) -> m.DigestList:

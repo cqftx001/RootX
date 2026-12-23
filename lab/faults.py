@@ -5,8 +5,11 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any, ClassVar
 
+from confluent_kafka.admin import AdminClient, AlterConfigOpType, ConfigEntry, ConfigResource, ResourceType
+
 from lab import probe, seed, services
-from lab.probe import Probe
+from lab.config import KAFKA_BOOTSTRAP
+from lab.probe import GROUP, LIKE_TOPIC, Probe
 from lab.stages import Stage
 from lab.traffic import Traffic
 from rootcause.resources import INVENTORY
@@ -100,11 +103,14 @@ class WorkerDown(Fault):
     target = "streamhub-worker"
     recovery = "stop the worker if it still runs, then start it"
 
+    def __init__(self, group: str = GROUP) -> None:
+        self._group = group  # whose silence is looked at; the worker runs all of StreamHub's consumers
+
     def inject(self, traffic: Traffic) -> None:
         services.stop("worker")
 
     def verify_injected(self) -> dict[str, Any]:
-        members = wait_for_members(0)
+        members = wait_for_members(0, self._group)
         if services.owned_pid("worker") or services.healthy("worker"):
             raise NotConfirmed("the worker still runs")
         return {"worker_healthy": False, "members": members}
@@ -115,7 +121,7 @@ class WorkerDown(Fault):
         services.start("worker")
 
     def verify_recovered(self) -> dict[str, Any]:
-        members = wait_for_members(1)
+        members = wait_for_members(1, self._group)
         if not services.healthy("worker"):
             raise NotConfirmed("the worker is not healthy")
         return {"worker_healthy": True, "members": members}
@@ -259,12 +265,69 @@ class PullRelationGap(Fault):
         }
 
 
-def wait_for_members(wanted: int, timeout: float = 60) -> int:
-    source = Probe()
+class LikeDispatchPending(Fault):
+    """Kafka refuses the records of one topic, so the api keeps every like in its table for sending them
+    again. The worker's own attempts fail the same way, until the limit is gone."""
+
+    type = "like.dispatch_pending"
+    target = LIKE_TOPIC
+    recovery = "remove max.message.bytes from interaction.like; the worker then sends the waiting likes"
+    SETTING = "max.message.bytes"
+    REFUSED_WITHIN = 15  # seconds: StreamHub waits up to 10 for Kafka, and then writes the row
+    RETRIED_WITHIN = 240  # seconds: the worker tries once a minute, 200 likes at a time
+
+    def inject(self, traffic: Traffic) -> None:
+        self._alter(AlterConfigOpType.SET, "1")
+
+    def verify_injected(self) -> dict[str, Any]:
+        deadline = time.monotonic() + 30
+        while not (waiting := probe.waiting_likes()):
+            if time.monotonic() > deadline:
+                raise NotConfirmed("no like waits to be sent again")
+            time.sleep(0.5)
+        return {self.SETTING: self._limit(), "waiting_likes": waiting}
+
+    def recover(self) -> None:
+        self._alter(AlterConfigOpType.DELETE, None)
+
+    def verify_recovered(self) -> dict[str, Any]:
+        if (limit := self._limit()) == "1":
+            raise NotConfirmed(f"{self.SETTING} is still {limit}")
+        time.sleep(self.REFUSED_WITHIN)  # a like that was refused just now may not be in the table yet
+        deadline = time.monotonic() + self.RETRIED_WITHIN
+        while waiting := probe.waiting_likes():
+            if time.monotonic() > deadline:
+                raise NotConfirmed(f"{waiting} likes still wait to be sent again")
+            time.sleep(1)
+        return {self.SETTING: limit, "waiting_likes": 0}
+
+    def signature(self, baseline: Stage, symptom: Stage) -> dict[str, bool]:
+        return {
+            "likes_do_not_reach_kafka": symptom.produce_rate < 0.1 * baseline.produce_rate,
+            "consumer_is_alive": symptom.min_members > 0,
+            "nothing_waits_for_the_consumer": symptom.lag_at_end == 0,
+        }
+
+    def _resource(self, **entries: Any) -> tuple[AdminClient, ConfigResource]:
+        admin = AdminClient({"bootstrap.servers": KAFKA_BOOTSTRAP})
+        return admin, ConfigResource(ResourceType.TOPIC, LIKE_TOPIC, **entries)
+
+    def _alter(self, operation: AlterConfigOpType, value: str | None) -> None:
+        entry = ConfigEntry(self.SETTING, value, incremental_operation=operation)
+        admin, topic = self._resource(incremental_configs=[entry])
+        admin.incremental_alter_configs([topic])[topic].result(10)
+
+    def _limit(self) -> str:
+        admin, topic = self._resource()
+        return admin.describe_configs([topic])[topic].result(10)[self.SETTING].value
+
+
+def wait_for_members(wanted: int, group: str = GROUP, timeout: float = 60) -> int:
+    source = Probe(group)
     deadline = time.monotonic() + timeout
     while (members := source.reading().members) != wanted:
         if time.monotonic() > deadline:
-            raise NotConfirmed(f"the fan-out group has {members} members, expected {wanted}")
+            raise NotConfirmed(f"{group} has {members} members, expected {wanted}")
         time.sleep(0.5)
     return members
 
