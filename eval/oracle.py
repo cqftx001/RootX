@@ -6,6 +6,7 @@ Free text (``finding``, ``explanation``) is not judged.
 """
 
 from collections.abc import Collection, Iterable
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -16,6 +17,8 @@ from eval.samples import Sample
 from rootcause.contracts.base import Budget, ErrorCode
 from rootcause.contracts.diagnosis import RootCauseClaim, RootCauseReport, RuledOut
 from rootcause.contracts.evidence import Evidence
+from rootcause.resources import INVENTORY
+from rootcause.resources.inventory import UnknownTargetError
 from rootcause.tools import models as m
 from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.registry import TOOLS
@@ -140,7 +143,10 @@ def supported(sample: Sample, submission: Submission) -> set[str]:
 
 
 def _rejects(entry: RuledOut, claimed: Collection[tuple[str, str]]) -> bool:
-    return any(entry.type == kind and entry.target in (None, target) for kind, target in claimed)
+    target = entry.target
+    with suppress(UnknownTargetError):  # the contracts let a rejected target be anything
+        target = target and INVENTORY.canonical_target(entry.type, target)
+    return any(entry.type == kind and target in (None, true) for kind, true in claimed)
 
 
 def _key(claim: RootCauseClaim) -> tuple[str, str]:
@@ -202,7 +208,9 @@ class _Repeated:
             result: Any = box.call(call.tool, call.args)
             if result.ok:
                 args = TOOLS[call.tool].args.model_validate(call.args)
-                self._facts |= {i: Fact(call.tool, args, result.data) for i in result.evidence_ids}
+                for i in result.evidence_ids:
+                    seen = box.evidence[i].observed_at
+                    self._facts[i] = Fact(call.tool, args, result.data, seen)
             elif result.error.code is ErrorCode.SCOPE_DENIED:
                 self.denied += 1
         self._evidence = box.evidence

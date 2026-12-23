@@ -3,6 +3,7 @@ summaries are not used: a mistake in them must not be able to confirm itself."""
 
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+from datetime import datetime
 from statistics import fmean
 from typing import Any
 
@@ -21,6 +22,7 @@ class Fact:
     tool: str
     args: Any
     data: Any
+    observed_at: datetime
 
 
 class Facts:
@@ -32,10 +34,13 @@ class Facts:
         self._statements = statements
 
     def of(self, tool: str, **args: object) -> list[Any]:
+        """States, as seen during the incident. What was true before it does not explain it."""
         return [
             f.data
             for f in self._facts
-            if f.tool == tool and all(getattr(f.args, name) == value for name, value in args.items())
+            if f.tool == tool
+            and f.observed_at >= self._incident.window.start
+            and all(getattr(f.args, name) == value for name, value in args.items())
         ]
 
     def values(self, metric: str, target: str, window: TimeWindow) -> list[float]:
@@ -95,6 +100,7 @@ class Facts:
             f.data
             for f in self._facts
             if f.tool == tool
+            and f.observed_at >= self._incident.window.start
             and all(
                 getattr(f.args, n) == getattr(subject, n) for n in names & type(f.args).model_fields.keys()
             )
@@ -235,10 +241,8 @@ CHANGES = {"mysql.missing_index": ("mysql", "schema")}
 
 def only_unrelated_changes(kind: str, facts: Facts) -> bool:
     """The claim leans on the change log, but no entry in there has anything to do with it."""
-    logs = facts.of("change_log")
-    return bool(logs) and not any(
-        (c.service, c.kind) == CHANGES.get(kind) for log in logs for c in log.changes
-    )
+    entries = [(change.service, change.kind) for log in facts.of("change_log") for change in log.changes]
+    return bool(entries) and CHANGES.get(kind) not in entries
 
 
 # What a report has to cite to reject an explanation that fits at first sight.

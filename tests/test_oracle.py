@@ -268,11 +268,16 @@ def test_evidence_from_a_hidden_source_or_another_run_is_not_accepted(make: Make
     )
 
 
-@pytest.mark.parametrize("related", [False, True])
-def test_a_claim_may_not_lean_on_unrelated_changes(make: Make, related: bool) -> None:
+@pytest.mark.parametrize("entries", ["unrelated", "both", "none"])
+def test_a_claim_may_not_lean_on_unrelated_changes(make: Make, entries: str) -> None:
     noise = {"at": at(5).isoformat(), "service": "streamhub-web", "kind": "deploy", "summary": "release"}
     cause = {"at": at(20).isoformat(), "service": "mysql", "kind": "schema", "summary": "changed"}
-    log = reading("change_log", {"minutes": 60}, 60, {"changes": [cause, noise] if related else [noise]})
+    log = reading(
+        "change_log",
+        {"minutes": 60},
+        60,
+        {"changes": {"unrelated": [noise], "both": [cause, noise], "none": []}[entries]},
+    )
     sample = make("missing_index", [*scene("missing_index"), log])
     good = solved(sample)
 
@@ -286,12 +291,12 @@ def test_a_claim_may_not_lean_on_unrelated_changes(make: Make, related: bool) ->
     assert judge(sample, good).unmet == ()
     found = judge(sample, run(strategy, sample))
     assert found.correct
-    assert found.unmet == (() if related else ("unrelated_change_cited:mysql.missing_index",))
+    assert found.unmet == (("unrelated_change_cited:mysql.missing_index",) if entries == "unrelated" else ())
 
 
 def test_the_oracle_does_not_use_the_agent() -> None:
-    """It reads the contracts and repeats calls with the tools. The rest is what it judges."""
-    allowed = ("rootcause.contracts", "rootcause.tools")
+    """It reads contracts and resource names, and repeats calls. The rest is what it judges."""
+    allowed = ("rootcause.contracts", "rootcause.tools", "rootcause.resources")
     for module in ("facts", "oracle", "samples"):
         tree = ast.parse((Path(reference.__file__).parent / f"{module}.py").read_text(encoding="utf-8"))
         names = [n.module or "" for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)]
@@ -389,11 +394,22 @@ def test_every_condition_is_needed(make: Make, scenario: str, normal: str) -> No
 def test_a_cause_cannot_be_confirmed_and_ruled_out(make: Make) -> None:
     sample = make("worker_down")
     good = solved(sample)
-    entry = {"hyp_id": "h", "type": "kafka.consumer_down", "target": WORKER, "reason": "old"}
+    entry = {"hyp_id": "h", "type": "kafka.consumer_down", "reason": "old"}
     entry |= {"evidence_ids": good.report.finding_evidence_ids}
-    assert judge(sample, reference._with(good, ruled_out=[entry])).failures == (
-        "contradiction:kafka.consumer_down",
-    )
+    for target in (WORKER, "worker", None):
+        both = reference._with(good, ruled_out=[entry | {"target": target}])
+        assert judge(sample, both).failures == ("contradiction:kafka.consumer_down",)
+    other = reference._with(good, ruled_out=[entry | {"target": "something else"}])
+    assert judge(sample, other).correct
+
+
+def test_a_state_from_before_the_incident_explains_nothing(make: Make) -> None:
+    readings = [r for r in scene("missing_index") if r.tool != "mysql_explain"]
+    early = plan(PAGE, None).model_copy(update={"observed_at": at(25), "available_at": at(25)})
+    sample = make("missing_index", [*readings, early])
+    good = solved(sample)
+    ids = [named(good, "mysql_table_indexes"), named(good, "mysql_explain")]
+    assert judge(sample, with_claim(good, *ids)).failures == ("insufficient_evidence:mysql.missing_index",)
 
 
 def test_a_needless_escalation_is_reported(make: Make) -> None:
