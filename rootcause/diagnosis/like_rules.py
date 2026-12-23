@@ -50,7 +50,9 @@ def _wait(case: Casebook, limit: Budget) -> RootCauseReport | None:
     """Harmless as far as anybody can tell: nothing that delays a like has been there for long."""
     overdue = (likes.waiting_too_long(case), likes.backlog_stays(case), likes.worker_stays_down(case))
     gone, up = likes.writer_gone(case), likes.worker_stays_up(case)
-    if any(fact.holds is not False for fact in overdue) or gone.holds is None or (gone.holds and up.holds):
+    if any(fact.holds is not False for fact in overdue) or not likes.seen_lately(case).holds:
+        return None
+    if gone.holds is None or (gone.holds and up.holds):
         return None  # a running worker without a consumer is not just starting
     facts = (likes.unstored(case), *overdue, gone)
     return report.write(

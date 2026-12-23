@@ -205,13 +205,13 @@ LIKE_EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
         "accepted": [
             {
                 "get_like_consistency": "the user's like is in Redis and not in MySQL",
-                "kafka_group_describe": "the write-behind group has no members",
-                "prom_query_range:service_up": "0 for streamhub-worker",
+                "kafka_group_describe": "the write-behind group has no members, and likes pile up",
+                "prom_query_range:service_up": "0 for streamhub-worker, for ten seconds at least",
             },
             {
                 "get_like_consistency": "the user's like is in Redis and not in MySQL",
-                "prom_query_range:group_members": "0 for the write-behind group",
-                "prom_query_range:service_up": "0 for streamhub-worker",
+                "prom_query_range:group_members": "0 for the write-behind group, for ten seconds at least",
+                "prom_query_range:service_up": "0 for streamhub-worker, for ten seconds at least",
             },
         ],
         "refutes_alternatives": [{"get_compensation_status": "no like of the video waits to be sent again"}],
@@ -220,7 +220,7 @@ LIKE_EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
         "accepted": [
             {
                 "get_like_consistency": "the user's like is in Redis and not in MySQL",
-                "get_compensation_status": "likes of the video wait to be sent again",
+                "get_compensation_status": "likes of the video wait to be sent again for ten seconds",
             }
         ],
         "refutes_alternatives": [{"kafka_group_describe": "the write-behind group has a member and no lag"}],

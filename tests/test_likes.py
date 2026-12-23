@@ -154,7 +154,16 @@ def test_the_rules_tell_them_apart(make_like: Make, scenario: str) -> None:
 def test_only_what_lasts_is_a_fault(make_like: Make, replaced: list[Any], verdict: str) -> None:
     report = solve(make_like("like_on_its_way", *replaced))
     assert report.verdict == verdict
-    assert report.recheck_at == (at(70) if verdict == "observing" else None)
+    assert report.recheck_at == (at(CUTOFF + 10) if verdict == "observing" else None)
+
+
+def test_an_old_look_does_not_make_a_like_harmless(make_like: Make) -> None:
+    sample = make_like("like_on_its_way")
+    old = tuple(
+        r.model_copy(update={"observed_at": at(51)}) if r.tool == "get_like_consistency" else r
+        for r in sample.snapshot.readings
+    )
+    assert solve(replace(sample, snapshot=replace(sample.snapshot, readings=old))).verdict == "unknown"
 
 
 def test_a_like_that_may_be_stuck_elsewhere_makes_the_cause_less_sure(make_like: Make) -> None:

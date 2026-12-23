@@ -171,7 +171,14 @@ def none_waits_too(case: Casebook) -> Fact:
     return none if none.holds else UNKNOWN
 
 
+def seen_lately(case: Casebook) -> Fact:
+    """An older look says nothing about now: the like may be stored by now, or late."""
+    likes = _likes(case)
+    if likes is None:
+        return UNKNOWN
+    return Fact(case.tools.now() - _seen_at(case, likes) < STORING_LIMIT, _ids(likes))
+
+
 def recheck_at(case: Casebook) -> datetime:
-    """By then a like that is still missing is late, whenever before the latest reading it was given."""
-    seen = [e.observed_at for e in case.tools.evidence.values() if e.kind != "source_unavailable"]
-    return max(seen) + STORING_LIMIT
+    """By then a like that is still missing is late, whenever it was given."""
+    return case.tools.now() + STORING_LIMIT
