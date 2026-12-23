@@ -35,7 +35,7 @@
 | 0 | 工程、数据契约、资源清单 | 完成，见 [T0.1](docs/execution/T0.1.md)、[T0.2](docs/execution/T0.2.md) |
 | 1 | 最小观测、故障注入、录制回放、独立判定 | 完成，见 [T0.3](docs/execution/T0.3.md)、[T0.4](docs/execution/T0.4.md)、[T0.6](docs/execution/T0.6.md)、[T0.7](docs/execution/T0.7.md) |
 | 2 | 原型：规则与模型在升级事件上的可行性比较 | 完成，结论是收缩：模型不参与选择检查，见 [T1.0](docs/execution/T1.0.md)、[T1.0 续](docs/execution/T1.0b.md) |
-| 3 | 只读工具、诊断技能、规则基线 | 进行中：关注流和点赞两条链路都能诊断，有独立运行的命令，见 [T0.4b](docs/execution/T0.4b.md)、[T1.5](docs/execution/T1.5.md)、[T1.7](docs/execution/T1.7.md)；日志、链路追踪等工具未完成 |
+| 3 | 只读工具、诊断技能、规则基线 | 进行中：关注流和点赞两条链路都能诊断，有独立运行的命令，能确认投诉的作品是否还在消息队列里，见 [T0.4b](docs/execution/T0.4b.md)、[T1.5](docs/execution/T1.5.md)、[T1.7](docs/execution/T1.7.md)、[T1.1](docs/execution/T1.1.md)；日志、链路追踪等工具未完成 |
 | 4 | MCP Server、规则优先路由、规划与重规划、报告 | 未开始 |
 | 5 | 恢复测试、冻结测试集评测、演示 | 未开始 |
 
@@ -98,4 +98,4 @@ uv run python scripts/verify_streamhub.py ../StreamHub
 
 ## English summary
 
-A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; cases the rules cannot settle go to a model-free search over read-only checks. Work in progress: the project foundation, data contracts, read-only queries for the following feed and likes, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, a command line that turns one complaint into a report (checked against real injected faults), rules that tell a stuck like from one that is merely on its way, and a comparison with a model planner (Qwen) are done. On 18 escalated development recordings the search and the model both passed all 18 by majority of three replays (54/54 and 52/54 single runs), so the model does not choose the checks.
+A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; cases the rules cannot settle go to a model-free search over read-only checks. Work in progress: the project foundation, data contracts, read-only queries for the following feed and likes, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, a command line that turns one complaint into a report (checked against real injected faults), rules that tell a stuck like from one that is merely on its way, a check of whether the very event behind a complaint is still in the Kafka queue, and a comparison with a model planner (Qwen) are done. On 18 escalated development recordings the search and the model both passed all 18 by majority of three replays (54/54 and 52/54 single runs), so the model does not choose the checks.
