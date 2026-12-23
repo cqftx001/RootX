@@ -4,7 +4,7 @@
 
 输入一个业务问题，例如「我关注的作者发了视频，我刷新后看不到」，系统查询业务状态、指标、日志、数据库和消息队列，给出四种结论之一：**故障**、**正常**、**仍在观察窗口内**、**证据不足**。每条结论都能追溯到一次具体查询。系统只给处置建议，不执行任何修改。
 
-> **状态：开发中。** 已经能在录制的事故上诊断关注流的 3 类故障：缺少索引、worker 宕机、发布突增。目前全部由规则和程序搜索完成，模型部分还没有实际运行。现有成绩来自 18 份开发用录制，规则就是对照它们写的，不能当作准确率，见 [T1.0](docs/execution/T1.0.md)。
+> **状态：开发中。** 已经能在录制的事故上诊断关注流的 4 类故障：缺少索引、worker 宕机、发布突增、拉取关系缺失，也能分辨其中两个同时发生。在 18 个规则解决不了的样本上，不用模型的程序搜索和通义模型都全部答对，模型没有带来收益，所以诊断由规则和程序搜索完成。这些是 30 份开发用录制上的成绩，不能当作准确率，见 [T1.0 续](docs/execution/T1.0b.md)。
 
 ## 核心思路
 
@@ -21,7 +21,7 @@
 |---|---|---|
 | 0 | 工程、数据契约、资源清单 | 完成，见 [T0.1](docs/execution/T0.1.md)、[T0.2](docs/execution/T0.2.md) |
 | 1 | 最小观测、故障注入、录制回放、独立判定 | 完成，见 [T0.3](docs/execution/T0.3.md)、[T0.4](docs/execution/T0.4.md)、[T0.6](docs/execution/T0.6.md)、[T0.7](docs/execution/T0.7.md) |
-| 2 | 原型：规则与模型在升级事件上的可行性比较 | 进行中，见 [T1.0](docs/execution/T1.0.md)；模型未运行 |
+| 2 | 原型：规则与模型在升级事件上的可行性比较 | 完成，结论是收缩：模型不参与选择检查，见 [T1.0](docs/execution/T1.0.md)、[T1.0 续](docs/execution/T1.0b.md) |
 | 3 | 只读工具、诊断技能、规则基线 | 未开始 |
 | 4 | MCP Server、规则优先路由、规划与重规划、报告 | 未开始 |
 | 5 | 恢复测试、冻结测试集评测、演示 | 未开始 |
@@ -48,6 +48,7 @@ uv run python -m lab runs                       # 统计所有实验的结果
 uv run python -m lab down
 uv run python -m eval                           # 检查样本是否齐全、判分是否可靠，不需要实验环境
 uv run python -m eval compare                   # 在样本上比较各种诊断策略，需要本机的录制
+uv run python -m eval compare model             # 加上通义模型，需要 DASHSCOPE_API_KEY，会产生费用
 ```
 
 核对资源清单与 StreamHub 源码是否一致（需要 JDK，StreamHub 切到清单里锁定的提交）：
@@ -71,4 +72,4 @@ uv run python scripts/verify_streamhub.py ../StreamHub
 
 ## English summary
 
-A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; six kinds of hard cases are escalated to a model whose plans are validated by code. Work in progress: the project foundation, data contracts, read-only queries for the following feed, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, and a first diagnosis by rules and a model-free search are done. The model planner exists but has not been run.
+A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; six kinds of hard cases are escalated to a model whose plans are validated by code. Work in progress: the project foundation, data contracts, read-only queries for the following feed, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, and a comparison with a model planner (Qwen) are done. On 18 escalated development recordings the search and the model solved the same incidents, so the model does not choose the checks.
