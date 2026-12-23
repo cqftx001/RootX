@@ -17,6 +17,9 @@ PATHS = {
 }
 
 
+REFUTED = "被证据推翻："
+
+
 def write(
     case: Casebook,
     limit: Budget,
@@ -53,7 +56,7 @@ def conclude(
             "hyp_id": kind,
             "type": kind,
             "target": known[kind].target,
-            "reason": f"被证据推翻：{known[kind].title}",
+            "reason": f"{REFUTED}{known[kind].title}",
             "evidence_ids": list(verdict.evidence_ids),
         }
         for kind, verdict in verdicts.items()
