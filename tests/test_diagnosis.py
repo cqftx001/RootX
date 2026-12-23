@@ -374,6 +374,8 @@ def test_a_cause_the_model_does_not_name_is_not_added(make: Make) -> None:
     report = solve(make("missing_index", with_peak()), plan_with(Script(DATABASE, step(done=True))))
     assert report.verdict == "unknown"
     assert "mysql.missing_index" in report.candidates  # but it does not vanish either
+    [note] = [n for n in report.unknowns if n.startswith("mysql.missing_index")]
+    assert "已通过核验" in note and all(i in note for i in report.finding_evidence_ids)
 
 
 @pytest.mark.parametrize(

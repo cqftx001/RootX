@@ -56,7 +56,8 @@ def conclude(
     common = _common(case, limit, reason, tokens) | {"ruled_out": rejected}
     still = [kind for kind, v in verdicts.items() if v.status != "refuted" and kind not in confirmed]
     facts = [
-        f"{kind} 证据已经齐全，但没有被提名为根因"
+        f"{kind} 已通过核验（置信度 {verdicts[kind].confidence}），但没有被提名为根因，"
+        f"依据：{', '.join(verdicts[kind].evidence_ids)}"
         if verdicts[kind].status == "confirmed"
         else f"{kind} 待确认：{', '.join(verdicts[kind].unknown) or '证据不足'}"
         for kind in still
@@ -67,7 +68,7 @@ def conclude(
             common
             | {
                 "verdict": "unknown",
-                "finding": f"{'、'.join(unnamed)} 的证据已经齐全，但没有被提名，因此不下结论"
+                "finding": f"{'、'.join(unnamed)} 已通过核验，但没有被提名，因此不下结论"
                 if unnamed
                 else "现有证据不足以确认根因",
                 "finding_evidence_ids": [i for kind in unnamed for i in verdicts[kind].evidence_ids],

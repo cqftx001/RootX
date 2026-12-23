@@ -128,7 +128,11 @@ def group(members: int) -> dict[str, Any]:
 
 
 def record(
-    tmp_path: Path, scenario: str, readings: list[SnapshotReading] | None = None, **case: Any
+    tmp_path: Path,
+    scenario: str,
+    readings: list[SnapshotReading] | None = None,
+    cursor: str | None = None,
+    **case: Any,
 ) -> Sample:
     recorded = store.save(
         tmp_path / f"{len(list(tmp_path.iterdir()))}",
@@ -138,7 +142,7 @@ def record(
             symptom="feed_missing",
             observed_at=at(60),
             subject=Subject(viewer_id="1", author_id="2", video_id="3"),
-            context={},
+            context={"refresh": cursor is None, "cursor": cursor},
             window=TimeWindow(start=at(30), end=at(60)),
             baseline=TimeWindow(start=at(0), end=at(29.5)),
             services=[],

@@ -195,8 +195,7 @@ class IndexThenWorker(MissingIndex):
     def add(self, source: Probe, begins: Callable[[], None]) -> dict[str, Any]:
         last = source.reading()
         self._slow_rate = (last.consumed - self._first.consumed) / (last.at - self._first.at)
-        begins()
-        services.stop("worker")
+        services.stop("worker", begins)
         return self._worker.verify_injected() | {"consume_rate_until_then": round(self._slow_rate, 2)}
 
     def recover(self) -> None:

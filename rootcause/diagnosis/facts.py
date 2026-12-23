@@ -76,6 +76,12 @@ def entitled(case: Casebook) -> Fact:
     return Fact(public and same and relation.data.following, _ids(video, relation))
 
 
+def asked_for_newest(case: Casebook) -> Fact:
+    """An older page leaves the newest videos out, and rightly so."""
+    context = case.incident.context
+    return Fact(context.refresh is True and context.cursor is None)
+
+
 def undelivered(case: Casebook) -> Fact:
     """The fan-out should have put the video into this inbox by now, and it is not there."""
     return _awaited(case)[0]

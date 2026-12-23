@@ -109,6 +109,11 @@ class Facts:
         ]
 
     @property
+    def asks_for_newest(self) -> bool:
+        context = self._incident.context
+        return context.refresh is True and context.cursor is None
+
+    @property
     def author_id(self) -> str:
         return self._incident.subject.author_id
 
@@ -195,8 +200,8 @@ def _mode_is_pull(f: Facts) -> bool:
 
 
 def _video_is_out(f: Facts) -> bool:
-    """And is still to be seen. An outbox keeps the entry of a deleted video for a while."""
-    return any(
+    """And the page asked for would show it. An outbox keeps the entry of a deleted video for a while."""
+    return f.asks_for_newest and any(
         d.exists and d.status == "PUBLISHED" and d.deleted_at is None and d.author_id == f.author_id
         for d in f.about_complaint("get_video_state")
     )

@@ -87,6 +87,7 @@ HYPOTHESES = {
             "粉丝仍关注 PULL 作者，但拉取集合里缺少这个作者",
             needs=(
                 ("entitled", f.entitled),
+                ("asked_for_newest", f.asked_for_newest),
                 ("author_pulls", f.author_pulls),
                 ("in_outbox", f.in_outbox),
                 ("pull_entry_missing", f.pull_entry_missing),

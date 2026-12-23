@@ -109,6 +109,12 @@ def test_a_lost_relation_explains_only_a_video_that_should_be_seen(
     assert not found.root_causes
 
 
+def test_an_older_page_leaves_the_video_out_and_nothing_is_broken(make: Make) -> None:
+    older = make("pull_relation_gap", cursor="1")
+    assert "insufficient_evidence:feed.pull_relation_gap" in judge(older, solved(older)).failures
+    assert not run(lambda incident, box: diagnose(incident, box, search), older).report.root_causes
+
+
 def test_an_open_cause_has_to_be_named(make: Make) -> None:
     sample = make("missing_index", hidden=("mysql",), undecidable=True)
     good = solved(sample)

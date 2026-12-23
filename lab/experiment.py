@@ -530,8 +530,9 @@ class Run:
                 self.added = {"at": iso(now())}  # known even if what follows is interrupted
 
             seen = self._fault.add(source, begins)
-            if self.added:
-                self.added |= seen | {"confirmed_at": iso(now())}
+            if not self.added:
+                raise NotConfirmed("the worker was gone before it was to be stopped")
+            self.added |= seen | {"confirmed_at": iso(now())}
 
     def _wait(self, traffic: Traffic) -> None:
         time.sleep(1)

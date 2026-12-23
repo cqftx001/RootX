@@ -4,7 +4,7 @@
 
 输入一个业务问题，例如「我关注的作者发了视频，我刷新后看不到」，系统查询业务状态、指标、日志、数据库和消息队列，给出四种结论之一：**故障**、**正常**、**仍在观察窗口内**、**证据不足**。每条结论都能追溯到一次具体查询。系统只给处置建议，不执行任何修改。
 
-> **状态：开发中。** 已经能在录制的事故上诊断关注流的 4 类故障：缺少索引、worker 宕机、发布突增、拉取关系缺失，也能分辨其中两个同时发生。在 18 个规则解决不了的样本上，每个样本回放 3 次、多数答对才算解出，不用模型的程序搜索和通义模型都解出 18 个；按次数算分别是 54/54 和 52/54。模型没有带来收益，所以诊断由规则和程序搜索完成。这些是 30 份开发用录制上的成绩，不能当作准确率，见 [T1.0 续](docs/execution/T1.0b.md)。
+> **状态：开发中。** 已经能在录制的事故上诊断关注流的 4 类故障：缺少索引、worker 宕机、发布突增、拉取关系缺失，也能分辨其中两个同时发生。在 18 个规则解决不了的样本上，每个样本回放 3 次、多数答对才算解出，不用模型的程序搜索和通义模型都解出 18 个（解出指通过该场景的判分：数据库不可用时如实回答「判定不了」算对，8 次查询的双故障确认一个、把另一个列为待查也算对）；按次数算分别是 54/54 和 52/54。模型没有带来收益，所以诊断由规则和程序搜索完成。这些是 30 份开发用录制上的成绩，不能当作准确率，见 [T1.0 续](docs/execution/T1.0b.md)。
 
 ## 核心思路
 
@@ -21,7 +21,7 @@
 
 1. **第一次比较。** 不用模型的程序搜索解出了全部 6 个升级事件，模型没有胜出的余地。这也可能只是题目太简单。
 2. **先加难，再下结论。** 补录 12 个更难的事件：两个故障先后发生、同样的故障但只给 8 次查询、关键数据源不可用、规则表里没有的原因。样本参数和门槛先提交，再录制和比较。
-3. **结果。** 程序搜索和模型都解出 12 个，模型每次还多用约 20 秒和约 5000 token。
+3. **结果。** 程序搜索和模型都解出 12 个，按中位数，模型每次还多用约 20 秒和约 5400 token，查询也更多。
 4. **决定。** 按事先的门槛收缩：由程序搜索选择检查，模型不参与。候选原因只有 4 种，每种都有确定的证据，程序按顺序排查就够了。
 
 这个结论只对目前的规模成立。候选原因明显变多，或证据变成日志这类非结构化文本时，需要重新比较。数据和局限见 [T1.0 续](docs/execution/T1.0b.md)。
@@ -83,4 +83,4 @@ uv run python scripts/verify_streamhub.py ../StreamHub
 
 ## English summary
 
-A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; cases the rules cannot settle go to a model-free search over read-only checks. Work in progress: the project foundation, data contracts, read-only queries for the following feed, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, and a comparison with a model planner (Qwen) are done. On 18 escalated development recordings the search and the model both solved all 18 by majority of three replays (54/54 and 52/54 single runs), so the model does not choose the checks.
+A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; cases the rules cannot settle go to a model-free search over read-only checks. Work in progress: the project foundation, data contracts, read-only queries for the following feed, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, and a comparison with a model planner (Qwen) are done. On 18 escalated development recordings the search and the model both passed all 18 by majority of three replays (54/54 and 52/54 single runs), so the model does not choose the checks.
