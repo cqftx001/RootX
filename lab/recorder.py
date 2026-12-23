@@ -16,6 +16,7 @@ from typing import Any, Self
 
 from lab.clock import now
 from lab.config import STATE
+from lab.probe import GROUP, TOPIC
 from rootcause.contracts.base import TimeWindow
 from rootcause.contracts.incident import Incident, ObservationContext, Scope, Subject
 from rootcause.contracts.snapshot import SamplingCost, SnapshotReading
@@ -35,7 +36,7 @@ MAX_WATCHED = 3
 WORKERS = 4  # few enough not to be a load of their own
 TIMEOUT = 5.0
 
-GROUP, TOPIC = "streamhub-feed-fanout", "video.published"
+FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
 
 type Call = tuple[str, dict[str, Any]]
 
@@ -256,10 +257,11 @@ def series_calls(window: TimeWindow, series: Sequence[tuple[str, str]] = SERIES)
     ]
 
 
-def gaps(recorded: snapshot.Snapshot) -> list[str]:
+def gaps(recorded: snapshot.Snapshot, fan_out: bool = True) -> list[str]:
     """What the diagnosis of any of the scenarios needs and this recording cannot answer.
 
-    Without this, a recording of a dead data source would pass, since every question was asked."""
+    Without this, a recording of a dead data source would pass, since every question was asked. ``fan_out``:
+    the load makes the worker page through followers, so MySQL has to know the statement and its plan."""
     needed = [
         ("produce_rate", TOPIC),
         ("consume_rate", GROUP),
@@ -278,7 +280,16 @@ def gaps(recorded: snapshot.Snapshot) -> list[str]:
         calls += series_calls(window, needed)
     replay = ReplayBackend(recorded)
     failed = [(call, answer) for call in calls if "error" in (answer := _answer(replay, call))]
-    return [f"{tool} {args.get('metric', '')}: {answer['error']}" for (tool, args), answer in failed]
+    missing = [f"{tool} {args.get('metric', '')}: {answer['error']}" for (tool, args), answer in failed]
+    if fan_out:
+        baseline = recorded.incident.baseline.model_dump(mode="json")
+        rows = _answer(replay, ("mysql_top_digests", {"limit": 20, "window": baseline})).get("digests", [])
+        page = [r for r in rows if r["statement"].startswith(FOLLOWER_PAGE) and r["executions"]]
+        if not page:
+            missing.append("mysql_top_digests: no follower query in the baseline")
+        elif "error" in (plan := _answer(replay, ("mysql_explain", {"digest_id": page[0]["digest_id"]}))):
+            missing.append(f"mysql_explain of the follower query: {plan['error']}")
+    return missing
 
 
 # ---- live against replay ----
@@ -294,7 +305,7 @@ def _answer(backend: Backend, call: Call) -> dict[str, Any]:
             **seen.data.model_dump(mode="json"),
         }
     except ToolFailure as failure:
-        return {"error": failure.code.value}
+        return {"error": failure.code.value, "no_data": failure.no_data}
 
 
 def compare(recorded: snapshot.Snapshot, live: Backend) -> list[dict[str, Any]]:

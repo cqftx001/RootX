@@ -1,5 +1,6 @@
 """How an experiment is judged, undone and counted. No Docker needed."""
 
+import contextlib
 import json
 import os
 import signal
@@ -694,3 +695,32 @@ def test_a_recording_is_only_a_sample_if_the_complaint_fits_the_label(
     assert usable("control", None, "pull_author")  # checked one by one instead
     assert not usable("environment_failure", True) and not usable("no_impact", False)
     assert experiment.Run("no_fault", Params(), nothing)._write("control", "")["recording"] is None
+
+
+def test_a_complaint_is_about_something_published_during_the_symptom() -> None:
+    generator = Traffic("PUSH", 5, 10)
+    before, during, fresh = publication(-60), publication(-30), publication(-3)
+    seen = [publication(-29 + i, -28.5 + i) for i in range(5)]
+    for p in (before, during, *seen, fresh):
+        p.at += experiment.now()
+        p.accepted_at = p.at
+    generator.publications = [before, during, *seen, fresh]
+    now = experiment.now()
+    assert experiment.candidates(generator, now - 40) == [during]
+    during.seen_at = now
+    assert experiment.candidates(generator, now - 40) == seen[-3:]
+
+
+def test_a_failed_recording_does_not_cut_the_recovery_short(
+    fault: FakeFault, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def lost(*_: object) -> None:
+        raise EnvironmentFailure("the recording lacks everything")
+
+    monkeypatch.setattr(experiment, "Recorder", lambda *_: contextlib.nullcontext(object()))
+    monkeypatch.setattr(experiment.Run, "_cut_traffic", lost)
+    monkeypatch.setattr(experiment.Run, "_stage", lambda _, name, *__: BASELINE)
+    truth = experiment.Run("worker_down", Params(record=True), nothing).execute()
+    assert truth["validity"] == "environment_failure" and "lacks everything" in truth["reason"]
+    assert truth["recording"] is None and truth["recovery_confirmed"]
+    assert not experiment.active_file().exists() and not experiment.quarantine_file().exists()

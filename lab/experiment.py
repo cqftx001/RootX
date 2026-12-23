@@ -31,6 +31,7 @@ from rootcause.contracts.base import TimeWindow
 from rootcause.contracts.incident import ObservationContext, Subject
 from rootcause.resources import INVENTORY
 from rootcause.tools.live import LiveBackend
+from rootcause.tools.snapshot import SnapshotError
 
 
 @dataclass(frozen=True)
@@ -287,6 +288,8 @@ class Run:
         self.observed: dict[str, Any] = {}
         self.changes: list[dict[str, str]] = []
         self.recording: dict[str, Any] | None = None
+        self.recording_failure: str | None = None
+        self.symptom_from = 0.0  # a complaint is about something published from here on
         self.started_at: str | None = None
         self.stopped_at: str | None = None
 
@@ -319,9 +322,11 @@ class Run:
 
         with Traffic(params.mode, params.publish_rate, params.read_rate) as traffic:
             live = LiveBackend(agent_settings())
-            recorder = (
-                Recorder(live, lambda: [subject(p) for p in candidates(traffic)]) if params.record else None
-            )
+            recorder = None
+            if params.record:
+                recorder = Recorder(
+                    live, lambda: [subject(p) for p in candidates(traffic, self.symptom_from)]
+                )
             with recorder or contextlib.nullcontext():
                 return self._staged(traffic, probe_source, baseline_seconds, recorder)
 
@@ -345,7 +350,9 @@ class Run:
                 self._cut(recorder, asked, context)
             return normal.judge(self.observed)
         if self.scenario == "no_fault":
-            return judge(self._hold(probe_source, traffic, recorder), None)
+            symptom = self._hold(probe_source, traffic, recorder)
+            self._check_recording()
+            return judge(symptom, None)
         fault = FAULTS[self.scenario](params)
         self.guard()
         self._open_journal(self.scenario)
@@ -370,6 +377,7 @@ class Run:
             quarantine(f"p95 delay {after.delay_p95} after the recovery")
             raise EnvironmentFailure("not healthy after the recovery, the lab is quarantined")
         active_file().unlink()
+        self._check_recording()  # only now: the lab had to be put in order first
         return judge(symptom, signature)
 
     def _cut_traffic(self, recorder: Recorder, traffic: Traffic) -> None:
@@ -384,17 +392,17 @@ class Run:
         baseline, symptom = self.stages[0], self.stages[1]
         try:
             complaint, end, as_of = recorder.cut(complaint)
-        except RuntimeError as error:
+            recorded = recorder.save(
+                self.incident_id,
+                complaint=complaint,
+                context=context,
+                baseline=TimeWindow(start=moment(baseline.start + RATE_LOOKBACK), end=moment(baseline.end)),
+                window=TimeWindow(start=moment(symptom.start), end=end),
+                as_of=as_of,
+            )
+        except (RuntimeError, SnapshotError, OSError, ValueError) as error:
             raise EnvironmentFailure(f"the recording failed: {error}") from error
-        recorded = recorder.save(
-            self.incident_id,
-            complaint=complaint,
-            context=context,
-            baseline=TimeWindow(start=moment(baseline.start + RATE_LOOKBACK), end=moment(baseline.end)),
-            window=TimeWindow(start=moment(symptom.start), end=end),
-            as_of=as_of,
-        )
-        if missing := gaps(recorded):
+        if missing := gaps(recorded, self.params.mode == "PUSH"):
             raise EnvironmentFailure(f"the recording lacks {'; '.join(missing)}")
         compared = compare(recorded, LiveBackend(agent_settings()))
         write_json(self.folder / "live_check.json", compared)
@@ -432,12 +440,20 @@ class Run:
         if self.params.peak_rate:
             traffic.publish_rate = self.params.peak_rate
         try:
+            self.symptom_from = now()
             symptom = self._stage("symptom", self.params.hold, source, traffic)
             if recorder:  # still under the same load
-                self._cut_traffic(recorder, traffic)
+                try:
+                    self._cut_traffic(recorder, traffic)
+                except EnvironmentFailure as failure:
+                    self.recording, self.recording_failure = None, str(failure)
             return symptom
         finally:
             traffic.publish_rate = normal_rate
+
+    def _check_recording(self) -> None:
+        if self.recording_failure:
+            raise EnvironmentFailure(self.recording_failure)
 
     def _stage(self, name: str, seconds: float, source: Probe, traffic: Traffic) -> Stage:
         costs = [probe.follower_page()]
@@ -563,10 +579,10 @@ def subject(publication: Publication) -> Subject:
     return Subject(author_id=author, viewer_id=viewer, video_id=publication.video)
 
 
-def candidates(traffic: Traffic) -> list[Publication]:
+def candidates(traffic: Traffic, since: float) -> list[Publication]:
     """What a fan could ask about, latest last: publications that are overdue, or without any, recent ones."""
     due = now() - LATE_SECONDS
-    old = [p for p in list(traffic.publications) if p.tracked and p.accepted_at and p.at <= due]
+    old = [p for p in list(traffic.publications) if p.tracked and p.accepted_at and since <= p.at <= due]
     return [p for p in old if p.seen_at is None] or old[-3:]
 
 

@@ -189,6 +189,14 @@ def test_metrics_do_not_reach_past_the_cutoff(record: Record) -> None:
     assert refused(early, *lag(15, 30)).code is ErrorCode.QUERY_REJECTED
 
 
+def test_a_later_failure_replaces_an_empty_answer_but_not_a_value(record: Record) -> None:
+    empty = series(0, 5, None, error=ErrorCode.SOURCE_UNAVAILABLE, message="none", no_data=True)
+    failed = series(0, 15, None, error=ErrorCode.TIMEOUT, message="prometheus timed out")
+    replay = ReplayBackend(record(empty, series(10, 10.5, {10: 3}), failed))
+    assert refused(replay, *lag(0, 5)).code is ErrorCode.TIMEOUT
+    assert [s.value for s in ask(replay, *lag(0, 15)).data.samples] == [3]
+
+
 def test_a_failed_metric_request_can_be_made_up_for(record: Record) -> None:
     failed = series(0, 10, None, error=ErrorCode.TIMEOUT, message="prometheus timed out")
     snapshot = record(failed, series(0, 15, {0: 1, 5: 2, 10: 3, 15: 4}))
@@ -240,7 +248,9 @@ def test_statement_statistics_of_a_window_know_about_resets(record: Record) -> N
 
 
 def test_changes_are_cut_at_both_ends(record: Record) -> None:
-    changes = [{"at": at(t).isoformat(), "service": "s", "kind": "k", "summary": str(t)} for t in (50, -1000)]
+    changes = [
+        {"at": at(t).isoformat(), "service": "s", "kind": "k", "summary": str(t)} for t in (56, 50, -1000)
+    ]
     replay = ReplayBackend(record(reading("change_log", {"minutes": 120}, 55, {"changes": changes})))
     seen = ask(replay, "change_log", {"minutes": 5})
     assert [c.summary for c in seen.data.changes] == ["50"]
@@ -432,7 +442,10 @@ def test_the_complaint_is_about_something_that_was_watched() -> None:
 def test_a_recording_of_a_dead_source_is_noticed(record: Record) -> None:
     """Every question was asked, and prometheus had nothing: no reason to call that a scene."""
     empty = series(0, 60, None, error=ErrorCode.SOURCE_UNAVAILABLE, message="no samples", no_data=True)
-    missing = rec.gaps(record(empty, members(60, 1)))
+    missing = rec.gaps(
+        record(empty, members(60, 1), digests(0, (DIGESTS[0], 1, 1, -9)), digests(29, (DIGESTS[0], 2, 2, -9)))
+    )
+    assert "mysql_top_digests: no follower query in the baseline" in missing
     assert "prom_query_range group_lag: E_SOURCE_UNAVAILABLE" in missing
     assert not any(gap.startswith("kafka_group_describe") for gap in missing)
 

@@ -102,7 +102,7 @@ class ReplayBackend:
         # Counted from the reading, not from the cutoff: what was logged in between is not known.
         since = latest.observed_at - timedelta(minutes=args.minutes)
         recorded = m.ChangeLog.model_validate(latest.data)
-        data = m.ChangeLog(changes=[c for c in recorded.changes if since <= c.at])
+        data = m.ChangeLog(changes=[c for c in recorded.changes if since <= c.at <= latest.observed_at])
         return Observation(data, latest.observed_at, latest.available_at, latest.complete)
 
     def _series(self, args: m.RangeArgs) -> Observation:
@@ -115,10 +115,14 @@ class ReplayBackend:
             if (query.metric, query.target) != (args.metric, args.target):
                 continue
             if reading.error is not None and not reading.no_data:
-                failed |= dict.fromkeys(query.instants, reading)
+                for instant in query.instants:
+                    failed[instant] = reading
+                    if instant not in values:  # an older "nothing there" no longer stands
+                        answered.pop(instant, None)
                 continue
             for instant in query.instants:
                 answered[instant] = reading
+                failed.pop(instant, None)
                 values.pop(instant, None)
             if reading.error is None:
                 values |= {s.at: s.value for s in m.Series.model_validate(reading.data).samples}
