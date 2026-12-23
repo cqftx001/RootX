@@ -13,6 +13,7 @@ from rootcause.diagnosis.table import RULES
 from rootcause.tools import models as m
 
 GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
+FOLLOW_GROUP = "streamhub-feed-follow"
 FOLLOWERS, FOLLOWERS_INDEX = "user_follow", "idx_followers"
 
 LIMITS = RULES.limits
@@ -156,6 +157,36 @@ def follow_settled(case: Casebook) -> Fact:
     return Fact(settled, ids_of(relation, pull))
 
 
+def ask_follow(case: Casebook) -> None:
+    """Whether the worker has seen the follow at all."""
+    if args := _follow_args(case):
+        case.ask("kafka_group_describe", **args)
+
+
+def _follow_args(case: Casebook) -> dict[str, object] | None:
+    relation = _subject(case)[1]
+    if relation is None or relation.data.since is None:
+        return None
+    return {
+        "group": FOLLOW_GROUP,
+        "viewer_id": case.incident.subject.viewer_id,
+        "since": relation.data.since,
+    }
+
+
+def follow_consumed(case: Casebook) -> Fact:
+    """Otherwise the set lacks the author because the follow never got through, which is another fault."""
+    relation, args = _subject(case)[1], _follow_args(case)
+    group = case.look("kafka_group_describe", **args) if args else None
+    if relation is None or relation.data.events_unsent is None:
+        return UNKNOWN
+    if relation.data.events_unsent:
+        return Fact(False, ids_of(relation))
+    if group is None or group.data.event_waits is None:
+        return UNKNOWN
+    return Fact(not group.data.event_waits, ids_of(relation, group))
+
+
 def not_in_inbox(case: Casebook) -> Fact:
     inbox = _subject(case)[3]
     return Fact(not inbox.data.present, ids_of(inbox)) if inbox else UNKNOWN
@@ -172,15 +203,34 @@ def waits_in_outbox(case: Casebook) -> Fact:
 # ---- the fan-out consumer ----
 
 
+def ask_group(case: Casebook) -> None:
+    case.ask("kafka_group_describe", **_group_args(case))
+
+
+def _group_args(case: Casebook) -> dict[str, object]:
+    """Also how far it is with the video of the complaint, once the time of its publication is known."""
+    video = _subject(case)[0]
+    if video is None or video.data.published_at is None:
+        return {"group": GROUP}
+    return {"group": GROUP, "video_id": case.incident.subject.video_id, "since": video.data.published_at}
+
+
+def _group(case: Casebook) -> Reading | None:
+    return case.look("kafka_group_describe", **_group_args(case))
+
+
 def consumer_gone(case: Casebook) -> Fact:
-    group = case.look("kafka_group_describe", group=GROUP)
+    group = _group(case)
     return Fact(group.data.members == 0, ids_of(group)) if group else UNKNOWN
 
 
-def work_queued(case: Casebook) -> Fact:
-    """If everything is consumed, the video is, too, and the consumer is not what it waits for."""
-    group = case.look("kafka_group_describe", group=GROUP)
-    return Fact(group.data.lag > 0, ids_of(group)) if group else UNKNOWN
+def still_queued(case: Casebook) -> Fact:
+    """The fan-out has not got to the video of the complaint. If it has, neither its pace nor its absence is
+    what keeps the video back, however long the queue is by now."""
+    group = _group(case)
+    if group is None or group.data.event_waits is None:
+        return UNKNOWN
+    return Fact(group.data.event_waits, ids_of(group))
 
 
 def consumer_checked(case: Casebook) -> Fact:

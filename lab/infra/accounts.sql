@@ -69,8 +69,10 @@ GRANT SELECT (video_id, user_id, shard, status, event_at)
 GRANT SELECT (video_id, like_count, like_updated_at)
     ON streamhub.interaction_video_counter TO 'rootcause_ro'@'%'
 //
-GRANT SELECT (video_id, occurred_at, next_attempt_at)
+GRANT SELECT (video_id, user_id, delta, occurred_at, next_attempt_at)
     ON streamhub.interaction_like_compensation TO 'rootcause_ro'@'%'
+//
+GRANT SELECT (topic, partition_key) ON streamhub.user_event_outbox TO 'rootcause_ro'@'%'
 //
 GRANT SELECT (schema_name, digest, digest_text, count_star, sum_timer_wait, max_timer_wait,
               sum_rows_examined, sum_rows_sent, first_seen)

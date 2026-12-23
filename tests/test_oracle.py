@@ -268,15 +268,15 @@ def test_the_oracle_does_not_use_the_agent() -> None:
 def test_the_cost_is_counted_by_the_oracle(make: Make) -> None:
     sample = make("worker_down")
     good = solved(sample)
-    assert (judge(sample, good).calls, judge(sample, good).heavy_calls) == (5, 0)
+    assert (judge(sample, good).calls, judge(sample, good).heavy_calls) == (6, 0)
     ask = Call("mysql_table_indexes", {"table": "user_follow"})
     foreign = replace(good, calls=(*good.calls, Call("get_video_state", {"video_id": "9"})))
-    assert judge(sample, foreign).denied_calls == 1 and judge(sample, foreign).calls == 5
+    assert judge(sample, foreign).denied_calls == 1 and judge(sample, foreign).calls == 6
     assert judge(sample, replace(good, elapsed_ms=120_001)).violations == ("too_slow",)
 
     def greedy(incident: Incident, box: Any) -> Any:
         """The twentieth call is the last. The order in which parallel calls were noted must not matter."""
-        for _ in range(18):
+        for _ in range(17):
             box.call(ask.tool, ask.args)
         report = reference._worker_down(incident, box)
         box.calls.reverse()
@@ -476,9 +476,10 @@ def test_an_unjudged_recording_does_not_hide_a_later_one(make: Make, monkeypatch
     monkeypatch.setattr(samples.snapshot, "load", lambda folder: sample.snapshot)
     case = Case("T-1", "worker_down")
 
-    def truth(verdict: str, minute: int) -> dict[str, Any]:
+    def truth(verdict: str, minute: int, questions: int = recorder.QUESTIONS) -> dict[str, Any]:
         recording = {
             "usable": True,
+            "questions": questions,
             "as_of": f"10:{minute}",
             "snapshot_id": sample.snapshot.manifest.snapshot_id,
         }
@@ -489,6 +490,8 @@ def test_an_unjudged_recording_does_not_hide_a_later_one(make: Make, monkeypatch
     unclear, clear = truth("observing", 10), truth("fault", 20)
     assert isinstance(samples._find(case, [unclear, clear]), Sample)
     assert samples._find(case, [unclear]) == "1 runs, none usable: observing"
+    old = truth("fault", 5, questions=1)  # it cannot tell where the video is in the queue
+    assert samples._find(case, [old]) == "1 runs, none usable: fault"
 
 
 def test_a_truth_of_another_recording_is_refused(make: Make) -> None:

@@ -209,9 +209,14 @@ def test_only_what_lasts_is_a_fault(make_like: Make, replaced: list[Any], verdic
     assert report.recheck_at == (at(CUTOFF + 10) if verdict == "observing" else None)
 
 
-def test_a_like_that_may_be_stuck_elsewhere_makes_the_cause_less_sure(make_like: Make) -> None:
-    [claim] = solve(make_like("like_dispatch_pending", waiting(5))).root_causes
-    assert (claim.type, claim.confidence) == (DISPATCH, "medium")
+def test_the_likes_of_others_that_wait_say_nothing_about_this_one(make_like: Make) -> None:
+    others = waiting(5, own=0)
+    assert solve(make_like("like_dispatch_pending", others)).verdict == "observing"  # it may be on its way
+    [claim] = solve(make_like("like_worker_down", others)).root_causes
+    assert (claim.type, claim.confidence) == (WORKER_DOWN, "high")
+    for scenario in ("like_dispatch_pending", "like_worker_down"):
+        sample = make_like(scenario, others)
+        assert judge(sample, run(reference.right(sample), sample)).correct is (scenario == "like_worker_down")
 
 
 def test_both_faults_at_once_are_both_reported(make_like: Make) -> None:

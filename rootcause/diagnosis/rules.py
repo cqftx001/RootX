@@ -12,6 +12,9 @@ from rootcause.diagnosis.verify import judge_named, verify
 STEPS = [(step, [judge_named(name, f) for name in step.when]) for step in RULES.feed_missing.steps]
 
 
+CONSUMED = "作品的分发消息已经被消费，收件箱里却没有它，原因不在分发的快慢，可能是处理失败进了死信队列"
+
+
 def _longest() -> Budget:
     """What the table asks at most, after the look at the video."""
     asked: list[Check] = []
@@ -47,6 +50,8 @@ def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReaso
     for step, conditions in STEPS:
         for name in step.ask:
             CHECKS[name].run(case)
+        if f.still_queued(case).holds is False:
+            return report.stuck(case, CONSUMED)
         if all(judge(case).holds for judge in conditions):
             for name in step.then:
                 CHECKS[name].run(case)

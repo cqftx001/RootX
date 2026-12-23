@@ -36,6 +36,7 @@ from lab.faults import (
 from lab.probe import GROUP, LIKE_GROUP, Probe
 from lab.recorder import (
     MAX_WATCHED,
+    QUESTIONS,
     RATE_LOOKBACK,
     Recorder,
     answers_all,
@@ -143,18 +144,14 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
             },
         ],
         "refutes_alternatives": [
-            {"kafka_group_describe": "the fan-out group has a member"},
+            {"kafka_group_describe": "the fan-out group has a member, and the video waits in the queue"},
             {"prom_query_range:consume_rate": "above zero, and below the rate of before"},
         ],
     },
     "worker_down": {
         "accepted": [
             {
-                "kafka_group_describe": "the fan-out group has no members",
-                "prom_query_range:service_up": "0 for streamhub-worker",
-            },
-            {
-                "prom_query_range:group_members": "0 for the fan-out group",
+                "kafka_group_describe": "the fan-out group has no members, and the video waits in the queue",
                 "prom_query_range:service_up": "0 for streamhub-worker",
             },
         ],
@@ -171,7 +168,7 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
         "refutes_alternatives": [
             {"mysql_table_indexes": "no index is missing"},
             {"mysql_top_digests": "the follower page examines less than twice the rows of before"},
-            {"kafka_group_describe": "the fan-out group has a member"},
+            {"kafka_group_describe": "the fan-out group has a member, and the video waits in the queue"},
         ],
     },
     "pull_relation_gap": {
@@ -183,6 +180,7 @@ EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
                 "check_inbox_membership": "absent",
                 "get_video_state": "published",
                 "check_outbox_membership": "present",
+                "kafka_group_describe": "the follow group is past the follow",
             }
         ],
         "refutes_alternatives": [],
@@ -216,13 +214,15 @@ LIKE_EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
                 "prom_query_range:group_lag": "above 0 for the write-behind group at the end",
             },
         ],
-        "refutes_alternatives": [{"get_compensation_status": "no like of the video waits to be sent again"}],
+        "refutes_alternatives": [
+            {"get_compensation_status": "the user's like is not waiting to be sent again"}
+        ],
     },
     "like_dispatch_pending": {
         "accepted": [
             {
                 "get_like_consistency": "the user's like is in Redis and not in MySQL",
-                "get_compensation_status": "likes of the video wait to be sent again for ten seconds",
+                "get_compensation_status": "the user's like waits to be sent again for ten seconds",
             }
         ],
         "refutes_alternatives": [{"kafka_group_describe": "the write-behind group has a member and no lag"}],
@@ -531,6 +531,7 @@ class Run:
         if missing:
             raise EnvironmentFailure(f"the recording lacks {'; '.join(missing)}")
         self.recording = {
+            "questions": QUESTIONS,
             "snapshot_id": recorded.manifest.snapshot_id,
             "as_of": iso(as_of.timestamp()),
             "complaint": complaint.model_dump(exclude_none=True),

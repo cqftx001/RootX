@@ -17,6 +17,11 @@ from rootcause.tools.snapshot import Snapshot
 from rootcause.tools.toolbox import Observation
 
 
+def _given(args: dict[str, Any]) -> dict[str, Any]:
+    """A recording may be older than an optional argument."""
+    return {name: value for name, value in args.items() if value is not None}
+
+
 class ReplayBackend:
     source: Literal["replay"] = "replay"
 
@@ -55,8 +60,8 @@ class ReplayBackend:
             return self._digests(args)
         if isinstance(args, m.ChangeLogArgs):
             return self._changes(args)
-        wanted = args.model_dump(mode="json")
-        readings = (r for r in self._readings.get(tool, []) if r.args == wanted)
+        wanted = args.model_dump(mode="json", exclude_none=True)
+        readings = (r for r in self._readings.get(tool, []) if _given(r.args) == wanted)
         return self._answer(tool, latest(tool, readings, self._as_of))
 
     def _answer(self, tool: str, reading: SnapshotReading) -> Observation:

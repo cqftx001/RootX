@@ -90,16 +90,33 @@ def _likes(a: m.LikeArgs, d: m.LikeConsistency) -> Finding:
     return Finding(f"like:{a.video_id}", text, _known(**dict(d)))
 
 
-def _compensation(a: m.VideoArgs, d: m.CompensationStatus) -> Finding:
+def _compensation(a: m.CompensationArgs, d: m.CompensationStatus) -> Finding:
     text = f"video {a.video_id}: {d.pending} likes wait to be sent again"
+    if d.viewer_pending is not None:
+        text += f", {d.viewer_pending} of them by user {a.viewer_id}"
     return Finding(f"like_compensation:{a.video_id}", text, _known(**dict(d)))
 
 
 def _group(a: m.GroupArgs, d: m.GroupState) -> Finding:
+    text = f"{a.group}: {d.members} members, state {d.state}, lag {d.lag}"
+    if d.event:
+        about = f"video {a.video_id}" if a.video_id else f"the follow by {a.viewer_id}"
+        state = {
+            True: "is still in the queue",
+            False: "has been consumed",
+            None: "may or may not be consumed",
+        }
+        text += f"; the event of {about} {state[d.event_waits]}"
     return Finding(
         a.group,
-        f"{a.group}: {d.members} members, state {d.state}, lag {d.lag}",
-        _known(members=d.members, state=d.state, lag=d.lag, unread_partitions=d.unread_partitions),
+        text,
+        _known(
+            members=d.members,
+            state=d.state,
+            lag=d.lag,
+            unread_partitions=d.unread_partitions,
+            event_waits=d.event_waits,
+        ),
         anomalous=d.members == 0,
     )
 
@@ -206,7 +223,7 @@ TOOLS: dict[str, ToolSpec] = {
             "cheap",
             "mysql",
             "compensation",
-            m.VideoArgs,
+            m.CompensationArgs,
             m.CompensationStatus,
             _compensation,
         ),

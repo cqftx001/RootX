@@ -11,10 +11,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from confluent_kafka import TopicPartition
+from confluent_kafka.admin import AdminClient, OffsetSpec
 
-from lab import experiment, faults
-from lab.config import AGENT_ENV, ROOT
-from lab.probe import LIKE_GROUP
+from lab import experiment, faults, seed
+from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, ROOT
+from lab.probe import LIKE_GROUP, TOPIC
 from lab.traffic import LikeTraffic, Traffic
 from rootcause.diagnosis.engine import STRATEGIES
 
@@ -87,6 +89,46 @@ def test_a_missing_index_is_found_while_it_is_missing(watched: dict[str, str]) -
                 fault.verify_recovered()
     experiment.wait_for_backlog()
     assert_all_found(reports, "mysql.missing_index")
+
+
+def dead_letters() -> int:
+    topic = f"{TOPIC}.DLQ"
+    admin = AdminClient({"bootstrap.servers": KAFKA_BOOTSTRAP})
+    partitions = [TopicPartition(topic, p) for p in admin.list_topics(timeout=5).topics[topic].partitions]
+    ends = admin.list_offsets({p: OffsetSpec.latest() for p in partitions})
+    return sum(end.result().offset for end in ends.values())
+
+
+def test_a_video_that_was_dead_lettered_is_not_blamed_on_the_worker(watched: dict[str, str]) -> None:
+    """It left the queue before the worker stopped. That the others wait for the worker is still true."""
+    video, author, fan = 999_001, seed.PUSH_AUTHORS[0], max(seed.fans_of(seed.PUSH_AUTHORS[0]))
+    fault = faults.WorkerDown()
+    seed.remove(video)  # of an earlier run that was killed
+    with Traffic("PUSH", 5, 10) as traffic:
+        time.sleep(65)
+        before = dead_letters()
+        try:
+            since = seed.publish_garbage(video, author).timestamp()
+            deadline = time.monotonic() + 15
+            while dead_letters() == before:
+                assert time.monotonic() < deadline, "the worker did not give the event up"
+                time.sleep(0.2)
+            fault.inject(traffic)
+            fault.verify_injected()
+            time.sleep(40)
+            lost = {"viewer": str(fan), "author": str(author), "video": str(video)}
+            reports = diagnoses("feed_missing", lost, since, watched)
+            others = diagnoses("feed_missing", late(traffic, since), since, watched)
+        finally:
+            with experiment.uninterrupted():
+                fault.recover()
+                fault.verify_recovered()
+                seed.remove(video)
+    experiment.wait_for_backlog()
+    assert_all_found(others, "kafka.consumer_down")
+    for name, report in reports.items():
+        print(name, report["verdict"], report["cost"], report["unknown_reason"], report["ruled_out"])
+        assert report["verdict"] == "unknown" and not report["root_causes"], name
 
 
 def test_likes_that_nobody_stores_are_found(watched: dict[str, str]) -> None:

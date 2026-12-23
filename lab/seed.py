@@ -167,9 +167,34 @@ def delete_keys(redis: RedisCluster, pattern: str) -> None:
     pipeline.execute()
 
 
+def publish_garbage(video: int, author: int) -> datetime:
+    """A published video whose event no consumer can read: they retry nothing and move it to the DLQ. Returns
+    the time of the publication."""
+    at = datetime.now(UTC)
+    at = at.replace(microsecond=at.microsecond // 1000 * 1000)
+    with app_connection() as connection, connection.cursor() as cursor:
+        cursor.execute(
+            "INSERT INTO video_info (id, author_id, title, md5, size_bytes, object_key, status, published_at,"
+            " event_id) VALUES (%s, %s, 'lab', %s, 1, 'lab', 'PUBLISHED', %s, %s)",
+            (video, author, MEDIA_MD5, at.replace(tzinfo=None), str(uuid.uuid4())),
+        )
+        connection.commit()
+    producer = Producer({"bootstrap.servers": KAFKA_BOOTSTRAP, "partitioner": "murmur2_random"})
+    producer.produce("video.published", key=str(video), value=b"not json")
+    if producer.flush(10):
+        raise SystemExit("Kafka did not accept the event")
+    return at
+
+
+def remove(video: int) -> None:
+    with app_connection() as connection, connection.cursor() as cursor:
+        cursor.execute("DELETE FROM video_info WHERE id = %s", (video,))
+        connection.commit()
+
+
 def publish(video: int, author: int, at: datetime) -> None:
     """Sends the event the transcoder would send."""
-    producer = Producer({"bootstrap.servers": KAFKA_BOOTSTRAP})
+    producer = Producer({"bootstrap.servers": KAFKA_BOOTSTRAP, "partitioner": "murmur2_random"})  # as Java
     event = {
         "eventId": str(uuid.uuid4()),
         "videoId": video,

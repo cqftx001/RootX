@@ -536,7 +536,7 @@ def like(observed: float, stored: bool | None) -> SnapshotReading:
 def test_the_first_look_knows_the_like_from_redis_only(record: Record, next_try: bool | None) -> None:
     others = [
         reading("get_video_state", {"video_id": "3"}, 50, {"exists": True}),
-        reading("get_compensation_status", {"video_id": "3"}, 50.2, {"pending": 0}),
+        reading("get_compensation_status", {"video_id": "3", "viewer_id": "1"}, 50.2, {"pending": 0}),
         reading("kafka_group_describe", {"group": rec.LIKE_GROUP}, 50, group(0)),
         reading("change_log", {"minutes": 120}, 50, {"changes": []}),
     ]
@@ -574,6 +574,37 @@ def test_a_broken_recorder_does_not_end_as_a_recording() -> None:
     with rec.Recorder(FakeLive(), fail) as recorder, pytest.raises(RuntimeError, match="no traffic"):
         recorder._thread.join()
         recorder.cut(INCIDENT.subject)
+
+
+def test_the_recorder_asks_for_an_event_as_soon_as_it_knows_its_time() -> None:
+    who, other = Subject(viewer_id="7", author_id="8", video_id="9"), Subject(viewer_id="7", author_id="6")
+    video = {"exists": True, "published_at": at(1).isoformat()}
+    about = {"viewer_id": "7", "author_id": "8"}
+    follow = reading("check_follow_relation", about, 3, {"following": True, "since": at(0).isoformat()})
+    known = [
+        reading("get_video_state", {"video_id": "9"}, 2, video),
+        follow,
+        reading("check_follow_relation", about | {"author_id": "6"}, 4, {"following": False, "since": None}),
+        reading("get_video_state", {"video_id": "9"}, 5, error=ErrorCode.TIMEOUT, message="slow"),
+    ]
+    assert rec.event_questions(who, []) == []
+    published, followed = rec.event_questions(who, known)
+    assert published[1] == {"group": GROUP, "video_id": "9", "since": video["published_at"]}
+    assert followed[1] == {
+        "group": "streamhub-feed-follow",
+        "viewer_id": "7",
+        "since": follow.data["since"],
+    }
+    assert rec.event_questions(other.model_copy(update={"video_id": "5"}), known) == []
+
+
+def test_a_recording_from_before_an_argument_existed_still_answers(record: Record) -> None:
+    old = members(60, 1)
+    old = old.model_copy(update={"args": {"group": GROUP}})
+    replay = ReplayBackend(record(old))
+    assert ask(replay, *ASK_GROUP).data.members == 1
+    about = {"group": GROUP, "video_id": "3", "since": at(0).isoformat()}
+    assert refused(replay, "kafka_group_describe", about).code is ErrorCode.NOT_IN_SNAPSHOT
 
 
 def test_the_recorder_asks_the_same_in_every_scenario() -> None:

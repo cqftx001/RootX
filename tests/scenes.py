@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from eval.cases import Case
-from eval.facts import FOLLOWER_PAGE, GROUP, LIKE_GROUP, TOPIC, WORKER
+from eval.facts import FOLLOW_GROUP, FOLLOWER_PAGE, GROUP, LIKE_GROUP, TOPIC, WORKER
 from eval.samples import Sample, expected
 from rootcause.contracts.base import TimeWindow
 from rootcause.contracts.incident import Incident, Scope, Subject
@@ -75,6 +75,38 @@ def plan(digest: str, key: str | None) -> SnapshotReading:
     return reading("mysql_explain", {"digest_id": digest}, 59, data)
 
 
+PUBLISHED, FOLLOWED = 40, -900
+
+
+def fan_out(
+    members: int,
+    lag: int,
+    first: int = 90,
+    later: int = 100,
+    seconds: float = 60,
+    published: float = PUBLISHED,
+) -> list[SnapshotReading]:
+    """The group by itself, and with the place of the video, sent as message ``first`` or later."""
+    state = group(members, queued(lag))
+    event = {"partition": 0, "first": first, "later": later}
+    about = {"group": GROUP, "video_id": "3", "since": at(published).isoformat()}
+    return [
+        reading("kafka_group_describe", {"group": GROUP}, seconds, state),
+        reading("kafka_group_describe", about, seconds, state | {"event": event}),
+    ]
+
+
+def follow_seen(lag: int = 0) -> SnapshotReading:
+    about = {"group": FOLLOW_GROUP, "viewer_id": "1", "since": at(FOLLOWED).isoformat()}
+    event = {"partition": 0, "first": 10, "later": 12}
+    return reading("kafka_group_describe", about, 60, group(1, queued(lag)) | {"event": event})
+
+
+def followed(since: float = FOLLOWED, unsent: int | None = 0) -> SnapshotReading:
+    data = {"following": True, "since": at(since).isoformat(), "events_unsent": unsent}
+    return reading("check_follow_relation", WHO, 60, data)
+
+
 def scene(scenario: str) -> list[SnapshotReading]:
     gone, down = scenario in ("missing_index", TWO), scenario in ("worker_down", TWO)
     lost = scenario == "pull_relation_gap"
@@ -84,10 +116,15 @@ def scene(scenario: str) -> list[SnapshotReading]:
     late = gone or down or surge
     there = not (late or pull)
     timeline = {"size": 1, "published_at": None}
-    video = {"exists": True, "author_id": "2", "status": "PUBLISHED", "published_at": at(40).isoformat()}
+    video = {
+        "exists": True,
+        "author_id": "2",
+        "status": "PUBLISHED",
+        "published_at": at(PUBLISHED).isoformat(),
+    }
     return [
         reading("get_video_state", {"video_id": "3"}, 60, video),
-        reading("check_follow_relation", who, 60, {"following": True, "since": at(-900).isoformat()}),
+        followed(),
         reading("get_fanout_mode", {"author_id": "2"}, 60, author_mode("PULL" if pull else "PUSH")),
         reading(
             "check_inbox_membership", {"viewer_id": "1", "video_id": "3"}, 60, timeline | {"present": there}
@@ -96,9 +133,8 @@ def scene(scenario: str) -> list[SnapshotReading]:
         reading(
             "check_outbox_membership", {"author_id": "2", "video_id": "3"}, 60, timeline | {"present": pull}
         ),
-        reading(
-            "kafka_group_describe", {"group": GROUP}, 60, group(0 if down else 1, queued(60 if late else 0))
-        ),
+        *fan_out(0 if down else 1, 60 if late else 0),
+        follow_seen(),
         reading(
             "mysql_table_indexes",
             {"table": "user_follow"},
@@ -137,11 +173,13 @@ def likes(stored: int = 4, viewer_stored: bool | None = False, **changes: Any) -
     return reading("get_like_consistency", {"video_id": "3", "viewer_id": "1"}, 60, data)
 
 
-def waiting(pending: int, since: float = 35) -> SnapshotReading:
-    oldest = at(since).isoformat() if pending else None
-    return reading(
-        "get_compensation_status", {"video_id": "3"}, 60, {"pending": pending, "oldest_at": oldest}
-    )
+def waiting(pending: int, since: float = 35, own: int | None = None) -> SnapshotReading:
+    """``own``: of the viewer. Unless told otherwise, theirs is the oldest."""
+    own = min(pending, 1) if own is None else own
+    oldest = at(since).isoformat()
+    data = {"pending": pending, "oldest_at": oldest if pending else None}
+    data |= {"viewer_pending": own, "viewer_oldest_at": oldest if own else None}
+    return reading("get_compensation_status", {"video_id": "3", "viewer_id": "1"}, 60, data)
 
 
 def writers(members: int, lag: int = 0) -> SnapshotReading:

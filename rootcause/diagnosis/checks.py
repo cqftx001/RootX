@@ -28,6 +28,8 @@ def delivery(case: Casebook) -> None:
     if f.mode(case) == "PULL":
         pull = case.ask("check_pull_follow", **pair)
         case.ask("check_outbox_membership", author_id=s.author_id, video_id=s.video_id)
+        if pull.data and not pull.data.present:
+            f.ask_follow(case)
     # A video from before its author's upgrade to PULL was pushed, and the fan sees it all the same.
     if f.mode(case) != "PULL" or (pull.data and not pull.data.present):
         case.ask("check_inbox_membership", viewer_id=s.viewer_id, video_id=s.video_id)
@@ -61,10 +63,10 @@ CHECKS = {
     for check in (
         Check(
             "consumer_group",
-            "members and lag of the consumer group that delivers videos to inboxes",
+            "members and lag of the consumer group that fills the inboxes, and whether it got to this video",
             1,
             ("kafka_group_describe",),
-            lambda case: case.ask("kafka_group_describe", group=f.GROUP),
+            f.ask_group,
         ),
         Check("worker_up", "whether the worker process is up", 1, _PROM, _during("service_up", f.WORKER)),
         Check(
