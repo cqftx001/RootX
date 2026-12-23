@@ -4,7 +4,6 @@ Both run open loop: a slow server does not slow the arrivals down, so it cannot 
 generator itself cannot keep up, it says so in `broken` and the run is void.
 """
 
-import itertools
 import random
 import threading
 from collections.abc import Callable, Iterator, Sequence
@@ -41,7 +40,8 @@ class Publication:
 @dataclass
 class Read:
     at: float
-    ms: float | None = None  # None: no answer yet
+    ms: float | None = None  # until the first page; None: no answer yet
+    done_at: float | None = None  # all pages
     ok: bool = False
 
 
@@ -79,12 +79,15 @@ class Client:
         self._http.close()
 
 
-def refreshes(readers: Sequence[int]) -> Iterator[int]:
-    """Everybody once per round, in changing order. A fixed order would keep step with the authors, and every
-    publication would wait equally long for its reader."""
+def rounds(users: Sequence[int]) -> Iterator[int]:
+    """Everybody once per round, in changing order.
+
+    A fixed order keeps step with the other rates: every publication would wait equally long for its reader,
+    and at 50 per second all tracked ones would belong to a single fan.
+    """
     order = random.Random(0)
     while True:
-        yield from order.sample(readers, len(readers))
+        yield from order.sample(users, len(users))
 
 
 class Traffic:
@@ -107,7 +110,7 @@ class Traffic:
         self._client = Client([*self._authors, *seed.READERS])
         # Separate workers: slow reads must not delay the publications, or the other way round.
         self._pools = [ThreadPoolExecutor(WORKERS) for _ in range(2)]
-        authors, readers = itertools.cycle(self._authors), refreshes(seed.READERS)
+        authors, readers = rounds(self._authors), rounds(seed.READERS)
         jobs: list[tuple[Any, ...]] = [
             (
                 self._arrivals,
@@ -206,7 +209,8 @@ class Traffic:
                         break
                 read.ok = True
             except httpx.HTTPError:
-                read.ms = read.ms or (now() - at) * 1000
+                pass  # not ok
+            read.done_at = now()
 
         return send
 

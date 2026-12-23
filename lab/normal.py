@@ -58,10 +58,13 @@ def pull_author() -> dict[str, Any]:
         for _ in range(PAGE):
             publish(other)
         first_page, cursor_text = page()
-        second_page, _ = page(cursor_text)
+        later: list[str] = []
+        while cursor_text and video not in later and len(later) < 10 * PAGE:  # other authors publish, too
+            videos, cursor_text = page(cursor_text)
+            later += videos
         return result | {
             "on_first_page_after_ten_newer": video in first_page,
-            "on_second_page_after_ten_newer": video in second_page,
+            "on_later_page_after_ten_newer": video in later,
         }
     finally:
         client.close()
@@ -76,7 +79,7 @@ EXPECTED = {
     "on_refreshed_first_page": True,
     "on_page_of_old_cursor": False,
     "on_first_page_after_ten_newer": False,
-    "on_second_page_after_ten_newer": True,
+    "on_later_page_after_ten_newer": True,
 }
 
 

@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import threading
+from collections import Counter
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
@@ -20,7 +21,7 @@ from lab import experiment, normal, seed
 from lab import traffic as load
 from lab.experiment import EnvironmentFailure, Params
 from lab.faults import Fault, MissingIndex, NotConfirmed, PublishSurge, WorkerDown
-from lab.probe import Probe, QueryCost, Reading
+from lab.probe import Probe, QueryCost, Reading, Unreadable
 from lab.stages import Stage, judge, summarize
 from lab.traffic import Publication, Read, Traffic
 from rootcause.resources import INVENTORY
@@ -80,7 +81,7 @@ def publication(at: float, seen_at: float | None = None, **changes: Any) -> Publ
     return Publication(at=at, seen_at=seen_at, **(values | changes))
 
 
-READ = Read(at=1, ms=5, ok=True)
+READ = Read(at=1, ms=5, done_at=1.1, ok=True)
 
 
 def summary(
@@ -114,14 +115,16 @@ def test_unseen_publications_count_with_the_time_they_have_waited() -> None:
 
 
 def test_the_measurement_waits_until_every_publication_is_decided() -> None:
-    assert experiment.open_publications([publication(1)], 0, 20)
+    assert experiment.undecided([publication(1)], [], 0, 20)
+    assert experiment.undecided([publication(1, tracked=False, video=None)], [], 0, 20)
+    assert experiment.undecided([], [Read(at=1, ms=5)], 0, 20)
     decided = [
         publication(1, 2),
         publication(1, tracked=False),
         publication(1, rejected=True),
         publication(25),
     ]
-    assert not experiment.open_publications(decided, 0, 20)
+    assert not experiment.undecided(decided, [READ, Read(at=25)], 0, 20)
 
 
 def test_one_unseen_publication_is_not_healthy() -> None:
@@ -154,7 +157,9 @@ def test_rejected_failed_and_unanswered_requests_are_not_healthy() -> None:
     seen = publication(1, 1.1)
     assert summary([seen], [READ]).healthy
     assert not summary([seen, publication(1, rejected=True, video=None)], [READ]).healthy
-    for bad in (Read(at=1, ms=5, ok=False), Read(at=1), Read(at=19, ms=60_000, ok=True)):
+    assert summary([seen, publication(1, video=None, tracked=False)], [READ]).rejected == 1  # no answer
+    first_page_only = Read(at=1, ms=5, done_at=31, ok=True)  # the other pages came after the decision
+    for bad in (Read(at=1, ms=5, done_at=2), Read(at=1), first_page_only):
         assert summary([seen], [READ, bad]).failed_reads == 1
         assert not summary([seen], [READ, bad]).healthy
     assert not summary([seen], []).healthy
@@ -176,19 +181,42 @@ def test_an_offset_is_never_made_up() -> None:
     source = object.__new__(Probe)
     source._admin = FakeAdmin(oldest=40)
     source._partitions = [TopicPartition("video.published", i) for i in range(2)]
+    source._last = {}
     good, never = TopicPartition("video.published", 0, 7), TopicPartition("video.published", 1, -1001)
-    assert source._consumed([good, never]) == 47  # it would start at the oldest event, not at zero
-    with pytest.raises(RuntimeError, match="partitions"):
-        source._consumed([good])
+    assert source._positions([good, never]) == {
+        0: 7,
+        1: 40,
+    }  # not zero
+    with pytest.raises(Unreadable, match="partitions"):
+        source._positions([good])
 
     class Failed:
         partition, offset, error = 1, 5, KafkaError(KafkaError._TIMED_OUT)
 
-    with pytest.raises(RuntimeError, match="partition 1"):
-        source._consumed([good, Failed()])
+    with pytest.raises(Unreadable, match="partition 1"):
+        source._positions([good, Failed()])
+
+
+def test_an_offset_that_goes_back_is_not_a_rate() -> None:
+    source = object.__new__(Probe)
+    source._last = {}
+    assert source._forward("committed", {0: 5, 1: 9}) == 14
+    with pytest.raises(Unreadable, match="partition 0 went back"):  # although the sum has grown
+        source._forward("committed", {0: 4, 1: 20})
 
 
 # ---- the load ----
+
+
+@pytest.mark.parametrize("rate", [5, 15, 50])
+def test_the_tracked_publications_cover_all_fans(rate: float) -> None:
+    generator = Traffic("PUSH", rate, 10)
+    authors = load.rounds(generator._authors)
+    for number in range(int(60 * rate)):
+        generator._publish(next(authors), number / rate)
+    by_fan = Counter(p.fan for p in generator._tracked)
+    assert set(by_fan) == set(seed.READERS)
+    assert max(by_fan.values()) < 2 * len(generator._tracked) / len(seed.READERS)
 
 
 def test_a_reader_is_the_last_fan_of_every_author() -> None:
@@ -258,6 +286,13 @@ def test_an_injection_without_impact_is_not_a_sample() -> None:
 def test_a_peak_on_a_missing_index_is_not_proof_of_slowness() -> None:
     peak = stage(delay_p95=30, produce_rate=10, consume_rate=6, rows_per_query=400_000)
     assert judge(peak, MissingIndex().signature(BASELINE, peak))[0] == "indistinguishable"
+
+
+def test_the_signatures_use_the_limits_of_the_evidence() -> None:
+    stuck = stage(delay_p95=30, consume_rate=0, rows_per_query=400_000)
+    assert judge(stuck, MissingIndex().signature(BASELINE, stuck))[0] == "indistinguishable"
+    dearer = stage(delay_p95=25, produce_rate=50, consume_rate=25, rows_per_query=1_500)
+    assert judge(dearer, PublishSurge(50).signature(BASELINE, dearer))[0] == "indistinguishable"
 
 
 def test_a_surge_needs_the_query_cost_to_be_known() -> None:
@@ -344,6 +379,7 @@ def fault(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeFault:
     monkeypatch.setattr(experiment, "Probe", lambda: None)
     monkeypatch.setattr(experiment, "check_ready", lambda *_: None)
     monkeypatch.setattr(experiment, "clear_change_log", nothing)
+    monkeypatch.setattr(experiment, "wait_for_backlog", lambda *_: [])
     monkeypatch.setattr(experiment.time, "sleep", lambda _: None)
     monkeypatch.setattr(experiment.Run, "_log_change", lambda *_: None)
     return fake
@@ -359,7 +395,6 @@ def run(
         return result() if callable(result) else result
 
     monkeypatch.setattr(experiment.Run, "_stage", measure)
-    monkeypatch.setattr(experiment.Run, "_drain", lambda *_: None)
     return experiment.Run("worker_down", Params(), guard).execute()
 
 
@@ -568,12 +603,15 @@ def test_no_connection_settings_for_a_broken_lab(
     monkeypatch.setattr(control, "LOCK_FILE", tmp_path / "lock")
     control.env()
     assert "ROOTCAUSE_MYSQL_HOST" in capsys.readouterr().out
-    experiment.write_json(experiment.active_file(), {})
+    experiment.write_json(experiment.active_file(), {"phase": "injected"})
     with pytest.raises(SystemExit, match="left its fault"):
         control.env()
     with control.LOCK_FILE.open("w") as lock:  # the experiment is still running
         fcntl.flock(lock, fcntl.LOCK_EX)
         control.env()
+        experiment.write_json(experiment.active_file(), {"phase": "recovering"})  # seed holds the lock
+        with pytest.raises(SystemExit, match="left its fault"):
+            control.env()
     experiment.quarantine("still broken")
     with pytest.raises(SystemExit, match="quarantined"):
         control.env()

@@ -49,31 +49,45 @@ def root_connection() -> pymysql.Connection:
     )
 
 
+class Unreadable(Exception):
+    """The lab did not give a usable value. Never replaced by a guess."""
+
+
 class Probe:
     def __init__(self) -> None:
+        self._last: dict[tuple[str, int], int] = {}
         self._admin = AdminClient({"bootstrap.servers": KAFKA_BOOTSTRAP})
         partitions = self._admin.list_topics(TOPIC, timeout=10).topics[TOPIC].partitions
         self._partitions = [TopicPartition(TOPIC, number) for number in partitions]
 
     def reading(self) -> Reading:
-        """Consumed before produced, so that the lag is never negative. Raises rather than guess an offset."""
+        """Consumed before produced, so that the lag is never negative."""
         request = [ConsumerGroupTopicPartitions(GROUP, self._partitions)]
         committed = self._admin.list_consumer_group_offsets(request)[GROUP].result(10).topic_partitions
         ends = self._admin.list_offsets({p: OffsetSpec.latest() for p in self._partitions})
-        produced = sum(future.result(10).offset for future in ends.values())
+        produced = self._forward("end", {p.partition: ends[p].result(10).offset for p in self._partitions})
+        consumed = self._forward("committed", self._positions(committed))
         group = self._admin.describe_consumer_groups([GROUP])[GROUP].result(10)
-        return Reading(now(), produced, self._consumed(committed), len(group.members))
+        return Reading(now(), produced, consumed, len(group.members))
 
-    def _consumed(self, committed: list[TopicPartition]) -> int:
+    def _forward(self, kind: str, offsets: dict[int, int]) -> int:
+        """The sum. An offset that goes back would turn into a rate that nobody had."""
+        for partition, offset in offsets.items():
+            if offset < self._last.get((kind, partition), 0):
+                raise Unreadable(f"the {kind} offset of partition {partition} went back")
+            self._last[kind, partition] = offset
+        return sum(offsets.values())
+
+    def _positions(self, committed: list[TopicPartition]) -> dict[int, int]:
         if failed := [p for p in committed if p.error]:
-            raise RuntimeError(f"no offset for partition {failed[0].partition}: {failed[0].error}")
+            raise Unreadable(f"no offset for partition {failed[0].partition}: {failed[0].error}")
         if len(committed) != len(self._partitions):
-            raise RuntimeError(f"offsets of {len(committed)} partitions, expected {len(self._partitions)}")
+            raise Unreadable(f"offsets of {len(committed)} partitions, expected {len(self._partitions)}")
         never = [TopicPartition(TOPIC, p.partition) for p in committed if p.offset < 0]
         # The group starts reading at the oldest event, so that is where an uncommitted partition stands.
         oldest = self._admin.list_offsets({p: OffsetSpec.earliest() for p in never}) if never else {}
-        known = sum(p.offset for p in committed if p.offset >= 0)
-        return known + sum(future.result(10).offset for future in oldest.values())
+        positions = {p.partition: p.offset for p in committed if p.offset >= 0}
+        return positions | {p.partition: future.result(10).offset for p, future in oldest.items()}
 
 
 def missing_indexes(table: str = "user_follow") -> list[str]:

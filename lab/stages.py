@@ -29,16 +29,16 @@ class Stage:
     max_members: int
     lag_at_end: int
     published: int
-    rejected: int  # publications the api did not accept
+    rejected: int  # publications the api refused, or had not answered when decided
     tracked: int
     undelivered: int  # tracked, accepted, and still not in the last fan's timeline when decided
     unseen: int  # the same for the fan's feed responses
     delivery_p95: float | None  # seconds into the timeline, in Redis
     delay_p50: float | None  # seconds until a feed response had it; None: nothing tracked, which is not fast
     delay_p95: float | None
-    delay_max: float | None
+    delay_max: float | None  # with unseen > 0 the largest delays are lower bounds
     reads: int
-    failed_reads: int  # refused, or without an answer when decided
+    failed_reads: int  # refused, or not complete when decided
     read_p95_ms: float | None
     follower_queries: int | None  # None: MySQL has no statistics on this statement
     query_ms: float | None  # per follower query
@@ -68,10 +68,13 @@ def percentile(values: Sequence[float], share: float) -> float | None:
     return sorted(values)[math.ceil(share * len(values)) - 1] if values else None
 
 
-def open_publications(publications: Sequence[Publication], start: float, end: float) -> bool:
+def undecided(publications: Sequence[Publication], reads: Sequence[Read], start: float, end: float) -> bool:
+    """Whether anything that began in the stage is still on its way."""
     return any(
-        p.tracked and not p.rejected and p.seen_at is None for p in publications if start <= p.at < end
-    )
+        not p.rejected and (p.video is None or (p.tracked and p.seen_at is None))
+        for p in publications
+        if start <= p.at < end
+    ) or any(r.done_at is None for r in reads if start <= r.at < end)
 
 
 def summarize(
@@ -99,7 +102,7 @@ def summarize(
     deliveries, undelivered = waits([p.delivered_at for p in tracked])
     delays, unseen = waits([p.seen_at for p in tracked])
     asked = [r for r in reads if start <= r.at < end]
-    answered = [r for r in asked if r.ms is not None and r.at + r.ms / 1000 <= decided]
+    complete = [r for r in asked if r.ok and r.done_at is not None and r.done_at <= decided]
     before, after = queries
     calls = after.calls - before.calls if before and after else None
     if calls is not None and calls < 0:  # the statistics were reset in between
@@ -115,7 +118,7 @@ def summarize(
         max_members=max(r.members for r in readings),
         lag_at_end=last.lag,
         published=len(sent),
-        rejected=sum(p.rejected for p in sent),
+        rejected=sum(p.rejected or p.video is None for p in sent),
         tracked=len(tracked),
         undelivered=undelivered,
         unseen=unseen,
@@ -124,8 +127,8 @@ def summarize(
         delay_p95=percentile(delays, 0.95),
         delay_max=max(delays, default=None),
         reads=len(asked),
-        failed_reads=len(asked) - sum(r.ok for r in answered),
-        read_p95_ms=percentile([r.ms for r in answered if r.ms is not None], 0.95),
+        failed_reads=len(asked) - len(complete),
+        read_p95_ms=percentile([r.ms for r in complete if r.ms is not None], 0.95),
         follower_queries=calls,
         query_ms=(after.ms - before.ms) / calls if before and after and calls else None,
         rows_per_query=(after.rows - before.rows) / calls if before and after and calls else None,
@@ -143,7 +146,7 @@ def judge(symptom: Stage, signature: dict[str, bool] | None) -> tuple[Validity, 
         if symptom.requests_failed:
             counts = f"{symptom.rejected} publications and {symptom.failed_reads} reads failed"
             return "indistinguishable", f"{delay}, but {counts}"
-        return "no_impact", f"{delay}, below {LATE_SECONDS:.0f} s"
+        return "no_impact", f"{delay}, below {LATE_SECONDS:.0f} s; {symptom.unseen} publications not seen"
     if unmet := [name for name, met in signature.items() if not met]:
         return "indistinguishable", f"{delay}, but not observed: {', '.join(unmet)}"
     return "effective", delay

@@ -79,7 +79,7 @@ class MissingIndex(Fault):
     def signature(self, baseline: Stage, symptom: Stage) -> dict[str, bool]:
         return {
             "follower_query_examines_10x_rows": slow_follower_query(baseline, symptom),
-            "consumer_is_alive": symptom.min_members > 0,
+            "consumer_is_alive": symptom.min_members > 0 and symptom.consume_rate > 0,
             # Not just slower than the arrivals: a harmless peak on top would look like that, too.
             "consumer_is_slower_than_before": symptom.consume_rate < 0.8 * baseline.consume_rate,
         }
@@ -155,7 +155,7 @@ class PublishSurge(Fault):
             "consumer_is_not_slower_than_before": symptom.consume_rate >= baseline.consume_rate,
             "follower_query_is_unchanged": symptom.rows_per_query is not None
             and baseline.rows_per_query is not None
-            and not slow_follower_query(baseline, symptom),
+            and symptom.rows_per_query < 2 * baseline.rows_per_query,
         }
 
 
