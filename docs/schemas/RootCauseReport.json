@@ -36,7 +36,7 @@
     },
     "EscalationReason": {
       "additionalProperties": false,
-      "description": "Why the rules could not finish, handed to the model together with what they already found.",
+      "description": "Why the rules could not finish, handed on together with what they already found.",
       "properties": {
         "kind": {
           "enum": [
@@ -446,6 +446,7 @@
     "route": {
       "enum": [
         "rules",
+        "search",
         "model"
       ],
       "title": "Route",

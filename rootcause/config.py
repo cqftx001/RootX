@@ -1,5 +1,7 @@
 """Connection settings of the read-only identities, taken from ``ROOTCAUSE_*`` environment variables."""
 
+from pathlib import Path
+
 from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -17,4 +19,6 @@ class ReadOnlySettings(BaseSettings):
     redis_password: SecretStr
     kafka_bootstrap: str
     prometheus_url: str
+    # Written by ``python -m rootcause watch``. Without it nothing is known about SQL of an earlier time.
+    statement_history: Path | None = None
     timeout_seconds: int = Field(default=5, ge=1, le=30)  # per request to a data source

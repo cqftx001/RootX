@@ -3,22 +3,18 @@
 There is no way from here to a live source: a question the recording cannot answer fails.
 """
 
-from collections.abc import Collection, Iterable
+from collections.abc import Collection
 from datetime import datetime, timedelta
 from typing import Any, Literal
 
 from rootcause.contracts.base import ErrorCode, TimeWindow
 from rootcause.contracts.snapshot import SnapshotReading
 from rootcause.tools import models as m
-from rootcause.tools.digests import between
 from rootcause.tools.errors import ToolFailure
+from rootcause.tools.readings import later, latest, statements
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.snapshot import Snapshot
 from rootcause.tools.toolbox import Observation
-
-
-def _later(reading: SnapshotReading) -> tuple[datetime, datetime]:
-    return reading.observed_at, reading.available_at
 
 
 class ReplayBackend:
@@ -61,19 +57,7 @@ class ReplayBackend:
             return self._changes(args)
         wanted = args.model_dump(mode="json")
         readings = (r for r in self._readings.get(tool, []) if r.args == wanted)
-        return self._answer(tool, self._latest(tool, readings, self._as_of))
-
-    def _latest(self, tool: str, readings: Iterable[SnapshotReading], at: datetime) -> SnapshotReading:
-        """The newest reading at or before ``at``. A nearer one after it is the future."""
-        past = [r for r in readings if r.observed_at <= at]
-        if not past:
-            raise ToolFailure(ErrorCode.NOT_IN_SNAPSHOT, "there is no reading of this up to that time")
-        latest = max(reversed(past), key=_later)  # of equal ones, the one recorded last
-        if at - latest.observed_at > timedelta(seconds=TOOLS[tool].ttl_seconds):
-            raise ToolFailure(ErrorCode.STALE_DATA, "the last reading of this is too old")
-        if latest.error is not None:
-            raise ToolFailure(latest.error, latest.message or "failed", no_data=latest.no_data)
-        return latest
+        return self._answer(tool, latest(tool, readings, self._as_of))
 
     def _answer(self, tool: str, reading: SnapshotReading) -> Observation:
         data = TOOLS[tool].result.model_validate(reading.data)
@@ -82,35 +66,26 @@ class ReplayBackend:
     def _digests(self, args: m.TopDigestsArgs) -> Observation:
         tool = "mysql_top_digests"
         readings = self._readings.get(tool, [])
-        end = self._latest(tool, readings, args.window.end if args.window else self._as_of)
-        after = m.DigestList.model_validate(end.data)
-        if args.window is None:
-            data = m.DigestList(digests=after.digests[: args.limit])
-        else:
-            start = self._latest(tool, readings, args.window.start)
-            if start.observed_at == end.observed_at:
-                raise ToolFailure(ErrorCode.NOT_IN_SNAPSHOT, "the window lies between two readings")
-            rows = between(m.DigestList.model_validate(start.data), after)
-            known = sorted((r for r in rows.values() if r is not None), key=lambda r: -r.total_ms)
-            unknown = [digest for digest, row in rows.items() if row is None]
-            covers = TimeWindow(start=start.observed_at, end=end.observed_at)
-            data = m.DigestList(digests=known[: args.limit], unknown=unknown, covers=covers)
+        if args.window:
+            return statements(readings, args.window, args.limit)
+        end = latest(tool, readings, self._as_of)
+        data = m.DigestList(digests=m.DigestList.model_validate(end.data).digests[: args.limit])
         return Observation(data, end.observed_at, end.available_at, end.complete)
 
     def _changes(self, args: m.ChangeLogArgs) -> Observation:
-        latest = self._latest("change_log", self._readings.get("change_log", []), self._as_of)
+        last = latest("change_log", self._readings.get("change_log", []), self._as_of)
         # Counted from the reading, not from the cutoff: what was logged in between is not known.
-        since = latest.observed_at - timedelta(minutes=args.minutes)
-        recorded = m.ChangeLog.model_validate(latest.data)
-        data = m.ChangeLog(changes=[c for c in recorded.changes if since <= c.at <= latest.observed_at])
-        return Observation(data, latest.observed_at, latest.available_at, latest.complete)
+        since = last.observed_at - timedelta(minutes=args.minutes)
+        recorded = m.ChangeLog.model_validate(last.data)
+        data = m.ChangeLog(changes=[c for c in recorded.changes if since <= c.at <= last.observed_at])
+        return Observation(data, last.observed_at, last.available_at, last.complete)
 
     def _series(self, args: m.RangeArgs) -> Observation:
         """Three kinds of missing: the source had no sample, the source did not answer, nobody asked."""
         answered: dict[datetime, SnapshotReading] = {}
         failed: dict[datetime, SnapshotReading] = {}
         values: dict[datetime, float] = {}
-        for reading in sorted(self._readings.get("prom_query_range", []), key=_later):
+        for reading in sorted(self._readings.get("prom_query_range", []), key=later):
             query = m.RangeArgs.model_validate(reading.args)
             if (query.metric, query.target) != (args.metric, args.target):
                 continue

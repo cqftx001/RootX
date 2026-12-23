@@ -141,7 +141,7 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
         top1=bool(report.root_causes) and _key(report.root_causes[0]) in truth.causes,
         confident=bool(high),
         confidently_wrong=bool(high - truth.causes),
-        needless_escalation=report.route == "model" and not sample.case.escalates,
+        needless_escalation=report.route != "rules" and not sample.case.escalates,
         excluded=(sum(excluded(r, shown) for r in rules), sum(len(r.excludes) for r in rules)),
         calls=sample.case.budget.calls - submission.budget_left.calls,
         heavy_calls=sample.case.budget.heavy_calls - submission.budget_left.heavy_calls,

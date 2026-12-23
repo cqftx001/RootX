@@ -1,0 +1,48 @@
+"""A report as text for a person. Everything in it comes from the report and its evidence."""
+
+from collections.abc import Iterable, Mapping
+
+from rootcause.contracts.diagnosis import RootCauseReport
+from rootcause.contracts.evidence import Evidence
+from rootcause.diagnosis.report import REFUTED
+
+VERDICTS = {"fault": "故障", "normal": "正常", "observing": "仍在观察", "unknown": "判定不了"}
+CONFIDENCE = {"high": "高", "medium": "中", "low": "低"}
+
+
+def as_text(report: RootCauseReport, evidence: Mapping[str, Evidence]) -> str:
+    def cited(ids: Iterable[str]) -> list[str]:
+        known = sorted((evidence[i] for i in dict.fromkeys(ids)), key=lambda e: e.observed_at)
+        return [f"  - {e.observed_at:%H:%M:%S} [{e.source_id}] {e.summary}" for e in known]
+
+    lines = [f"结论：{VERDICTS[report.verdict]}", report.finding]
+    if report.unknown_reason and report.unknown_reason != report.finding:
+        lines.append(f"原因：{report.unknown_reason}")
+    for reason in report.escalation_reasons:
+        if reason.note != report.unknown_reason:
+            lines.append(f"规则没有定论，继续搜索的原因：{reason.note}")
+    if report.recheck_at:
+        lines.append(f"复查时间：{report.recheck_at:%Y-%m-%d %H:%M:%S} UTC")
+    for claim in report.root_causes:
+        lines += ["", f"根因：{claim.type}（{claim.target}），置信度{CONFIDENCE[claim.confidence]}"]
+        if claim.explanation != report.finding:
+            lines.append(f"  {claim.explanation}")
+        lines += cited(claim.evidence_ids)
+    told = {i for claim in report.root_causes for i in claim.evidence_ids}
+    if rest := [i for i in report.finding_evidence_ids if i not in told]:
+        lines += ["", "其他依据：" if told else "依据：", *cited(rest)]
+    if report.ruled_out:
+        lines += ["", "已排除："]
+        shown = {*told, *report.finding_evidence_ids}
+        for gone in report.ruled_out:
+            lines.append(f"  - {gone.reason.removeprefix(REFUTED)}（{gone.type}：{gone.target}）")
+            lines += [f"  {line}" for line in cited(i for i in gone.evidence_ids if i not in shown)]
+            shown |= {*gone.evidence_ids}
+    if report.candidates:
+        lines += ["", f"仍有可能：{'、'.join(report.candidates)}"]
+    if report.unknowns:
+        lines += ["", "不知道的：", *(f"  - {text}" for text in report.unknowns)]
+    lines += ["", f"影响：{report.impact.summary}"]
+    cost = report.cost
+    lines.append(f"代价：{cost.calls} 次查询（重型 {cost.heavy_calls} 次），{cost.elapsed_ms / 1000:.1f} 秒")
+    return "\n".join(lines)

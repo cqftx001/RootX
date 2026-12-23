@@ -62,7 +62,7 @@ class Hypothesis(ContractModel):
 
 
 class EscalationReason(ContractModel):
-    """Why the rules could not finish, handed to the model together with what they already found."""
+    """Why the rules could not finish, handed on together with what they already found."""
 
     kind: Literal[
         "multi_anomaly",
@@ -154,7 +154,7 @@ class RootCauseReport(ContractModel):
 
     incident_id: Text
     verdict: Literal["fault", "normal", "observing", "unknown"]
-    route: Literal["rules", "model"]
+    route: Literal["rules", "search", "model"]  # who chose the checks at last
     escalation_reasons: list[EscalationReason] = []
     business_path: Text
     finding: Text
@@ -188,6 +188,6 @@ class RootCauseReport(ContractModel):
             raise ValueError("an observing verdict needs recheck_at")
         if self.verdict == "unknown" and not (self.unknown_reason and self.unknowns):
             raise ValueError("an unknown verdict needs a reason and the missing facts")
-        if (self.route == "model") != bool(self.escalation_reasons):
-            raise ValueError("escalation reasons are required on the model route and forbidden otherwise")
+        if (self.route != "rules") != bool(self.escalation_reasons):
+            raise ValueError("escalation reasons are required beyond the rules and forbidden otherwise")
         return self

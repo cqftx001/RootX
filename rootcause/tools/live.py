@@ -23,6 +23,7 @@ from rootcause.contracts.base import ErrorCode
 from rootcause.resources import INVENTORY, redis_keys
 from rootcause.tools import models as m
 from rootcause.tools.errors import ToolFailure
+from rootcause.tools.history import StatementHistory
 from rootcause.tools.toolbox import Observation
 
 SCHEMA = "streamhub"
@@ -68,6 +69,8 @@ class LiveBackend:
 
     def __init__(self, settings: ReadOnlySettings) -> None:
         self._settings = settings
+        file = settings.statement_history
+        self._history = StatementHistory(file) if file else None
         # Kept open: under load the machine can run out of ports, and then only the agent would go blind.
         limits = httpx.Limits(max_keepalive_connections=8, keepalive_expiry=60)
         self._http = httpx.Client(limits=limits)
@@ -76,6 +79,8 @@ class LiveBackend:
         return datetime.now(UTC)
 
     def run(self, tool: str, args: Any, timeout: float) -> Observation:
+        if isinstance(args, m.TopDigestsArgs) and args.window and self._history:
+            return self._history.window(args)  # MySQL itself only has the totals of this moment
         observed_at = datetime.now(UTC)
         call = _Call(self._settings, self._http, min(timeout, self._settings.timeout_seconds))
         try:

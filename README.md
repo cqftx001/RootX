@@ -4,7 +4,7 @@
 
 输入一个业务问题，例如「我关注的作者发了视频，我刷新后看不到」，系统查询业务状态、指标、日志、数据库和消息队列，给出四种结论之一：**故障**、**正常**、**仍在观察窗口内**、**证据不足**。每条结论都能追溯到一次具体查询。系统只给处置建议，不执行任何修改。
 
-> **状态：开发中。** 已经能在录制的事故上诊断关注流的 4 类故障：缺少索引、worker 宕机、发布突增、拉取关系缺失，也能分辨其中两个同时发生。在 18 个规则解决不了的样本上，每个样本回放 3 次、多数答对才算解出，不用模型的程序搜索和通义模型都解出 18 个（解出指通过该场景的判分：数据库不可用时如实回答「判定不了」算对，8 次查询的双故障确认一个、把另一个列为待查也算对）；按次数算分别是 54/54 和 52/54。模型没有带来收益，所以诊断由规则和程序搜索完成。这些是 30 份开发用录制上的成绩，不能当作准确率，见 [T1.0 续](docs/execution/T1.0b.md)。
+> **状态：开发中。** 已经能在录制的事故上诊断关注流的 4 类故障：缺少索引、worker 宕机、发布突增、拉取关系缺失，也能分辨其中两个同时发生。用命令行输入一次投诉就能得到报告，在实验环境里注入真实故障验证过，见 [T1.7](docs/execution/T1.7.md)。在 18 个当时规则解决不了的样本上，每个样本回放 3 次、多数答对才算解出，不用模型的程序搜索和通义模型都解出 18 个（解出指通过该场景的判分：数据库不可用时如实回答「判定不了」算对，8 次查询的双故障确认一个、把另一个列为待查也算对）；按次数算分别是 54/54 和 52/54。模型没有带来收益，所以诊断由规则和程序搜索完成。这些是 30 份开发用录制上的成绩，不能当作准确率，见 [T1.0 续](docs/execution/T1.0b.md)。
 
 ## 核心思路
 
@@ -24,6 +24,8 @@
 3. **结果。** 程序搜索和模型都解出 12 个，按中位数，模型每次还多用约 20 秒和约 5400 token，查询也更多。
 4. **决定。** 按事先的门槛收缩：由程序搜索选择检查，模型不参与。候选原因只有 4 种，每种都有确定的证据，程序按顺序排查就够了。
 
+后来又补了一个更简单的对照：不看中间结果，按固定顺序查完所有检查。在每次 20 次查询的预算下，它同样解出全部样本，只是平均多查几次。预算降到 12 次时，3 份双故障录制里它每份只确认一个根因，程序搜索仍确认两个，见 [T1.7](docs/execution/T1.7.md)。
+
 这个结论只对目前的规模成立。候选原因明显变多，或证据变成日志这类非结构化文本时，需要重新比较。数据和局限见 [T1.0 续](docs/execution/T1.0b.md)。
 
 ## 进度
@@ -33,7 +35,7 @@
 | 0 | 工程、数据契约、资源清单 | 完成，见 [T0.1](docs/execution/T0.1.md)、[T0.2](docs/execution/T0.2.md) |
 | 1 | 最小观测、故障注入、录制回放、独立判定 | 完成，见 [T0.3](docs/execution/T0.3.md)、[T0.4](docs/execution/T0.4.md)、[T0.6](docs/execution/T0.6.md)、[T0.7](docs/execution/T0.7.md) |
 | 2 | 原型：规则与模型在升级事件上的可行性比较 | 完成，结论是收缩：模型不参与选择检查，见 [T1.0](docs/execution/T1.0.md)、[T1.0 续](docs/execution/T1.0b.md) |
-| 3 | 只读工具、诊断技能、规则基线 | 进行中：关注流和点赞两条链路都能诊断，见 [T0.4b](docs/execution/T0.4b.md)、[T1.5](docs/execution/T1.5.md)；独立运行的诊断命令未完成 |
+| 3 | 只读工具、诊断技能、规则基线 | 进行中：关注流和点赞两条链路都能诊断，有独立运行的命令，见 [T0.4b](docs/execution/T0.4b.md)、[T1.5](docs/execution/T1.5.md)、[T1.7](docs/execution/T1.7.md)；日志、链路追踪等工具未完成 |
 | 4 | MCP Server、规则优先路由、规划与重规划、报告 | 未开始 |
 | 5 | 恢复测试、冻结测试集评测、演示 | 未开始 |
 
@@ -63,6 +65,17 @@ uv run python -m eval compare                   # 在样本上比较各种诊断
 uv run python -m eval compare model             # 加上通义模型，需要 DASHSCOPE_API_KEY，会产生费用
 ```
 
+诊断一次投诉。三个 ID 都是 StreamHub 里的，`--since` 是问题开始的时间或多久以前：
+
+```bash
+eval "$(uv run python -m lab env)"              # 只读账号的连接配置
+uv run python -m rootcause watch                # 在另一个终端里一直运行，缺索引要靠它采样才能确认
+uv run python -m rootcause diagnose feed_missing --viewer <粉丝> --author <作者> --video <作品> --since 2m
+uv run python -m rootcause diagnose like_gap --video <作品> --viewer <点赞的人> --since 2m
+uv run python -m rootcause replay .lab/snapshots/<录制>   # 诊断一份录制，不需要实验环境
+uv run python -m rootcause rules                # 规则表和它的哈希
+```
+
 核对资源清单与 StreamHub 源码是否一致（需要 JDK，StreamHub 切到清单里锁定的提交）：
 
 ```bash
@@ -76,7 +89,8 @@ uv run python scripts/verify_streamhub.py ../StreamHub
 | `rootcause/contracts/` | 事件、证据、假设、升级原因、报告的数据契约 |
 | `rootcause/resources/` | Agent 允许提到的 StreamHub 资源，以及 Redis key 规则 |
 | `rootcause/tools/` | 只读查询工具，统一检查范围、预算和参数；可查真实环境，也可查录制 |
-| `rootcause/diagnosis/` | 规则、程序搜索、模型规划，以及它们共用的证据核验 |
+| `rootcause/diagnosis/` | 规则表 `rules.toml`、程序搜索、固定顺序的对照、模型规划，以及它们共用的证据核验 |
+| `rootcause/cli.py` | 命令行入口 |
 | `lab/` | 实验环境、故障注入与录制，`rootcause` 不允许导入 |
 | `eval/` | 样本清单、判分程序、参考报告和策略比较，`rootcause` 不允许导入 |
 | `docs/schemas/` | 导出的 JSON Schema |
@@ -84,4 +98,4 @@ uv run python scripts/verify_streamhub.py ../StreamHub
 
 ## English summary
 
-A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; cases the rules cannot settle go to a model-free search over read-only checks. Work in progress: the project foundation, data contracts, read-only queries for the following feed and likes, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, rules that tell a stuck like from one that is merely on its way, and a comparison with a model planner (Qwen) are done. On 18 escalated development recordings the search and the model both passed all 18 by majority of three replays (54/54 and 52/54 single runs), so the model does not choose the checks.
+A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; cases the rules cannot settle go to a model-free search over read-only checks. Work in progress: the project foundation, data contracts, read-only queries for the following feed and likes, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, a command line that turns one complaint into a report (checked against real injected faults), rules that tell a stuck like from one that is merely on its way, and a comparison with a model planner (Qwen) are done. On 18 escalated development recordings the search and the model both passed all 18 by majority of three replays (54/54 and 52/54 single runs), so the model does not choose the checks.

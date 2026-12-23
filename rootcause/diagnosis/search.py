@@ -12,7 +12,7 @@ from rootcause.diagnosis.verify import HYPOTHESES, verify
 
 # What each check can establish, by the names in ``verify``.
 SHOWS = {
-    "consumer_group": {"consumer_gone", "consumer_checked"},
+    "consumer_group": {"consumer_gone", "consumer_checked", "work_queued"},
     "worker_up": {"worker_stopped"},
     "arrivals": {"arrivals_surged"},
     "consumption": {"consumption_held", "consumption_fell"},
@@ -49,7 +49,7 @@ def search(case: Casebook, limit: Budget, reason: EscalationReason) -> RootCause
         ]
         if not options or not (undecided or unsure):
             confirmed = [kind for kind, verdict in verdicts.items() if verdict.status == "confirmed"]
-            return report.conclude(case, limit, confirmed, reason=reason)
+            return report.conclude(case, limit, confirmed, route="search", reason=reason)
         open_facts = [verdicts[kind].needed for kind in undecided] + [verdicts[k].unknown for k in unsure]
         best = min(options, key=lambda check: _rank(check, undecided, open_facts))
         best.run(case)

@@ -95,7 +95,7 @@ def _run(model: Model, case: Casebook, limit: Budget, reason: EscalationReason) 
             if any(check.name == name for check in available(case, done)):
                 CHECKS[name].run(case)
                 done.add(name)
-    return report.conclude(case, limit, causes, reason=reason, tokens=tokens)
+    return report.conclude(case, limit, causes, route="model", reason=reason, tokens=tokens)
 
 
 def _parse(text: str, case: Casebook, done: set[str]) -> Step:

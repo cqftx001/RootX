@@ -75,7 +75,7 @@ CASES = (
     Case("S8b-1", "missing_index", {"seed": 81, "peak_rate": 15}, **_NO_MYSQL),
     Case("S8b-2", "missing_index", {"seed": 82, "peak_rate": 12, "unrelated_changes": 2}, **_NO_MYSQL),
     Case("S8b-3", "missing_index", {"seed": 83, "peak_rate": 18}, **_NO_MYSQL),
-    # A cause the rule table has no branch for.
+    # When these were compared, the rule table had no branch for this cause. It got one in T1.7.
     Case("S9-1", "pull_relation_gap", {"seed": 91, "mode": "PULL"}),
     Case("S9-2", "pull_relation_gap", {"seed": 92, "mode": "PULL", "publish_rate": 6}),
     Case("S9-3", "pull_relation_gap", {"seed": 93, "mode": "PULL", "unrelated_changes": 3}),

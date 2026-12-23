@@ -12,9 +12,8 @@ from eval.oracle import judge
 from eval.runner import Strategy, StrategyFailed, run
 from eval.samples import Sample, load
 from lab.config import STATE
-from rootcause.diagnosis.engine import diagnose
+from rootcause.diagnosis.engine import STRATEGIES, diagnose
 from rootcause.diagnosis.planner import Completion, Model, ModelFailure, plan_with
-from rootcause.diagnosis.search import search
 
 PARALLEL = 4
 
@@ -39,8 +38,9 @@ class Counted:
 
 def strategies(model: Model | None) -> dict[str, Callable[[Counted | None], Strategy]]:
     found: dict[str, Callable[[Counted | None], Strategy]] = {
-        "A+": lambda _: lambda incident, box: diagnose(incident, box),
-        "B": lambda _: lambda incident, box: diagnose(incident, box, search),
+        "A": lambda _: STRATEGIES["fixed"],
+        "A+": lambda _: STRATEGIES["rules"],
+        "B": lambda _: STRATEGIES["search"],
     }
     if model:
         found["D"] = lambda counted: lambda incident, box: diagnose(incident, box, plan_with(counted))
@@ -108,7 +108,8 @@ def table(attempts: list[Attempt]) -> str:
             f"{len(FIRST)} of the first escalated incidents solved; of {all_of_them} "
             f"attempts at them {sure} were confident, {wrong} of those wrong"
         )
-    return "\n".join([*lines, *broken_conditions(attempts), f"decision: {decide(attempts)}"])
+    gated = [a for a in attempts if a.strategy != "A"]  # it came later than the gate, and is no part of it
+    return "\n".join([*lines, *broken_conditions(gated), f"decision: {decide(gated)}"])
 
 
 def main(model: Model | None = None) -> int:

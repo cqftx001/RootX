@@ -1,8 +1,5 @@
 """Statements about an incident that evidence can prove or disprove. ``holds`` is None as long as nobody
 knows: a missing answer is never a "no".
-
-The thresholds were set on the prototype recordings and what healthy traffic looked like there, see
-docs/execution/T1.0.md.
 """
 
 from collections.abc import Callable
@@ -12,19 +9,16 @@ from statistics import fmean
 
 from rootcause.contracts.base import TimeWindow
 from rootcause.diagnosis.casebook import Casebook, Reading, windows
+from rootcause.diagnosis.table import RULES
 from rootcause.tools import models as m
 
 GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
 FOLLOWERS, FOLLOWERS_INDEX = "user_follow", "idx_followers"
 
-DELIVERY_LIMIT = timedelta(seconds=5)  # healthy deliveries took 1.9 seconds at most
+LIMITS = RULES.limits
+DELIVERY_LIMIT = timedelta(seconds=LIMITS.delivery_seconds)
+OUTAGE_LIMIT = timedelta(seconds=LIMITS.outage_seconds)
 INBOX_SIZE = 1000  # StreamHub keeps the newest entries of an inbox, and never expires them
-COVERED = 0.8  # of the samples of a window have to be there for an average
-RISEN = 1.3  # worth suspecting a surge
-SURGED = 2.0  # enough to explain a backlog
-SLOWED = 0.8  # of the rate before
-DEGRADED = 10.0  # rows examined for one page, against before
-SIMILAR = 2.0
 
 
 @dataclass(frozen=True)
@@ -35,6 +29,14 @@ class Fact:
 
 UNKNOWN = Fact(None)
 type Judge = Callable[[Casebook], Fact]
+
+
+def negated(judge: Judge) -> Judge:
+    def judge_not(case: Casebook) -> Fact:
+        fact = judge(case)
+        return Fact(None if fact.holds is None else not fact.holds, fact.evidence_ids)
+
+    return judge_not
 
 
 def ids_of(*readings: Reading) -> tuple[str, ...]:
@@ -143,6 +145,17 @@ def pull_entry_missing(case: Casebook) -> Fact:
     return Fact(not pull.data.present, ids_of(pull)) if pull else UNKNOWN
 
 
+def follow_settled(case: Casebook) -> Fact:
+    """The set of PULL authors follows the relation in MySQL with a delay. Just after a follow it may still
+    lack the author without anything being wrong."""
+    relation, pull = _subject(case)[1], _subject(case)[5]
+    if relation is None or pull is None or relation.data.since is None:
+        return UNKNOWN
+    looked = case.tools.evidence[pull.evidence_ids[0]].observed_at
+    settled = looked - relation.data.since >= timedelta(seconds=LIMITS.settling_seconds)
+    return Fact(settled, ids_of(relation, pull))
+
+
 def not_in_inbox(case: Casebook) -> Fact:
     inbox = _subject(case)[3]
     return Fact(not inbox.data.present, ids_of(inbox)) if inbox else UNKNOWN
@@ -164,6 +177,12 @@ def consumer_gone(case: Casebook) -> Fact:
     return Fact(group.data.members == 0, ids_of(group)) if group else UNKNOWN
 
 
+def work_queued(case: Casebook) -> Fact:
+    """If everything is consumed, the video is, too, and the consumer is not what it waits for."""
+    group = case.look("kafka_group_describe", group=GROUP)
+    return Fact(group.data.lag > 0, ids_of(group)) if group else UNKNOWN
+
+
 def consumer_checked(case: Casebook) -> Fact:
     """There or not: only then is it known whether the slow query shares the blame."""
     gone = consumer_gone(case)
@@ -171,10 +190,24 @@ def consumer_checked(case: Casebook) -> Fact:
 
 
 def worker_stopped(case: Casebook) -> Fact:
-    up = _series(case, "service_up", WORKER)[1]
-    if up is None or up.data.samples[-1].at != up.args.instants[-1]:
-        return UNKNOWN  # down at some point is not down now
-    return Fact(up.data.samples[-1].value == 0, ids_of(up))
+    """Down at some point is not down now, and down for a moment may be a restart."""
+    series, up = lately(case, "service_up", WORKER)
+    if series is None or (any(up) and not up[-1]):
+        return UNKNOWN
+    return Fact(not up[-1], ids_of(series))
+
+
+def lately(case: Casebook, metric: str, target: str) -> tuple[Reading | None, list[float]]:
+    """The samples of the last seconds of the window. None if one of them is missing."""
+    series = case.look("prom_query_range", **series_args(metric, target, case.incident.window))
+    if series is None:
+        return None, []
+    count = OUTAGE_LIMIT // timedelta(seconds=m.METRIC_GRID) + 1
+    wanted = series.args.instants[-count:]
+    values = {sample.at: sample.value for sample in series.data.samples}
+    if len(wanted) < count or any(at not in values for at in wanted):
+        return None, []
+    return series, [values[at] for at in wanted]
 
 
 def series_args(metric: str, target: str, window: TimeWindow) -> dict[str, object]:
@@ -200,7 +233,7 @@ def _change(case: Casebook, metric: str, target: str) -> tuple[float | None, tup
 
 
 def _covered(series: Reading) -> bool:
-    return len(series.data.samples) >= COVERED * len(series.args.instants)
+    return len(series.data.samples) >= LIMITS.covered * len(series.args.instants)
 
 
 def _compared(metric: str, target: str, test: Callable[[float], bool]) -> Judge:
@@ -211,9 +244,9 @@ def _compared(metric: str, target: str, test: Callable[[float], bool]) -> Judge:
     return judge
 
 
-arrivals_rose = _compared("produce_rate", TOPIC, lambda ratio: ratio >= RISEN)
-arrivals_surged = _compared("produce_rate", TOPIC, lambda ratio: ratio >= SURGED)
-consumption_fell = _compared("consume_rate", GROUP, lambda ratio: ratio < SLOWED)
+arrivals_rose = _compared("produce_rate", TOPIC, lambda ratio: ratio >= LIMITS.risen)
+arrivals_surged = _compared("produce_rate", TOPIC, lambda ratio: ratio >= LIMITS.surged)
+consumption_fell = _compared("consume_rate", GROUP, lambda ratio: ratio < LIMITS.slowed)
 consumption_held = _compared("consume_rate", GROUP, lambda ratio: ratio >= 1)
 
 
@@ -269,12 +302,12 @@ def _page_growth(case: Casebook) -> tuple[float | None, tuple[str, ...]]:
 
 def page_degraded(case: Casebook) -> Fact:
     growth, ids = _page_growth(case)
-    return UNKNOWN if growth is None else Fact(growth >= DEGRADED, ids)
+    return UNKNOWN if growth is None else Fact(growth >= LIMITS.degraded, ids)
 
 
 def page_unchanged(case: Casebook) -> Fact:
     growth, ids = _page_growth(case)
-    return UNKNOWN if growth is None else Fact(growth < SIMILAR, ids)
+    return UNKNOWN if growth is None else Fact(growth < LIMITS.similar, ids)
 
 
 def index_missing(case: Casebook) -> Fact:

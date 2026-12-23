@@ -115,7 +115,12 @@ def _digests(a: m.TopDigestsArgs, d: m.DigestList) -> Finding:
     if d.unknown:
         values["unknown"] = float(len(d.unknown))
     span = "in the window" if a.window else "since the statistics were reset"
-    return Finding("mysql", f"{len(d.digests)} statements by total latency {span}", values)
+    text = f"{len(d.digests)} statements by total latency {span}"
+    if rows := [row for row in d.digests if row.executions]:
+        most = max(rows, key=lambda row: row.rows_examined)
+        each = most.rows_examined / most.executions
+        text += f"; most rows: {each:.0f} per run by {most.statement[:80]}"
+    return Finding("mysql", text, values)
 
 
 def _changes(a: m.ChangeLogArgs, d: m.ChangeLog) -> Finding:

@@ -5,13 +5,12 @@ never a "no"."""
 from datetime import datetime, timedelta
 
 from rootcause.diagnosis.casebook import Casebook, Reading
-from rootcause.diagnosis.facts import UNKNOWN, WORKER, Fact, series_args
+from rootcause.diagnosis.facts import UNKNOWN, WORKER, Fact, lately, series_args
 from rootcause.diagnosis.facts import ids_of as _ids
-from rootcause.tools import models as m
+from rootcause.diagnosis.table import RULES
 
 GROUP = "streamhub-like-write-behind"
-# Healthy likes were stored within 0.1 seconds, and after a routine restart of the worker within 4.
-STORING_LIMIT = timedelta(seconds=10)
+STORING_LIMIT = timedelta(seconds=RULES.limits.storing_seconds)
 
 
 def look(case: Casebook) -> None:
@@ -117,7 +116,7 @@ def _group(case: Casebook) -> Reading | None:
 def writer_gone(case: Casebook) -> Fact:
     if group := _group(case):
         return Fact(group.data.members == 0, _ids(group))
-    series, members = _lately(case, "group_members", GROUP)
+    series, members = lately(case, "group_members", GROUP)
     return Fact(members[-1] == 0, _ids(series)) if series else UNKNOWN
 
 
@@ -125,32 +124,19 @@ def likes_queued(case: Casebook) -> Fact:
     """Without any, the consumer is not what the like waits for."""
     if group := _group(case):
         return Fact(sum(p.lag for p in group.data.partitions) > 0, _ids(group))
-    series, lag = _lately(case, "group_lag", GROUP)
+    series, lag = lately(case, "group_lag", GROUP)
     return Fact(lag[-1] > 0, _ids(series)) if series else UNKNOWN
-
-
-def _lately(case: Casebook, metric: str, target: str) -> tuple[Reading | None, list[float]]:
-    """The samples of the last seconds of the window. None if one of them is missing."""
-    series = case.look("prom_query_range", **series_args(metric, target, case.incident.window))
-    if series is None:
-        return None, []
-    count = STORING_LIMIT // timedelta(seconds=m.METRIC_GRID) + 1
-    wanted = series.args.instants[-count:]
-    values = {sample.at: sample.value for sample in series.data.samples}
-    if len(wanted) < count or any(at not in values for at in wanted):
-        return None, []
-    return series, [values[at] for at in wanted]
 
 
 def worker_stays_down(case: Casebook) -> Fact:
     """Longer than a restart takes."""
-    series, up = _lately(case, "service_up", WORKER)
+    series, up = lately(case, "service_up", WORKER)
     return Fact(not any(up), _ids(series)) if series else UNKNOWN
 
 
 def backlog_stays(case: Casebook) -> Fact:
     """Likes pass through the queue in milliseconds. If it never empties, something holds them up."""
-    series, lag = _lately(case, "group_lag", GROUP)
+    series, lag = lately(case, "group_lag", GROUP)
     return Fact(all(lag), _ids(series)) if series else UNKNOWN
 
 

@@ -14,6 +14,7 @@ destroy  stop everything and delete the lab's own volumes
 
 import fcntl
 import os
+import shlex
 import subprocess
 import sys
 import time
@@ -204,7 +205,7 @@ def env() -> None:
     if experiment.active_file().exists() and not experiment.observable():
         raise SystemExit("an experiment left its fault behind, or is undoing it; if none runs, use seed")
     for key, value in AGENT_ENV.items():
-        print(f"export {key}={value}")
+        print(f"export {key}={shlex.quote(value)}")
 
 
 def down(*args: str) -> None:
