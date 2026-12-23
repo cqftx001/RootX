@@ -37,7 +37,7 @@ UNKNOWN = Fact(None)
 type Judge = Callable[[Casebook], Fact]
 
 
-def _ids(*readings: Reading) -> tuple[str, ...]:
+def ids_of(*readings: Reading) -> tuple[str, ...]:
     return tuple(i for reading in readings for i in reading.evidence_ids)
 
 
@@ -73,7 +73,7 @@ def entitled(case: Casebook) -> Fact:
         return UNKNOWN
     public = video.data.exists and video.data.status == "PUBLISHED" and video.data.deleted_at is None
     same = video.data.author_id == case.incident.subject.author_id
-    return Fact(public and same and relation.data.following, _ids(video, relation))
+    return Fact(public and same and relation.data.following, ids_of(video, relation))
 
 
 def asked_for_newest(case: Casebook) -> Fact:
@@ -100,7 +100,7 @@ def _awaited(case: Casebook) -> tuple[Fact, datetime | None]:
         return UNKNOWN, None
     if mode(case) is None:
         return UNKNOWN, None
-    ids = (*due.evidence_ids, *_ids(author, inbox))
+    ids = (*due.evidence_ids, *ids_of(author, inbox))
     if mode(case) == "PULL" or inbox.data.present:
         return Fact(False, ids), None
     published = video.data.published_at
@@ -125,27 +125,27 @@ def served_by_pull(case: Casebook) -> Fact:
     due = entitled(case)
     if not due.holds or author is None or outbox is None or pull is None or mode(case) != "PULL":
         return UNKNOWN
-    return Fact(outbox.data.present and pull.data.present, (*due.evidence_ids, *_ids(author, outbox, pull)))
+    return Fact(outbox.data.present and pull.data.present, (*due.evidence_ids, *ids_of(author, outbox, pull)))
 
 
 def author_pulls(case: Casebook) -> Fact:
     author = _subject(case)[2]
-    return Fact(mode(case) == "PULL", _ids(author)) if author and mode(case) else UNKNOWN
+    return Fact(mode(case) == "PULL", ids_of(author)) if author and mode(case) else UNKNOWN
 
 
 def in_outbox(case: Casebook) -> Fact:
     outbox = _subject(case)[4]
-    return Fact(outbox.data.present, _ids(outbox)) if outbox else UNKNOWN
+    return Fact(outbox.data.present, ids_of(outbox)) if outbox else UNKNOWN
 
 
 def pull_entry_missing(case: Casebook) -> Fact:
     pull = _subject(case)[5]
-    return Fact(not pull.data.present, _ids(pull)) if pull else UNKNOWN
+    return Fact(not pull.data.present, ids_of(pull)) if pull else UNKNOWN
 
 
 def not_in_inbox(case: Casebook) -> Fact:
     inbox = _subject(case)[3]
-    return Fact(not inbox.data.present, _ids(inbox)) if inbox else UNKNOWN
+    return Fact(not inbox.data.present, ids_of(inbox)) if inbox else UNKNOWN
 
 
 def waits_in_outbox(case: Casebook) -> Fact:
@@ -161,7 +161,7 @@ def waits_in_outbox(case: Casebook) -> Fact:
 
 def consumer_gone(case: Casebook) -> Fact:
     group = case.look("kafka_group_describe", group=GROUP)
-    return Fact(group.data.members == 0, _ids(group)) if group else UNKNOWN
+    return Fact(group.data.members == 0, ids_of(group)) if group else UNKNOWN
 
 
 def consumer_checked(case: Casebook) -> Fact:
@@ -174,7 +174,7 @@ def worker_stopped(case: Casebook) -> Fact:
     up = _series(case, "service_up", WORKER)[1]
     if up is None or up.data.samples[-1].at != up.args.instants[-1]:
         return UNKNOWN  # down at some point is not down now
-    return Fact(up.data.samples[-1].value == 0, _ids(up))
+    return Fact(up.data.samples[-1].value == 0, ids_of(up))
 
 
 def series_args(metric: str, target: str, window: TimeWindow) -> dict[str, object]:
@@ -196,7 +196,7 @@ def _change(case: Casebook, metric: str, target: str) -> tuple[float | None, tup
         return None, ()
     normal = fmean(s.value for s in before.data.samples)
     now = fmean(s.value for s in during.data.samples)
-    return (now / normal if normal else None), _ids(before, during)
+    return (now / normal if normal else None), ids_of(before, during)
 
 
 def _covered(series: Reading) -> bool:
@@ -229,7 +229,7 @@ def backlog_grew(case: Casebook) -> Fact:
         return UNKNOWN
     grown = lag.data.samples[-1].value - lag.data.samples[0].value
     usual = fmean(s.value for s in normal.data.samples)
-    return Fact(grown >= 5 * usual, _ids(lag, normal))
+    return Fact(grown >= 5 * usual, ids_of(lag, normal))
 
 
 # ---- its database ----
@@ -264,7 +264,7 @@ def _page_growth(case: Casebook) -> tuple[float | None, tuple[str, ...]]:
     if before is None or during is None or usual is None or now is None or not usual.rows_examined:
         return None, ()  # two variants of the query differ in cost without anything being wrong
     growth = (now.rows_examined / now.executions) / (usual.rows_examined / usual.executions)
-    return growth, _ids(before, during)
+    return growth, ids_of(before, during)
 
 
 def page_degraded(case: Casebook) -> Fact:
@@ -279,11 +279,11 @@ def page_unchanged(case: Casebook) -> Fact:
 
 def index_missing(case: Casebook) -> Fact:
     indexes = case.look("mysql_table_indexes", table=FOLLOWERS)
-    return Fact(FOLLOWERS_INDEX in indexes.data.missing, _ids(indexes)) if indexes else UNKNOWN
+    return Fact(FOLLOWERS_INDEX in indexes.data.missing, ids_of(indexes)) if indexes else UNKNOWN
 
 
 def page_avoids_index(case: Casebook) -> Fact:
     digest = follower_page(case)
     plan = case.look("mysql_explain", digest_id=digest) if digest else None
     used = [a.key for a in plan.data.accesses if a.table == FOLLOWERS] if plan else []
-    return Fact(FOLLOWERS_INDEX not in used, _ids(plan)) if plan and used else UNKNOWN
+    return Fact(FOLLOWERS_INDEX not in used, ids_of(plan)) if plan and used else UNKNOWN

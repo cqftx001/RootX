@@ -7,9 +7,14 @@ from typing import Any, Literal
 from rootcause.contracts.base import Budget
 from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
 from rootcause.diagnosis.casebook import Casebook
-from rootcause.diagnosis.verify import HYPOTHESES, verify
+from rootcause.diagnosis.verify import hypotheses, verify
+from rootcause.tools.registry import TOOLS
 
-BUSINESS_PATH = "B1"
+# By symptom: the business path of the plan, and what the user has to live with.
+PATHS = {
+    "feed_missing": ("B1", "投诉人的关注流缺少一条已发布的作品"),
+    "like_gap": ("B2", "投诉人的点赞没有出现在「我的喜欢」里"),
+}
 
 
 def write(
@@ -39,14 +44,15 @@ def conclude(
     tokens: int = 0,
 ) -> RootCauseReport:
     """A fault if one of the proposed causes is confirmed, otherwise what is still open."""
-    verdicts = {kind: verify(kind, case) for kind in HYPOTHESES}
+    known = hypotheses(case)
+    verdicts = {kind: verify(kind, case) for kind in known}
     confirmed = [kind for kind in dict.fromkeys(causes) if verdicts[kind].status == "confirmed"]
     rejected = [
         {
             "hyp_id": kind,
             "type": kind,
-            "target": HYPOTHESES[kind].target,
-            "reason": f"被证据推翻：{HYPOTHESES[kind].title}",
+            "target": known[kind].target,
+            "reason": f"被证据推翻：{known[kind].title}",
             "evidence_ids": list(verdict.evidence_ids),
         }
         for kind, verdict in verdicts.items()
@@ -80,10 +86,10 @@ def conclude(
     claims = [
         {
             "type": kind,
-            "target": HYPOTHESES[kind].target,
+            "target": known[kind].target,
             "confidence": verdicts[kind].confidence,
             "evidence_ids": list(verdicts[kind].evidence_ids),
-            "explanation": HYPOTHESES[kind].title,
+            "explanation": known[kind].title,
         }
         for kind in confirmed
     ]
@@ -92,7 +98,7 @@ def conclude(
         common
         | {
             "verdict": "fault",
-            "finding": "；".join(HYPOTHESES[kind].title for kind in confirmed),
+            "finding": "；".join(known[kind].title for kind in confirmed),
             "finding_evidence_ids": list(ids),
             "root_causes": claims,
             "candidates": still,
@@ -101,14 +107,29 @@ def conclude(
     )
 
 
+def stuck(case: Casebook, note: str, candidates: Iterable[str] = ()) -> EscalationReason:
+    """The rules do not know. Says whether that is for lack of data."""
+    if gaps := case.gaps():
+        sources = sorted({TOOLS[reading.tool].source for reading in gaps})
+        return EscalationReason(
+            kind="missing_data",
+            candidates=list(candidates),
+            evidence_ids=[i for reading in gaps for i in reading.evidence_ids],
+            missing_sources=sources,
+            note=f"{note}；缺少数据：{', '.join(sources)}",
+        )
+    return EscalationReason(kind="no_rule", candidates=list(candidates), note=note)
+
+
 def _common(case: Casebook, limit: Budget, reason: EscalationReason | None, tokens: int) -> dict[str, Any]:
     left = case.tools.budget.left()
+    path, impact = PATHS[case.incident.symptom]
     return {
         "incident_id": case.incident.incident_id,
         "route": "model" if reason else "rules",  # "model" stands for everything beyond the rules
         "escalation_reasons": [reason] if reason else [],
-        "business_path": BUSINESS_PATH,
-        "impact": {"summary": "投诉人的关注流缺少一条已发布的作品"},
+        "business_path": path,
+        "impact": {"summary": impact},
         "cost": {
             "calls": limit.calls - left.calls,
             "heavy_calls": limit.heavy_calls - left.heavy_calls,

@@ -2,14 +2,15 @@
 
 import json
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta
+from datetime import datetime
 from typing import Any
 
 from eval.cases import CASES, Case
 from lab.experiment import Params, truth_dir
-from lab.recorder import SETTLED, on_grid, snapshot_dir
+from lab.recorder import snapshot_dir
 from rootcause.contracts.base import TimeWindow
 from rootcause.tools import snapshot
+from rootcause.tools.models import RangeArgs
 from rootcause.tools.snapshot import Snapshot
 
 JUDGED = ("fault", "normal")  # the verdicts the oracle has rules for
@@ -64,17 +65,25 @@ def pair(case: Case, truth: dict[str, Any], recorded: Snapshot) -> Sample:
 
 
 def earlier(recorded: Snapshot, as_of: datetime) -> Snapshot:
-    """The same incident as it looked at an earlier moment, with a window that ends there like any other."""
+    """The same incident as it looked at an earlier moment. The window ends where the metrics did by then: the
+    recorder asks for them every few seconds only, and the last ones were not in yet."""
     if as_of > recorded.manifest.as_of:
         raise ValueError("the recording ends before this moment")
-    end = on_grid(as_of - timedelta(seconds=SETTLED))
+    readings = tuple(r for r in recorded.readings if max(r.observed_at, r.available_at) <= as_of)
+    ends: dict[tuple[str, str], datetime] = {}
+    for reading in readings:
+        if reading.tool == "prom_query_range" and reading.error is None:
+            args = RangeArgs.model_validate(reading.args)
+            series = args.metric, args.target
+            ends[series] = max(args.window.end, ends.get(series, args.window.end))
+    end = min(ends.values())
     window = TimeWindow(start=recorded.incident.window.start, end=end)
     name = {"snapshot_id": f"{recorded.manifest.snapshot_id}@{as_of.isoformat()}"}
     return replace(
         recorded,
         manifest=recorded.manifest.model_copy(update=name | {"as_of": as_of}),
         incident=recorded.incident.model_copy(update=name | {"window": window, "observed_at": end}),
-        readings=tuple(r for r in recorded.readings if max(r.observed_at, r.available_at) <= as_of),
+        readings=readings,
     )
 
 

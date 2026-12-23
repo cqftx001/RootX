@@ -7,7 +7,6 @@ from rootcause.diagnosis import report
 from rootcause.diagnosis.casebook import Casebook
 from rootcause.diagnosis.checks import CHECKS, delivery
 from rootcause.diagnosis.verify import verify
-from rootcause.tools.registry import TOOLS
 
 # What the branches below ask at most, after the look at the video: that of the missing index.
 _BRANCH = ("consumer_group", "arrivals", "consumption", "statements", "indexes", "follower_plan")
@@ -51,7 +50,7 @@ def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReaso
                 evidence_ids=late.evidence_ids,
             )
     if not late.holds:
-        return _stuck(case, "业务状态不符合任何规则")
+        return report.stuck(case, "业务状态不符合任何规则")
 
     left = case.tools.budget.left()
     if left.calls < LONGEST.calls or left.heavy_calls < LONGEST.heavy_calls:
@@ -75,7 +74,7 @@ def diagnose(case: Casebook, limit: Budget) -> RootCauseReport | EscalationReaso
         for name in ("statements", "indexes", "follower_plan"):
             CHECKS[name].run(case)
         return _settle(case, limit, "mysql.missing_index")
-    return _stuck(case, "发布和消费速率不符合任何规则")
+    return report.stuck(case, "发布和消费速率不符合任何规则")
 
 
 def _settle(case: Casebook, limit: Budget, kind: str) -> RootCauseReport | EscalationReason:
@@ -99,16 +98,4 @@ def _settle(case: Casebook, limit: Budget, kind: str) -> RootCauseReport | Escal
             evidence_ids=list(found.evidence_ids),
             note=f"规则选中 {kind}，但被证据推翻",
         )
-    return _stuck(case, f"{kind} 缺少证据：{', '.join(found.unknown) or '条件不成立'}")
-
-
-def _stuck(case: Casebook, note: str) -> EscalationReason:
-    if gaps := case.gaps():
-        sources = sorted({TOOLS[reading.tool].source for reading in gaps})
-        return EscalationReason(
-            kind="missing_data",
-            evidence_ids=[i for reading in gaps for i in reading.evidence_ids],
-            missing_sources=sources,
-            note=f"{note}；缺少数据：{', '.join(sources)}",
-        )
-    return EscalationReason(kind="no_rule", note=note)
+    return report.stuck(case, f"{kind} 缺少证据：{', '.join(found.unknown) or '条件不成立'}")
