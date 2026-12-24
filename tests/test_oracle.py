@@ -23,12 +23,11 @@ from scenes import (
     reading,
     scene,
     series,
-    writers,
 )
 
 from eval import reference, samples
 from eval.cases import CASES, TIGHT, Case
-from eval.facts import FOLLOWER_PAGE, GROUP, NORMAL, RULES, TOPIC, WORKER
+from eval.facts import FOLLOWER_PAGE, GROUP, LIKE_GROUP, NORMAL, RULES, TOPIC, WORKER
 from eval.oracle import Call, Submission, judge
 from eval.runner import run
 from eval.samples import Sample, Truth, pair
@@ -50,9 +49,9 @@ PEAK = (("traffic.surge", TOPIC),)
 RESTART = (("kafka.consumer_down", WORKER),)
 
 
-def restarted(seconds: float = -60) -> SnapshotReading:
+def restarted(seconds: float = -60, read: float = 55) -> SnapshotReading:
     entry = {"service": WORKER, "kind": "restart", "summary": "routine", "at": at(seconds).isoformat()}
-    return reading("change_log", {"minutes": 120}, 55, {"changes": [entry]})
+    return reading("change_log", {"minutes": 120}, read, {"changes": [entry]})
 
 
 def replacing(scenario: str, *new: SnapshotReading) -> list[SnapshotReading]:
@@ -74,15 +73,23 @@ def test_a_restart_has_to_be_ruled_out_with_evidence(make: Make) -> None:
         assert judge(sample, part).unmet == ("not_ruled_out:kafka.consumer_down",)
     blamed = with_claim(good, *good.report.finding_evidence_ids, log)
     assert "unrelated_change_cited:traffic.surge" in judge(sample, blamed).unmet
+    early = make(  # the log was read before the incident began, and is still good enough to be misused
+        "publish_surge", replacing("publish_surge", restarted(seconds=-60, read=20)), rule_out=RESTART
+    )
+    fine = solved(early)
+    blamed = with_claim(fine, *fine.report.finding_evidence_ids, named(fine, "change_log"))
+    assert "unrelated_change_cited:traffic.surge" in judge(early, blamed).unmet
     # Of what fell behind right after it, or in the middle of what is compared, nobody can say that.
-    slow = series("consume_rate", GROUP, 3, 6)
-    for spoilt in ([restarted(), slow], [restarted(20)]):
+    slow, behind = series("consume_rate", GROUP, 3, 6), series("group_lag", GROUP, 25, 1)
+    for spoilt in ([restarted(), slow], [restarted(), behind], [restarted(20)], [restarted(-30)]):
         other = make("publish_surge", replacing("publish_surge", *spoilt), rule_out=RESTART)
         assert "not_ruled_out:kafka.consumer_down" in judge(other, solved(other)).unmet
 
 
 def test_one_cause_with_two_symptoms(make: Make) -> None:
-    sample = make("worker_down", replacing("worker_down", writers(0, 50)), also=("B2",))
+    sample = make(
+        "worker_down", replacing("worker_down", series("group_lag", LIKE_GROUP, 0, 1)), also=("B2",)
+    )
     assert list(reference.problems(sample)) == []
     good = solved(sample)
     silent = reference._with(good, impact={"summary": "one"})
@@ -91,6 +98,13 @@ def test_one_cause_with_two_symptoms(make: Make) -> None:
     # The other consumer is gone as well, but nothing waits for it, or nobody knows that path.
     idle = make("worker_down", also=("B2",))
     assert "unfounded_symptom:B2" in judge(idle, solved(idle)).failures
+    for spoilt in (
+        [series("group_members", LIKE_GROUP, 0, 0)],  # nobody was there before the worker stopped either
+        [series("group_lag", LIKE_GROUP, 50, 50 / 60)],  # nothing has been added since
+    ):
+        lag = [] if spoilt[0].args["metric"] == "group_lag" else [series("group_lag", LIKE_GROUP, 0, 1)]
+        other = make("worker_down", replacing("worker_down", *spoilt, *lag), also=("B2",))
+        assert "unfounded_symptom:B2" in judge(other, solved(other)).failures
     unknown = reference._with(good, impact={"summary": "one", "affected": ["B1", "B9"]})
     assert "unfounded_symptom:B9" in judge(sample, unknown).failures
 

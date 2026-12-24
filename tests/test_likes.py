@@ -194,8 +194,8 @@ def test_the_rules_tell_them_apart(make_like: Make, scenario: str) -> None:
     sample = make_like(scenario)
     result = run(lambda incident, box: diagnose(incident, box, search), sample)
     verdict = judge(sample, result)
-    # One of them is for the timeline, and one for the other path of a stopped worker.
-    assert verdict.passed and result.report.route == "rules" and verdict.calls <= 8
+    # One of them is for the timeline, and four for the other path of a stopped worker.
+    assert verdict.passed and result.report.route == "rules" and verdict.calls <= 11
     assert result.report.business_path == "B2"
     assert all(claim.confidence == "high" for claim in result.report.root_causes)
 

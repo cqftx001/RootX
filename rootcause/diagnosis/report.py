@@ -48,14 +48,23 @@ def _look_back(case: Casebook, stopped: bool = False) -> list[str]:
     with case.tools.budget.at_most(min(EXTRA_MS, left // 2)):
         timeline.gather(case)
         queries.gather(case)
+        facts.ask_restarts(case)
         if stopped:
             spread.gather(case)
     known = case.look("change_log", minutes=60)
     gaps = timeline.omission(case) if known else ["没有查到变更记录，不知道故障前后改过什么"]
     if case.incident.symptom == "feed_missing":  # nobody looks for slow queries when a like is missing
         gaps += queries.untold(case)
-    if stopped and spread.waiting(case)[0] is None:
-        gaps.append(f"没有查到{spread.OTHERS[case.incident.symptom].text}的消费组，不知道那里是否也受影响")
+    if stopped:
+        other, queue = spread.OTHERS[case.incident.symptom], spread.queue(case)
+        if queue is None:
+            gaps.append(f"没有查到{other.text}在 worker 停止前后的情况，不知道那里是否也受影响")
+        elif queue.broken_before:
+            gaps.append(f"{other.text}的消费组在 worker 停止之前就没有成员，原因不清楚")
+        elif queue.unclear:
+            gaps.append(
+                f"{other.text}也有积压，但没有看到它在 worker 停止之后继续增加，不知道是不是同一个原因"
+            )
     return gaps
 
 
@@ -96,11 +105,12 @@ def conclude(
     without = lost(case)
     gaps += _look_back(case, STOPPED in confirmed)
     for entry in rejected:
-        if entry["type"] == STOPPED and (restart := facts.harmless_restart(case)):
-            at, ids = restart
+        if entry["type"] == STOPPED and (restarts := facts.harmless_restarts(case)):
+            times, ids = restarts
+            when = "、".join(f"{at:%H:%M:%S}" for at in times)
             entry["reason"] += (
-                f"；{at:%H:%M:%S} 的 worker 重启也不是原因：之后消费组有成员，消费跟得上平时的发布，"
-                "异常期间也没有变慢"
+                f"；{when} 的 worker 重启也不是原因：之后消费组有成员，消费跟得上平时的发布，"
+                f"积压一直不到平时 {facts.BACKLOG_SECONDS} 秒的发布量，异常期间也没有变慢"
             )
             entry["evidence_ids"] = list(dict.fromkeys([*entry["evidence_ids"], *ids]))
     common = _common(case, limit, reason, tokens, route) | {"ruled_out": rejected}
@@ -150,11 +160,12 @@ def conclude(
 
 def _attribute(case: Casebook, impact: dict[str, Any], claim: dict[str, Any]) -> None:
     """What waits on the other path is a symptom of the same cause, not a second one."""
-    other, (count, ids) = spread.OTHERS[case.incident.symptom], spread.waiting(case)
-    if not count:
+    other, queue = spread.OTHERS[case.incident.symptom], spread.queue(case)
+    if queue is None or not queue.suffers:
         return
-    claim["explanation"] += f"；它也负责{other.text}，那里有 {count} 条{other.unit}在等它"
-    claim["evidence_ids"] = list(dict.fromkeys([*claim["evidence_ids"], *ids]))
+    grew = f"从 {queue.waiting[0]:.0f} 条增加到 {queue.waiting[1]:.0f} 条"
+    claim["explanation"] += f"；它也负责{other.text}，停止之后，那里等待处理的{other.unit}{grew}"
+    claim["evidence_ids"] = list(dict.fromkeys([*claim["evidence_ids"], *queue.evidence_ids]))
     impact["affected"].append(other.path)
     impact["summary"] += f"；{other.text}同时受影响，是同一个根因"
 

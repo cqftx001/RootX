@@ -9,7 +9,7 @@ from typing import Literal
 
 from rootcause.contracts.diagnosis import BusinessState, TimelineEvent
 from rootcause.diagnosis import facts as f
-from rootcause.diagnosis import likes
+from rootcause.diagnosis import likes, spread
 from rootcause.diagnosis.casebook import Casebook, Reading
 from rootcause.tools import models as m
 
@@ -53,13 +53,15 @@ def _ask(case: Casebook, tool: str, **args: object) -> None:
 
 def onsets(case: Casebook) -> list[Onset]:
     """The earliest first."""
-    on_likes = case.incident.symptom == "like_gap"
+    on_likes, other = case.incident.symptom == "like_gap", spread.OTHERS[case.incident.symptom]
     group, topic = (likes.GROUP, None) if on_likes else (f.GROUP, f.TOPIC)
     arrivals = _usual(case, "produce_rate", topic) if topic else None
     consumed = _usual(case, "consume_rate", group)
     signals: list[tuple[str, str, str, Abnormal | None]] = [
         ("service_up", f.WORKER, "worker 停止响应", lambda v: v == 0),
         ("group_members", group, "消费组没有成员", lambda v: v == 0),
+        # Read once the worker is known to have stopped. How long a queue of videos is normal is not, then.
+        ("group_members", other.group, f"{other.text}的消费组没有成员", lambda v: v == 0),
     ]
     if topic:
         more = arrivals and (lambda v: v >= f.LIMITS.risen * arrivals)
@@ -72,6 +74,8 @@ def onsets(case: Casebook) -> list[Onset]:
         long = arrivals and (lambda v: v >= f.BACKLOG_SECONDS * arrivals)
         text = f"队列积压超过平时 {f.BACKLOG_SECONDS} 秒的发布量"
         signals.append(("group_lag", group, text, long or None))
+    if other.group == likes.GROUP:
+        signals.append(("group_lag", likes.GROUP, "一直有点赞消息没处理完", lambda v: v > 0))
     found = [onset for signal in signals for onset in _of(case, *signal)]
     return sorted(found, key=lambda o: (o.at, o.subject, o.text))
 

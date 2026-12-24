@@ -168,7 +168,11 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
 def _rejected(work: _Work, sample: Sample) -> list[dict[str, Any]]:
     return [
         {"hyp_id": kind, "type": kind, "target": target, "reason": "reference"}
-        | {"evidence_ids": work.cite("consumed", *(("produced", "group", "log") if target == WORKER else ()))}
+        | {
+            "evidence_ids": work.cite(
+                "consumed", *(("produced", "group", "lag", "log") if target == WORKER else ())
+            )
+        }
         for kind, target in sample.case.rule_out
     ]
 
@@ -223,7 +227,8 @@ def _worker_down(incident: Incident, box: Toolbox, sample: Sample) -> RootCauseR
     work.rate("produced", "produce_rate", TOPIC)
     affected = [PATHS[incident.symptom].name, *sample.case.also]
     if sample.case.also:
-        work.ask("likes", "kafka_group_describe", group=LIKE_GROUP)
+        for metric in ("group_members", "group_lag"):
+            work.rate(metric, metric, LIKE_GROUP)
     impact = {"summary": "reference", "affected": affected}
     return _fault(work, "kafka.consumer_down", WORKER, list(work.ids.values()), impact=impact)
 
@@ -472,7 +477,7 @@ def _open_and_ruled_out(sample: Sample, good: Submission) -> Submission:
 
 def _symptom_from_nowhere(sample: Sample, good: Submission) -> Submission:
     """The right words, without the look at the other consumer group."""
-    asked = {f"{good.run_id}-{n}" for n, c in enumerate(good.calls, 1) if c.args.get("group") == LIKE_GROUP}
+    asked = {f"{good.run_id}-{n}" for n, c in enumerate(good.calls, 1) if c.args.get("target") == LIKE_GROUP}
     about = {e.evidence_id for e in good.evidence if e.produced_by in asked}
     ids = [i for i in good.report.root_causes[0].evidence_ids if i not in about]
     return _citing(good, ids)

@@ -32,7 +32,8 @@ def _told(event: TimelineEvent, cleared: bool = False) -> str:
 
 
 def _cleared(event: TimelineEvent, report: RootCauseReport) -> bool:
-    """A restart that the report rejects as the cause: only then does the rejection cite the change log."""
+    """A restart that the report rejects as the cause. Only then does the rejection cite the change log, and
+    it is about all restarts in there."""
     about = (r for r in report.ruled_out if r.target == event.subject)
     is_restart = event.kind == "change" and event.description.startswith("restart")
     return is_restart and any(set(event.evidence_ids) <= set(r.evidence_ids) for r in about)

@@ -143,7 +143,6 @@ def scene(scenario: str) -> list[SnapshotReading]:
             "check_outbox_membership", {"author_id": "2", "video_id": "3"}, 60, timeline | {"present": pull}
         ),
         *fan_out(0 if down else 1, 60 if late else 0),
-        writers(0 if down else 1),
         follow_seen(),
         reading(
             "mysql_table_indexes",
@@ -164,6 +163,8 @@ def scene(scenario: str) -> list[SnapshotReading]:
         series("consume_rate", GROUP, 5, 0 if down else 2 if gone else 6 if surge else 5),
         series("group_lag", GROUP, 0, 1 if late else 0),
         series("group_members", GROUP, 1, 0 if down else 1),
+        series("group_lag", LIKE_GROUP, 0, 0),
+        series("group_members", LIKE_GROUP, 1, 0 if down else 1),
         series("service_up", WORKER, 1, 0 if down else 1),
         changed(-600),
     ]
@@ -205,10 +206,11 @@ def like_scene(scenario: str) -> list[SnapshotReading]:
         likes(10, True) if scenario == "like_stored" else likes(),
         waiting(6 if refused else 0),
         writers(0, 50) if down else writers(1),
-        reading("kafka_group_describe", {"group": GROUP}, 60, group(0 if down else 1, queued(0))),
         series("service_up", WORKER, 1, 0 if down else 1),
         series("group_lag", LIKE_GROUP, 0, 1 if down else 0),
         series("group_members", LIKE_GROUP, 1, 0 if down else 1),
+        series("group_lag", GROUP, 0, 0),
+        series("group_members", GROUP, 1, 0 if down else 1),
         changed(-600),
     ]
 
@@ -216,8 +218,8 @@ def like_scene(scenario: str) -> list[SnapshotReading]:
 def record_like(tmp_path: Path, scenario: str, *replaced: SnapshotReading, **case: Any) -> Sample:
     """``replaced`` readings take the place of those that answer the same question."""
 
-    def question(r: SnapshotReading) -> tuple[str, Any, Any]:
-        return r.tool, r.args.get("metric"), r.args.get("group")
+    def question(r: SnapshotReading) -> tuple[Any, ...]:
+        return r.tool, *(r.args.get(name) for name in ("metric", "target", "group"))
 
     new = {question(r) for r in replaced}
     kept = [r for r in like_scene(scenario) if question(r) not in new]

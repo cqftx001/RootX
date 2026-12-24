@@ -237,7 +237,10 @@ LIKE_EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
     },
 }
 # With likes_too: what shows that the likes suffer from the same stopped worker.
-LIKES_SUFFER = {"kafka_group_describe": "the write-behind group has no members, and likes pile up"}
+LIKES_SUFFER = {
+    "prom_query_range:group_members": "the write-behind group has members until the worker stops, then none",
+    "prom_query_range:group_lag": "grows for the write-behind group from then on",
+}
 FIRST_ALERT = {"feed": "following_feed_delivery_delay", "likes": "like_persistence_delay"}
 
 

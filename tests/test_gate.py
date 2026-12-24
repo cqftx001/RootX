@@ -3,7 +3,7 @@ from dataclasses import replace
 import pytest
 
 from eval.cases import CASES
-from eval.gate import FIRST, HARDER, Attempt, broken_conditions, decide, solved
+from eval.gate import COMPARED, FIRST, HARDER, NAMES, Attempt, broken_conditions, decide, solved
 from eval.oracle import Judgement
 
 GOOD = Judgement(
@@ -32,7 +32,7 @@ def attempts(solves: dict[str, int], wrong: str = "") -> list[Attempt]:
     """Everybody solves all other cases, and the first so many of the harder set."""
     result = []
     for name, count in solves.items():
-        for case in [case.name for case in CASES]:
+        for case in [case.name for case in COMPARED]:
             hard = case in (*FIRST, *HARDER)
             judgement = BAD if case in HARDER and HARDER.index(case) >= count else GOOD
             if name == wrong and judgement is BAD:
@@ -118,3 +118,10 @@ def test_fewer_confident_answers_do_not_hide_the_mistakes_among_them() -> None:
         worst = replace(BAD, confident=True, confidently_wrong=True)
         run[mine[-1]] = replace(run[mine[-1]], judgement=worst)
     assert decide(run).startswith("shrink")
+
+
+def test_later_cases_do_not_reopen_the_decision() -> None:
+    """Thirty were compared, 18 of them escalated."""
+    assert {case.name for case in COMPARED} == NAMES and len(COMPARED) == 30
+    assert "S1-4" not in NAMES and len((*FIRST, *HARDER)) == 18
+    assert {"S5", "S13a", "F15"} <= {case.kind for case in CASES} - {case.kind for case in COMPARED}

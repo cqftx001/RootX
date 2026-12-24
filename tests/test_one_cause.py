@@ -3,9 +3,10 @@
 from typing import Any
 
 import pytest
-from scenes import Make, at, group, queued, reading, scene, series, writers
+from scenes import Make, at, reading, scene, series
 
-from eval.facts import GROUP, TOPIC, WORKER
+from eval import reference
+from eval.facts import GROUP, LIKE_GROUP, TOPIC, WORKER
 from eval.oracle import Submission, judge
 from eval.runner import run
 from eval.samples import Sample
@@ -44,35 +45,85 @@ def text(result: Submission) -> str:
 
 # ---- two symptoms ----
 
+PILE_UP = series("group_lag", LIKE_GROUP, 0, 1)
+
 
 def test_the_likes_belong_to_the_same_cause(make: Make) -> None:
-    sample = make("worker_down", replacing("worker_down", writers(0, 50)), also=("B2",))
+    sample = make("worker_down", replacing("worker_down", PILE_UP), also=("B2",))
     result = solve(sample)
     assert judge(sample, result).passed
     [claim] = result.report.root_causes
-    assert claim.type == DOWN and "50 条点赞消息" in claim.explanation
+    assert claim.type == DOWN and "点赞消息从 40 条增加到 60 条" in claim.explanation
     assert result.report.impact.affected == ["B1", "B2"] and "点赞落库同时受影响" in text(result)
+    assert "点赞落库的消费组没有成员" in text(result)  # in the timeline, too
 
 
-@pytest.mark.parametrize("likes", [writers(0, 0), writers(1, 50)])
+@pytest.mark.parametrize(
+    "likes",
+    [
+        [],
+        [PILE_UP, series("group_members", LIKE_GROUP, 1, 1)],  # another consumer is there
+        [series("group_lag", LIKE_GROUP, 50, 50 / 60)],  # they have been waiting since before
+    ],
+)
 def test_a_path_on_which_nothing_waits_for_the_worker_does_not_suffer(
-    make: Make, likes: SnapshotReading
+    make: Make, likes: list[SnapshotReading]
 ) -> None:
-    sample = make("worker_down", replacing("worker_down", likes))
+    sample = make("worker_down", replacing("worker_down", *likes))
     result = solve(sample)
     assert judge(sample, result).passed
-    assert result.report.impact.affected == ["B1"] and "点赞" not in text(result)
+    assert result.report.impact.affected == ["B1"] and "同时受影响" not in text(result)
+
+
+def test_what_had_piled_up_when_the_worker_stopped_is_not_its_doing(make: Make) -> None:
+    """It rose to 50 while everybody was there, in the last seconds before the stop, and stayed."""
+    values = [0] * 6 + [50] * 7
+    points = [{"at": at(5 * i).isoformat(), "value": v} for i, v in enumerate(values)]
+    data = {"metric": "group_lag", "target": LIKE_GROUP, "samples": points}
+    early = PILE_UP.model_copy(update={"data": data})
+    result = solve(make("worker_down", replacing("worker_down", early)))
+    assert result.report.impact.affected == ["B1"]
+    assert any("不知道是不是同一个原因" in told for told in result.report.unknowns)
+
+
+def test_a_consumer_that_was_gone_before_has_another_trouble(make: Make) -> None:
+    alone = series("group_members", LIKE_GROUP, 0, 0)
+    result = solve(make("worker_down", replacing("worker_down", PILE_UP, alone)))
+    assert result.report.impact.affected == ["B1"]
+    assert any("在 worker 停止之前就没有成员" in told for told in result.report.unknowns)
+
+
+def test_a_stop_before_the_window_is_looked_up(make: Make) -> None:
+    """The worker was down when the window began, so what was before is in the baseline."""
+
+    def stopped(metric: str, target: str, before: float, after: float) -> SnapshotReading:
+        found = series(metric, target, before, after)
+        points = [
+            {"at": at(5 * i).isoformat(), "value": before if i < 4 else after * (i if "lag" in metric else 1)}
+            for i in range(13)
+        ]
+        return found.model_copy(update={"data": {"metric": metric, "target": target, "samples": points}})
+
+    early = [
+        stopped("service_up", WORKER, 1, 0),
+        stopped("group_members", GROUP, 1, 0),
+        stopped("group_members", LIKE_GROUP, 1, 0),
+        stopped("group_lag", LIKE_GROUP, 0, 5),
+    ]
+    sample = make("worker_down", replacing("worker_down", *early), also=("B2",))
+    result = solve(sample)
+    assert judge(sample, result).passed and result.report.impact.affected == ["B1", "B2"]
 
 
 def test_what_nobody_saw_of_the_other_path_is_said(make: Make) -> None:
-    unseen = [r for r in scene("worker_down") if r != writers(0)]
+    unseen = [r for r in scene("worker_down") if r.args.get("target") != LIKE_GROUP]
     result = solve(make("worker_down", unseen))
     assert result.report.impact.affected == ["B1"]
     assert any("点赞落库" in told for told in result.report.unknowns)
 
 
 def test_the_feed_belongs_to_the_cause_of_the_missing_like(make_like: Make) -> None:
-    stuck = reading("kafka_group_describe", {"group": GROUP}, 60, group(0, queued(30)))
+    stuck = series("group_lag", GROUP, 0, 1)
     sample = make_like("like_worker_down", stuck, also=("B1",))
     result = solve(sample)
     assert judge(sample, result).passed
@@ -81,7 +132,7 @@ def test_the_feed_belongs_to_the_cause_of_the_missing_like(make_like: Make) -> N
 
 @pytest.mark.parametrize("scenario", ["missing_index", "publish_surge"])
 def test_another_cause_does_not_reach_the_likes(make: Make, scenario: str) -> None:
-    sample = make(scenario, replacing(scenario, writers(1, 50)))
+    sample = make(scenario, replacing(scenario, PILE_UP))
     report = solve(sample).report
     assert report.impact.affected == ["B1"] and not any("点赞" in told for told in report.unknowns)
 
@@ -89,15 +140,16 @@ def test_another_cause_does_not_reach_the_likes(make: Make, scenario: str) -> No
 # ---- a restart before the trouble ----
 
 
-def test_a_harmless_restart_is_ruled_out(make: Make) -> None:
-    log = logged((-60, WORKER, "restart"), (-300, WORKER, "config"))
+def test_harmless_restarts_are_ruled_out(make: Make) -> None:
+    log = logged((-60, WORKER, "restart"), (-200, WORKER, "restart"), (-300, WORKER, "config"))
     sample = make("publish_surge", replacing("publish_surge", log), **RESTART)
     result = solve(sample)
     assert judge(sample, result).passed
     [entry] = [r for r in result.report.ruled_out if r.type == DOWN]
-    assert f"{at(-60):%H:%M:%S} 的 worker 重启也不是原因" in entry.reason
+    assert f"{at(-200):%H:%M:%S}、{at(-60):%H:%M:%S} 的 worker 重启也不是原因" in entry.reason
+    assert all(len(line) > 1 for line in result.report.unknowns)
     told = text(result)
-    assert told.count("（已排除，见下）") == 1 and told.count("是否有关需要人工判断") == 1
+    assert told.count("（已排除，见下）") == 2 and told.count("是否有关需要人工判断") == 1
 
 
 @pytest.mark.parametrize(
@@ -108,6 +160,12 @@ def test_a_harmless_restart_is_ruled_out(make: Make) -> None:
         [logged((-60, WORKER, "deploy"))],  # other code may be slower for good
         [logged((-60, "streamhub-api", "restart"))],
         [logged((-60, WORKER, "restart")), series("consume_rate", GROUP, 3, 6)],  # behind ever since
+        # Nearly as fast as what arrived, and never caught up.
+        [
+            logged((-60, WORKER, "restart")),
+            series("consume_rate", GROUP, 4.1, 6),
+            series("group_lag", GROUP, 40, 3),
+        ],
     ],
 )
 def test_no_restart_is_cleared_without_proof(make: Make, readings: list[SnapshotReading]) -> None:
@@ -115,6 +173,25 @@ def test_no_restart_is_cleared_without_proof(make: Make, readings: list[Snapshot
     result = solve(sample)
     assert judge(sample, result).correct
     assert "重启也不是原因" not in text(result) and "已排除，见下" not in text(result)
+
+
+def test_a_missing_sample_may_have_been_the_backlog(make: Make) -> None:
+    lag = series("group_lag", GROUP, 0, 1)
+    kept = [s for s in lag.data["samples"] if s["at"] != at(15).isoformat()]
+    gappy = lag.model_copy(update={"data": lag.data | {"samples": kept}})
+    log = logged((-60, WORKER, "restart"))
+    sample = make("publish_surge", replacing("publish_surge", log, gappy), **RESTART)
+    assert "重启也不是原因" not in text(solve(sample))
+    assert "not_ruled_out:kafka.consumer_down" in judge(sample, run(reference.right(sample), sample)).unmet
+
+
+def test_a_harmless_restart_does_not_need_a_known_cause(make: Make) -> None:
+    """The restart can be ruled out while the cause stays open."""
+    lag = series("group_lag", GROUP, 0, 0)  # nothing grew, so the surge explains nothing
+    log = logged((-60, WORKER, "restart"))
+    result = solve(make("publish_surge", replacing("publish_surge", log, lag)))
+    assert result.report.verdict == "unknown" and "重启也不是原因" in text(result)
+    assert all(len(line) > 1 for line in result.report.unknowns)
 
 
 def test_a_restart_before_a_slow_query_is_left_to_a_person(make: Make) -> None:

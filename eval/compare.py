@@ -7,7 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from datetime import UTC, datetime
 
-from eval.gate import FIRST, HARDER, REPLAYS, Attempt, broken_conditions, confidence, decide, solved
+from eval.gate import FIRST, HARDER, NAMES, REPLAYS, Attempt, broken_conditions, confidence, decide, solved
 from eval.oracle import judge
 from eval.runner import Strategy, StrategyFailed, run
 from eval.samples import Sample, load
@@ -108,7 +108,8 @@ def table(attempts: list[Attempt]) -> str:
             f"{len(FIRST)} of the first escalated incidents solved; of {all_of_them} "
             f"attempts at them {sure} were confident, {wrong} of those wrong"
         )
-    gated = [a for a in attempts if a.strategy != "A"]  # it came later than the gate, and is no part of it
+    # Strategy A and some of the cases came later than the gate, and are no part of it.
+    gated = [a for a in attempts if a.strategy != "A" and a.case in NAMES]
     return "\n".join([*lines, *broken_conditions(gated), f"decision: {decide(gated)}"])
 
 
