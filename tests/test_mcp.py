@@ -7,7 +7,7 @@ import subprocess
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -37,8 +37,14 @@ INCIDENT_WINDOW = {"start": at(30).isoformat(), "end": at(60).isoformat()}
 class Watched(ReplayBackend):
     """Counts what really reaches the data, and how much of it at the same time."""
 
-    def __init__(self, sample: Sample, pause: float = 0, late: timedelta = timedelta(0)) -> None:
-        super().__init__(sample.snapshot)
+    def __init__(
+        self,
+        sample: Sample,
+        pause: float = 0,
+        late: timedelta = timedelta(0),
+        without: Sequence[str] = (),
+    ) -> None:
+        super().__init__(sample.snapshot, unavailable=without)
         self._late = late
         self.asked: list[str] = []
         self.together = self.most = 0
@@ -239,6 +245,18 @@ def test_a_diagnosis_out_of_time_says_so(make: Make) -> None:
     assert backend.asked == [] and report["verdict"] == "unknown"
     assert report["unknown_reason"].startswith("时间已经用完")
     assert [reason["kind"] for reason in report["escalation_reasons"]] == ["budget_insufficient"]
+
+
+def test_time_that_runs_out_during_the_search_is_named(make: Make) -> None:
+    """The rules had another reason to hand it on, and that one stays."""
+    sample = make("worker_down")
+    backend = Watched(sample, without=["kafka"])
+    tools = box(sample, backend)
+    tools.budget = BudgetMeter(ALL, lambda: 0 if len(backend.asked) < 12 else 61)
+    report = STRATEGIES["search"](sample.snapshot.incident, tools)
+    assert report.verdict == "unknown"
+    assert [reason.kind for reason in report.escalation_reasons] == ["rule_refuted"]
+    assert any(gap.startswith("时间已经用完") for gap in report.unknowns)
 
 
 def test_a_second_diagnosis_shows_only_its_own_evidence(make: Make) -> None:
