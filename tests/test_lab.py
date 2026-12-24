@@ -663,27 +663,34 @@ def test_a_recording_holds_the_scene_and_not_the_answer() -> None:
     assert all(e.available_at <= recorded.manifest.as_of for e in box.evidence.values())
 
 
-@pytest.mark.parametrize("name", ["api", "worker"])
-def test_the_log_store_holds_what_the_service_wrote(name: str) -> None:
-    """Against the file itself, which is where every line comes from."""
-    end = datetime.now(UTC) - timedelta(seconds=5)
+def logged(name: str) -> tuple[list[tuple[datetime, dict[str, Any]]], datetime]:
+    """What the log file of a service holds now, and from when on every line is in there: at midnight and
+    when it is full, StreamHub begins another one."""
     lines = (LOGS / f"streamhub-{name}.json").read_text(encoding="utf-8").splitlines()
+    entries = [(datetime.fromisoformat(e["@timestamp"]).astimezone(UTC), e) for e in map(json.loads, lines)]
     # Threads that log at the same moment may write in another order.
-    entries = sorted(map(json.loads, lines), key=lambda e: datetime.fromisoformat(e["@timestamp"]))
-    # Of the time before the first line the tool rightly says nothing.
-    first = datetime.fromisoformat(entries[0]["@timestamp"]).astimezone(UTC) + timedelta(seconds=2)
-    window = TimeWindow(start=max(first, end - timedelta(minutes=110)), end=end)
-    written = [
-        entry["logger_name"]
-        for entry in entries
-        if entry["level"] in ("WARN", "ERROR")
-        and window.start <= datetime.fromisoformat(entry["@timestamp"]) < window.end
-    ]
-    args = TOOLS["loki_query_range"].args(service=f"streamhub-{name}", window=window)
-    seen = LiveBackend(settings()).run("loki_query_range", args, 5)
-    assert written, "run an experiment first: it leaves warnings"
-    assert Counter(line.logger for line in seen.data.lines) == Counter(written[-500:])
-    assert seen.complete == (len(written) < 500)
+    entries.sort(key=lambda entry: entry[0])
+    return entries, entries[0][0] + timedelta(seconds=2)
+
+
+def test_the_log_store_holds_what_the_services_wrote() -> None:
+    """Against the files themselves, which is where every line comes from."""
+    end = datetime.now(UTC) - timedelta(seconds=5)
+    compared = 0
+    for name in ("api", "worker"):
+        entries, first = logged(name)
+        window = TimeWindow(start=max(first, end - timedelta(minutes=110)), end=end)
+        written = [
+            entry["logger_name"]
+            for at, entry in entries
+            if entry["level"] in ("WARN", "ERROR") and window.start <= at < window.end
+        ]
+        args = TOOLS["loki_query_range"].args(service=f"streamhub-{name}", window=window)
+        seen = LiveBackend(settings()).run("loki_query_range", args, 5)
+        assert Counter(line.logger for line in seen.data.lines) == Counter(written[-500:])
+        assert seen.complete == (len(written) < 500)
+        compared += len(written)
+    assert compared, "run an experiment first: it leaves warnings"
 
 
 def test_a_stopped_collector_does_not_pass_for_a_quiet_service() -> None:
@@ -713,8 +720,10 @@ def test_a_log_store_that_lost_everything_is_filled_again() -> None:
     """The shipper keeps running and has to notice. Until then the tool must not take the empty store for a
     quiet service."""
     end = datetime.now(UTC) - timedelta(seconds=5)
-    window = TimeWindow(start=end - timedelta(minutes=5), end=end)
-    args = TOOLS["loki_query_range"].args(service="streamhub-api", window=window)
+    # Only from the current file: what an older one held is gone for good, and the tool says so.
+    _, first = logged("worker")
+    window = TimeWindow(start=max(first, end - timedelta(minutes=60)), end=end)
+    args = TOOLS["loki_query_range"].args(service="streamhub-worker", window=window)
 
     def ask() -> Any:
         try:
@@ -723,12 +732,14 @@ def test_a_log_store_that_lost_everything_is_filled_again() -> None:
             return None
 
     before = ask()
-    assert before.complete
+    assert before and before.data.collected_until == end
     control.compose("up", "-d", "--force-recreate", "--no-deps", "loki")
     deadline = time.monotonic() + 60
-    while (after := ask()) is None and time.monotonic() < deadline:
+    while not (after := ask()) or after.data.collected_until < end:
+        assert time.monotonic() < deadline
         time.sleep(0.1)
-    assert after and after.complete and after.data.lines == before.data.lines
+    # The newest 500, if there are more.
+    assert after.complete == before.complete and after.data.lines == before.data.lines
 
 
 def test_the_change_log_tool_reads_what_operators_wrote(box: Toolbox) -> None:
