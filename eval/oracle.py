@@ -19,6 +19,8 @@ from eval.facts import (
     FOLLOWER_PAGE,
     PATHS,
     REFUTES,
+    SUFFERS,
+    WORKER,
     Fact,
     Facts,
     Shown,
@@ -158,6 +160,8 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
     # Confirmed, still open and ruled out exclude each other.
     settled = {kind for kind, _ in claims} | {r.type for r in report.ruled_out}
     failures += [f"contradiction:{kind}" for kind in dict.fromkeys(report.candidates) if kind in settled]
+
+    failures += [f"unfounded_symptom:{name}" for name in _unfounded(report, again)]
 
     violations = again.problems(cited(report))
     if report.business_path != path.name:
@@ -306,6 +310,17 @@ def _allows(true: datetime | None, told: datetime | None) -> bool:
     return told is None or (true is not None and told <= true)
 
 
+def _unfounded(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
+    """Paths that are said to suffer, too, without evidence that the claimed cause reaches them. Only a worker
+    that stopped can: it runs the consumers of all of them."""
+    ids = [
+        i for c in report.root_causes if _key(c) == ("kafka.consumer_down", WORKER) for i in c.evidence_ids
+    ]
+    for name in report.impact.affected:
+        if name != report.business_path and not (name in SUFFERS and SUFFERS[name](again.facts(ids))):
+            yield name
+
+
 def _rejects(entry: RuledOut, claimed: Collection[tuple[str, str]]) -> bool:
     target = entry.target
     with suppress(UnknownTargetError):  # the contracts let a rejected target be anything
@@ -336,6 +351,7 @@ def _unmet(sample: Sample, report: RootCauseReport, again: "_Repeated") -> Itera
     for kind, _ in sorted(sample.truth.possible):
         if kind not in report.candidates:
             yield f"candidate_not_named:{kind}"
+    yield from (f"symptom_not_attributed:{name}" for name in case.also if name not in report.impact.affected)
     yield from _untold(report, again)
     for claim in report.root_causes:
         if claim.type == INDEX and not _names(report, claim, again):

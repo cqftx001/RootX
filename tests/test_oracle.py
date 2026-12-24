@@ -27,7 +27,7 @@ from scenes import (
 
 from eval import reference, samples
 from eval.cases import CASES, TIGHT, Case
-from eval.facts import FOLLOWER_PAGE, GROUP, NORMAL, RULES, TOPIC, WORKER
+from eval.facts import FOLLOWER_PAGE, GROUP, LIKE_GROUP, NORMAL, RULES, TOPIC, WORKER
 from eval.oracle import Call, Submission, judge
 from eval.runner import run
 from eval.samples import Sample, Truth, pair
@@ -46,6 +46,67 @@ def test_right_reports_pass_and_every_mistake_is_caught(make: Make, scenario: st
 
 
 PEAK = (("traffic.surge", TOPIC),)
+RESTART = (("kafka.consumer_down", WORKER),)
+
+
+def restarted(seconds: float = -60, read: float = 55) -> SnapshotReading:
+    entry = {"service": WORKER, "kind": "restart", "summary": "routine", "at": at(seconds).isoformat()}
+    return reading("change_log", {"minutes": 120}, read, {"changes": [entry]})
+
+
+def replacing(scenario: str, *new: SnapshotReading) -> list[SnapshotReading]:
+    def question(r: SnapshotReading) -> tuple[Any, ...]:
+        return r.tool, *(r.args.get(name) for name in ("metric", "target", "group"))
+
+    old = {question(r) for r in new}
+    return [*(r for r in scene(scenario) if question(r) not in old), *new]
+
+
+def test_a_restart_has_to_be_ruled_out_with_evidence(make: Make) -> None:
+    sample = make("publish_surge", replacing("publish_surge", restarted()), rule_out=RESTART)
+    assert list(reference.problems(sample)) == []
+    good = solved(sample)
+    [entry] = good.report.ruled_out
+    log = named(good, "change_log")
+    for ids in ([log], [i for i in entry.evidence_ids if i != log]):  # it happened, and it did no harm
+        part = reference._with(good, ruled_out=[entry.model_dump() | {"evidence_ids": ids}])
+        assert judge(sample, part).unmet == ("not_ruled_out:kafka.consumer_down",)
+    blamed = with_claim(good, *good.report.finding_evidence_ids, log)
+    assert "unrelated_change_cited:traffic.surge" in judge(sample, blamed).unmet
+    early = make(  # the log was read before the incident began, and is still good enough to be misused
+        "publish_surge", replacing("publish_surge", restarted(seconds=-60, read=20)), rule_out=RESTART
+    )
+    fine = solved(early)
+    blamed = with_claim(fine, *fine.report.finding_evidence_ids, named(fine, "change_log"))
+    assert "unrelated_change_cited:traffic.surge" in judge(early, blamed).unmet
+    # Of what fell behind right after it, or in the middle of what is compared, nobody can say that.
+    slow, behind = series("consume_rate", GROUP, 3, 6), series("group_lag", GROUP, 25, 1)
+    for spoilt in ([restarted(), slow], [restarted(), behind], [restarted(20)], [restarted(-30)]):
+        other = make("publish_surge", replacing("publish_surge", *spoilt), rule_out=RESTART)
+        assert "not_ruled_out:kafka.consumer_down" in judge(other, solved(other)).unmet
+
+
+def test_one_cause_with_two_symptoms(make: Make) -> None:
+    sample = make(
+        "worker_down", replacing("worker_down", series("group_lag", LIKE_GROUP, 0, 1)), also=("B2",)
+    )
+    assert list(reference.problems(sample)) == []
+    good = solved(sample)
+    silent = reference._with(good, impact={"summary": "one"})
+    assert judge(sample, silent).correct
+    assert judge(sample, silent).unmet == ("symptom_not_attributed:B2",)
+    # The other consumer is gone as well, but nothing waits for it, or nobody knows that path.
+    idle = make("worker_down", also=("B2",))
+    assert "unfounded_symptom:B2" in judge(idle, solved(idle)).failures
+    for spoilt in (
+        [series("group_members", LIKE_GROUP, 0, 0)],  # nobody was there before the worker stopped either
+        [series("group_lag", LIKE_GROUP, 50, 50 / 60)],  # nothing has been added since
+    ):
+        lag = [] if spoilt[0].args["metric"] == "group_lag" else [series("group_lag", LIKE_GROUP, 0, 1)]
+        other = make("worker_down", replacing("worker_down", *spoilt, *lag), also=("B2",))
+        assert "unfounded_symptom:B2" in judge(other, solved(other)).failures
+    unknown = reference._with(good, impact={"summary": "one", "affected": ["B1", "B9"]})
+    assert "unfounded_symptom:B9" in judge(sample, unknown).failures
 
 
 @pytest.mark.parametrize(
@@ -294,7 +355,7 @@ def test_the_cost_is_counted_by_the_oracle(make: Make) -> None:
         """The twentieth call is the last. The order in which parallel calls were noted must not matter."""
         for _ in range(17):
             box.call(ask.tool, ask.args)
-        report = reference._worker_down(incident, box)
+        report = reference._worker_down(incident, box, sample)
         box.calls.reverse()
         return report
 
@@ -438,7 +499,7 @@ def test_arguments_may_be_reused_by_the_strategy(make: Make) -> None:
     sample = make("worker_down")
 
     def strategy(incident: Incident, box: Any) -> Any:
-        report = reference._worker_down(incident, box)
+        report = reference._worker_down(incident, box, sample)
         args = {"table": "user_follow"}
         box.call("mysql_table_indexes", args)
         args["table"] = "video_info"
@@ -474,7 +535,11 @@ def test_the_prototype_set_is_complete_and_has_no_copies() -> None:
     """Plan 11.1 and 13.4: three independent scenes of each kind."""
     kinds = [case.kind for case in CASES]
     assert {kind: kinds.count(kind) for kind in kinds} == dict.fromkeys(
-        ("F01", "F08", "F09", "N01", "S1", "S8a", "S13b", "S14", "S8b", "S9", "F15", "F08L", "N02", "N02e"), 3
+        (
+            *("F01", "F08", "F09", "N01", "S1", "S8a", "S13b", "S14", "S8b", "S9"),
+            *("F15", "F08L", "N02", "N02e", "S5", "S13a"),
+        ),
+        3,
     )
     runs = {(case.scenario, Params(**case.params), case.first_look) for case in CASES}
     assert len(runs) == len(CASES) and {scenario for scenario, *_ in runs} <= set(SCENARIOS)

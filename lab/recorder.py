@@ -333,7 +333,9 @@ def series_calls(window: TimeWindow, series: Sequence[tuple[str, str]] = SERIES)
     ]
 
 
-def gaps(recorded: snapshot.Snapshot, fan_out: bool = True, path: str = "feed") -> list[str]:
+def gaps(
+    recorded: snapshot.Snapshot, fan_out: bool = True, path: str = "feed", likes_too: bool = False
+) -> list[str]:
     """What the diagnosis of any of the scenarios needs and this recording cannot answer.
 
     Without this, a recording of a dead data source would pass, since every question was asked. ``fan_out``:
@@ -345,6 +347,8 @@ def gaps(recorded: snapshot.Snapshot, fan_out: bool = True, path: str = "feed") 
         ("group_lag", group),
         ("group_members", group),
     ]
+    if likes_too:
+        needed += [(metric, LIKE_GROUP) for metric in ("consume_rate", "group_lag", "group_members")]
     needed += [("service_up", service) for service in sorted(INVENTORY.services)]
     calls = [
         *questions(recorded.incident.subject, path),
@@ -352,6 +356,8 @@ def gaps(recorded: snapshot.Snapshot, fan_out: bool = True, path: str = "feed") 
         ("mysql_table_indexes", {"table": "interaction_like_record" if path == "likes" else "user_follow"}),
         ("change_log", {}),
     ]
+    if likes_too:
+        calls.append(("kafka_group_describe", {"group": LIKE_GROUP}))
     undated: list[str] = []
     if path != "likes":
         events = event_questions(recorded.incident.subject, recorded.readings)

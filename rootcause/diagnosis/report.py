@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from rootcause.contracts.base import Budget
 from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
-from rootcause.diagnosis import queries, timeline
+from rootcause.diagnosis import facts, queries, spread, timeline
 from rootcause.diagnosis.casebook import Casebook
 from rootcause.diagnosis.verify import hypotheses, verify
 from rootcause.tools.registry import TOOLS
@@ -20,6 +20,7 @@ PATHS = {
 
 EXTRA_MS = 5000  # for all that is asked after the conclusion
 REFUTED = "被证据推翻："
+STOPPED = "kafka.consumer_down"
 
 
 def write(
@@ -40,17 +41,32 @@ def write(
     )
 
 
-def _look_back(case: Casebook) -> list[str]:
+def _look_back(case: Casebook, stopped: bool = False) -> list[str]:
     """The conclusion stands. What is asked from here on only shows how it came about. The report must not be
-    late for it, so it gets little time."""
+    late for it, so it gets little time. ``stopped``: the worker is the cause, or one of them."""
     left = case.tools.budget.left().wall_ms
     with case.tools.budget.at_most(min(EXTRA_MS, left // 2)):
         timeline.gather(case)
         queries.gather(case)
+        facts.ask_restarts(case)
+        if stopped:
+            spread.gather(case)
     known = case.look("change_log", minutes=60)
     gaps = timeline.omission(case) if known else ["没有查到变更记录，不知道故障前后改过什么"]
     if case.incident.symptom == "feed_missing":  # nobody looks for slow queries when a like is missing
         gaps += queries.untold(case)
+    if stopped:
+        other, queue = spread.OTHERS[case.incident.symptom], spread.queue(case)
+        if queue is None:
+            gaps.append(f"没有查到{other.text}在 worker 停止前后的情况，不知道那里是否也受影响")
+        elif queue.broken_before:
+            gaps.append(f"{other.text}的消费组在 worker 停止之前就没有成员，原因不清楚")
+        elif queue.suffers and queue.mostly_older:
+            gaps.append(f"worker 停止之前，{other.text}已经有 {queue.already:.0f} 条在等，原因不清楚")
+        elif queue.unclear:
+            gaps.append(
+                f"{other.text}也有积压，但没有看到它在 worker 停止之后继续增加，不知道是不是同一个原因"
+            )
     return gaps
 
 
@@ -81,7 +97,7 @@ def conclude(
     ]
     gaps = [f"数据源 {source} 不可用" for source in case.down]
     still = [kind for kind, v in verdicts.items() if v.status != "refuted" and kind not in confirmed]
-    facts = [
+    told = [
         f"{kind} 已通过核验（置信度 {verdicts[kind].confidence}），但没有被提名为根因，"
         f"依据：{', '.join(verdicts[kind].evidence_ids)}"
         if verdicts[kind].status == "confirmed"
@@ -89,7 +105,18 @@ def conclude(
         for kind in still
     ]
     without = lost(case)
-    gaps += _look_back(case)
+    gaps += _look_back(case, STOPPED in confirmed)
+    for entry in rejected:
+        if entry["type"] == STOPPED and (restarts := facts.harmless_restarts(case)):
+            times, ids = restarts
+            when = "、".join(f"{at:%H:%M:%S}" for at in times)
+            usual = case.incident.baseline
+            compared = f"{usual.start:%H:%M:%S} 到 {usual.end:%H:%M:%S}"
+            entry["reason"] += (
+                f"；{when} 的 worker 重启也不是原因：它之后、事故窗口之前的对照时段（{compared}）里，"
+                f"消费跟得上发布，积压不到 {facts.BACKLOG_SECONDS} 秒的发布量；事故窗口里消费没有变慢"
+            )
+            entry["evidence_ids"] = list(dict.fromkeys([*entry["evidence_ids"], *ids]))
     common = _common(case, limit, reason, tokens, route) | {"ruled_out": rejected}
     if not confirmed:
         unnamed = [kind for kind in still if verdicts[kind].status == "confirmed"]
@@ -105,7 +132,7 @@ def conclude(
                 ),
                 "candidates": still,
                 "unknown_reason": reason.note if reason else "没有根因通过核验",
-                "unknowns": gaps + facts or ["没有剩余的候选原因"],
+                "unknowns": gaps + told or ["没有剩余的候选原因"],
             }
         )
     claims = [
@@ -119,6 +146,9 @@ def conclude(
         for kind in confirmed
     ]
     ids = dict.fromkeys(i for kind in confirmed for i in verdicts[kind].evidence_ids) | dict.fromkeys(without)
+    common["impact"] = common["impact"] | {"affected": [common["business_path"]]}
+    if STOPPED in confirmed:
+        _attribute(case, common["impact"], next(claim for claim in claims if claim["type"] == STOPPED))
     return RootCauseReport.model_validate(
         common
         | {
@@ -127,9 +157,21 @@ def conclude(
             "finding_evidence_ids": list(ids),
             "root_causes": claims,
             "candidates": still,
-            "unknowns": [*gaps, *facts, *notes, *timeline.unexplained(case, confirmed)],
+            "unknowns": [*gaps, *told, *notes, *timeline.unexplained(case, confirmed)],
         }
     )
+
+
+def _attribute(case: Casebook, impact: dict[str, Any], claim: dict[str, Any]) -> None:
+    """What waits on the other path is a symptom of the same cause, not a second one."""
+    other, queue = spread.OTHERS[case.incident.symptom], spread.queue(case)
+    if queue is None or not queue.suffers:
+        return
+    grew = f"从 {queue.waiting[0]:.0f} 条增加到 {queue.waiting[1]:.0f} 条"
+    claim["explanation"] += f"；它也负责{other.text}，停止之后，那里等待处理的{other.unit}{grew}"
+    claim["evidence_ids"] = list(dict.fromkeys([*claim["evidence_ids"], *queue.evidence_ids]))
+    impact["affected"].append(other.path)
+    impact["summary"] += f"；{other.text}同时受影响，是同一个根因"
 
 
 def stuck(case: Casebook, note: str, candidates: Iterable[str] = ()) -> EscalationReason:

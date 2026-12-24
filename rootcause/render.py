@@ -17,7 +17,7 @@ RELATION = {
 }
 
 
-def _told(event: TimelineEvent) -> str:
+def _told(event: TimelineEvent, cleared: bool = False) -> str:
     when = f"{event.at:%H:%M:%S}"
     if event.after:
         when = f"{event.after:%H:%M:%S} 到 {when} 之间"
@@ -26,7 +26,17 @@ def _told(event: TimelineEvent) -> str:
     what = f"变更 {event.subject}，{event.description}" if event.kind == "change" else event.description
     if event.kind == "anomaly":
         what += f"（{event.subject}）" + (f"，至少持续到 {event.until:%H:%M:%S}" if event.until else "")
+    if cleared:
+        return f"{when} {what}（已排除，见下）"
     return f"{when} {what}" + (f"（{RELATION[event.relation]}）" if event.relation else "")
+
+
+def _cleared(event: TimelineEvent, report: RootCauseReport) -> bool:
+    """A restart that the report rejects as the cause. Only then does the rejection cite the change log, and
+    it is about all restarts in there."""
+    about = (r for r in report.ruled_out if r.target == event.subject)
+    is_restart = event.kind == "change" and event.description.startswith("restart")
+    return is_restart and any(set(event.evidence_ids) <= set(r.evidence_ids) for r in about)
 
 
 def _explained(query: SlowQuery, evidence: Mapping[str, Evidence]) -> list[str]:
@@ -68,7 +78,11 @@ def as_text(report: RootCauseReport, evidence: Mapping[str, Evidence]) -> str:
     if rest := [i for i in report.finding_evidence_ids if i not in told]:
         lines += ["", "其他依据：" if told else "依据：", *cited(rest)]
     if report.timeline:
-        lines += ["", "经过：", *(f"  - {_told(event)}" for event in report.timeline)]
+        lines += [
+            "",
+            "经过：",
+            *(f"  - {_told(event, _cleared(event, report))}" for event in report.timeline),
+        ]
     if report.slow_queries:
         lines += [
             "",

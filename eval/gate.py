@@ -6,14 +6,21 @@ from collections import Counter
 from collections.abc import Sequence
 from dataclasses import dataclass
 
-from eval.cases import CASES, LIMIT
+from eval.cases import CASES, LIMIT, Case
 from eval.oracle import Judgement
 
 REPLAYS = 3  # of every sample and strategy, the majority counts
 MARGIN = 2  # incidents of the harder set that D has to solve beyond the better of A+ and B
 TOKENS = LIMIT.tokens  # per incident
 RIVALS = ("A+", "B")
-ESCALATED = tuple(case.name for case in CASES if case.escalates)
+# The thirty cases the model was compared on. What is added later is no part of that decision.
+NAMES = frozenset(
+    f"{kind}-{number}"
+    for kind in ("F01", "F08", "F09", "N01", "S1", "S8a", "S13b", "S14", "S8b", "S9")
+    for number in (1, 2, 3)
+)
+COMPARED: tuple[Case, ...] = tuple(case for case in CASES if case.name in NAMES)
+ESCALATED = tuple(case.name for case in COMPARED if case.escalates)
 FIRST = tuple(name for name in ESCALATED if name.startswith(("S1-", "S8a-")))
 HARDER = tuple(name for name in ESCALATED if name not in FIRST)
 
@@ -59,7 +66,7 @@ def broken_conditions(attempts: Sequence[Attempt]) -> list[str]:
     broken = []
     runs = Counter((a.strategy, a.case, a.replay) for a in attempts)
     names = dict.fromkeys((*RIVALS, *(a.strategy for a in attempts)))
-    planned = {(n, case.name, r) for n in names for case in CASES for r in range(1, REPLAYS + 1)}
+    planned = {(n, case.name, r) for n in names for case in COMPARED for r in range(1, REPLAYS + 1)}
     if runs.keys() != planned or max(runs.values()) > 1:
         gone, extra = len(planned - runs.keys()), sum((runs - Counter(planned)).values())
         broken.append(f"not the planned runs: {gone} missing, {extra} too many")

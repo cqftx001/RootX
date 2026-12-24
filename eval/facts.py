@@ -194,6 +194,28 @@ class Facts:
         metrics = {(f.args.metric, f.args.target) for f in self._facts if f.tool == "prom_query_range"}
         return [shown for metric, target in sorted(metrics) for shown in self._lasting(metric, target, known)]
 
+    def samples(self, metric: str, target: str) -> dict[datetime, float]:
+        """Before and during the incident."""
+        return {
+            sample.at: sample.value
+            for f in self._facts
+            if f.tool == "prom_query_range" and (f.args.metric, f.args.target) == (metric, target)
+            for sample in f.data.samples
+            if sample.at <= self._incident.window.end
+        }
+
+    def ends_at(self, at: datetime) -> bool:
+        """Whether there is no later sample that is missing."""
+        return self._incident.window.end - at < timedelta(seconds=m.METRIC_GRID)
+
+    @property
+    def samples_before(self) -> int:
+        return len(m.grid(self._incident.baseline, m.METRIC_GRID))
+
+    @property
+    def compared_from(self) -> datetime:
+        return self._incident.baseline.start
+
     def usual(self, metric: str, target: str) -> list[float]:
         """What was normal. Nothing, if a fifth of the samples is missing: a few do not show it."""
         found = self.before(metric, target)
@@ -742,12 +764,65 @@ CHANGES = {"mysql.missing_index": ("mysql", "schema")}
 
 def only_unrelated_changes(kind: str, facts: Facts) -> bool:
     """The claim leans on the change log, but no entry in there has anything to do with it."""
-    entries = [(change.service, change.kind) for log in facts.of("change_log") for change in log.changes]
+    entries = [(change.service, change.kind) for change in facts.changes]  # also from an earlier look
     return bool(entries) and CHANGES.get(kind) not in entries
 
 
+def _restart_did_no_harm(f: Facts) -> bool:
+    """The restart is in the log, from before all that is compared, and a rate is the average of 30 seconds on
+    top of a scrape. After it the group had members, kept up with what arrived and had no backlog, and it did
+    not become slower when the trouble began."""
+    entries = [change.at for change in f.changes if (change.service, change.kind) == (WORKER, "restart")]
+    arrived, consumed = f.usual("produce_rate", TOPIC), f.usual("consume_rate", GROUP)
+    if not entries or not arrived or not consumed or not _group_has_members(f):
+        return False
+    kept_up = fmean(consumed) >= 0.8 * fmean(arrived) > 0
+    queued = f.before("group_lag", GROUP)
+    whole = len(queued) == f.samples_before  # the peak may be in the one that is missing
+    short = whole and max(queued) < 5 * fmean(arrived)
+    settled = max(entries) + timedelta(seconds=35) <= f.compared_from
+    return settled and kept_up and short and _at_least(f.ratio("consume_rate", GROUP), 1)
+
+
 # What a report has to cite to reject an explanation that fits at first sight.
-REFUTES: dict[tuple[str, str], Check] = {("traffic.surge", TOPIC): _consumes_less_or_nothing}
+REFUTES: dict[tuple[str, str], Check] = {
+    ("traffic.surge", TOPIC): _consumes_less_or_nothing,
+    ("kafka.consumer_down", WORKER): _restart_did_no_harm,
+}
+
+
+def _stops_with_the_worker(group: str) -> Check:
+    """The group had members until the worker stopped and has none at the end, and its queue is longer than
+    it ever was around the stop. A group that had been without anybody before has another trouble."""
+
+    def check(f: Facts) -> bool:
+        up, members, lag = (
+            f.samples(metric, target)
+            for metric, target in (("service_up", WORKER), ("group_members", group), ("group_lag", group))
+        )
+        alive = [at for at in up if up[at]]
+        if not alive or not members or not lag:
+            return False
+        step, end = timedelta(seconds=m.METRIC_GRID), max(up)
+        then, gone = max(alive) - step, [at for at in up if at > max(alive)]
+        if not gone:
+            return False
+        after = min(gone) + step  # every metric is scraped apart: this one is surely from after the stop
+        if any(at not in lag for at in (min(gone), after, end)) or any(
+            at not in members for at in (then, end)
+        ):
+            return False
+        grown = lag[end] > max(value for at, value in lag.items() if then <= at <= after)
+        return f.ends_at(end) and members[then] > 0 == members[end] and grown
+
+    return check
+
+
+# By business path: what shows that the stopped worker keeps something waiting there, too.
+SUFFERS: dict[str, Check] = {
+    "B1": _stops_with_the_worker(GROUP),
+    "B2": _stops_with_the_worker(LIKE_GROUP),
+}
 
 
 def confirmed(rules: Rules, facts: Facts) -> bool:

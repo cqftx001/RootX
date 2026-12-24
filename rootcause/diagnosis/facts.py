@@ -323,6 +323,46 @@ consumption_fell = _compared("consume_rate", GROUP, lambda ratio: ratio < LIMITS
 consumption_held = _compared("consume_rate", GROUP, lambda ratio: ratio >= 1)
 
 
+def ask_restarts(case: Casebook) -> None:
+    """Whether the queue was short after a restart that may be ruled out. Without one, nobody has to know."""
+    if _settled_restarts(case) and case.tools.budget.left().calls > 0:
+        case.ask("prom_query_range", **series_args("group_lag", GROUP, case.incident.baseline))
+
+
+def harmless_restarts(case: Casebook) -> tuple[list[datetime], tuple[str, ...]] | None:
+    """The restarts of the worker in the log, if they are not to blame, and what shows that: the group has
+    members, kept up with the arrivals after the last one and left no backlog, and was no slower during the
+    incident. So whatever an earlier one did was over by then as well."""
+    restarts = _settled_restarts(case)
+    log = case.look("change_log", minutes=60)
+    arrived, consumed, queued = (
+        series(case, metric, target)[0]
+        for metric, target in (("produce_rate", TOPIC), ("consume_rate", GROUP), ("group_lag", GROUP))
+    )
+    gone, held = consumer_gone(case), consumption_held(case)
+    if not restarts or gone.holds is not False or not held.holds:
+        return None
+    if any(reading is None or not covered(reading) for reading in (arrived, consumed, queued)):
+        return None
+    if len(queued.data.samples) < len(queued.args.instants):  # the one that is missing may be the longest
+        return None
+    usual, handled = (fmean(s.value for s in r.data.samples) for r in (arrived, consumed))
+    backlog = max(s.value for s in queued.data.samples)
+    if not usual or handled < LIMITS.slowed * usual or backlog >= BACKLOG_SECONDS * usual:
+        return None
+    return restarts, (*ids_of(log, arrived, queued), *gone.evidence_ids, *held.evidence_ids)
+
+
+def _settled_restarts(case: Casebook) -> list[datetime]:
+    """In the order of time. None, unless all of them were over before all that is compared here: the first
+    rates of a window still look back. Any other change may have made the worker slower for good."""
+    log = case.look("change_log", minutes=60)
+    entries = log.data.changes if log else []
+    restarts = sorted(change.at for change in entries if (change.service, change.kind) == (WORKER, "restart"))
+    blur = timedelta(seconds=m.SCRAPE_SECONDS + m.RATE_SECONDS)
+    return restarts if restarts and restarts[-1] + blur <= case.incident.baseline.start else []
+
+
 def usual_arrivals_known(case: Casebook) -> bool:
     usual = series(case, "produce_rate", TOPIC)[0]
     return usual is not None and covered(usual)
