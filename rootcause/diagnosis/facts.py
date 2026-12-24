@@ -19,6 +19,7 @@ FOLLOWERS, FOLLOWERS_INDEX = "user_follow", "idx_followers"
 LIMITS = RULES.limits
 DELIVERY_LIMIT = timedelta(seconds=LIMITS.delivery_seconds)
 OUTAGE_LIMIT = timedelta(seconds=LIMITS.outage_seconds)
+BACKLOG_SECONDS = 5  # of normal traffic: less may be waiting at any time
 INBOX_SIZE = 1000  # StreamHub keeps the newest entries of an inbox, and never expires them
 
 
@@ -96,6 +97,11 @@ def due_at(case: Casebook) -> datetime | None:
     return limit if fact.holds is False else None
 
 
+def expected_by(case: Casebook) -> datetime | None:
+    """When a healthy fan-out would have delivered the video, whether it has or not."""
+    return _awaited(case)[1]
+
+
 def _awaited(case: Casebook) -> tuple[Fact, datetime | None]:
     video, relation, author, inbox, *_ = _subject(case)
     due = entitled(case)
@@ -152,11 +158,11 @@ def follow_settled(case: Casebook) -> Fact:
     relation, pull = _subject(case)[1], _subject(case)[5]
     if relation is None or pull is None or relation.data.since is None:
         return UNKNOWN
-    settled = _seen_at(case, pull) - relation.data.since >= timedelta(seconds=LIMITS.settling_seconds)
+    settled = seen_at(case, pull) - relation.data.since >= timedelta(seconds=LIMITS.settling_seconds)
     return Fact(settled, ids_of(relation, pull))
 
 
-def _seen_at(case: Casebook, reading: Reading) -> datetime:
+def seen_at(case: Casebook, reading: Reading) -> datetime:
     return case.tools.evidence[reading.evidence_ids[0]].observed_at
 
 
@@ -192,7 +198,7 @@ def follow_not_held_up(case: Casebook) -> Fact:
     if group.data.event_waits:
         return Fact(False, ids_of(relation, group))
     # Read in another order, it may have come through in between, or have been taken back.
-    if pull is None or not _seen_at(case, group) <= _seen_at(case, pull) <= _seen_at(case, relation):
+    if pull is None or not seen_at(case, group) <= seen_at(case, pull) <= seen_at(case, relation):
         return UNKNOWN
     return Fact(True, ids_of(relation, group))
 
@@ -275,7 +281,7 @@ def series_args(metric: str, target: str, window: TimeWindow) -> dict[str, objec
     return {"metric": metric, "target": target, "window": window, "step_seconds": m.METRIC_GRID}
 
 
-def _series(case: Casebook, metric: str, target: str) -> tuple[Reading | None, Reading | None]:
+def series(case: Casebook, metric: str, target: str) -> tuple[Reading | None, Reading | None]:
     before, during = (
         case.look("prom_query_range", **series_args(metric, target, window))
         for window in windows(case.incident)
@@ -284,15 +290,15 @@ def _series(case: Casebook, metric: str, target: str) -> tuple[Reading | None, R
 
 
 def _change(case: Casebook, metric: str, target: str) -> tuple[float | None, tuple[str, ...]]:
-    before, during = _series(case, metric, target)
-    if before is None or during is None or not (_covered(before) and _covered(during)):
+    before, during = series(case, metric, target)
+    if before is None or during is None or not (covered(before) and covered(during)):
         return None, ()
     normal = fmean(s.value for s in before.data.samples)
     now = fmean(s.value for s in during.data.samples)
     return (now / normal if normal else None), ids_of(before, during)
 
 
-def _covered(series: Reading) -> bool:
+def covered(series: Reading) -> bool:
     return len(series.data.samples) >= LIMITS.covered * len(series.args.instants)
 
 
@@ -311,18 +317,18 @@ consumption_held = _compared("consume_rate", GROUP, lambda ratio: ratio >= 1)
 
 
 def usual_arrivals_known(case: Casebook) -> bool:
-    usual = _series(case, "produce_rate", TOPIC)[0]
-    return usual is not None and _covered(usual)
+    usual = series(case, "produce_rate", TOPIC)[0]
+    return usual is not None and covered(usual)
 
 
 def backlog_grew(case: Casebook) -> Fact:
-    """By five seconds of normal traffic at least."""
-    lag, normal = _series(case, "group_lag", GROUP)[1], _series(case, "produce_rate", TOPIC)[0]
-    if lag is None or normal is None or not (_covered(lag) and _covered(normal)):
+    """By some seconds of normal traffic at least."""
+    lag, normal = series(case, "group_lag", GROUP)[1], series(case, "produce_rate", TOPIC)[0]
+    if lag is None or normal is None or not (covered(lag) and covered(normal)):
         return UNKNOWN
     grown = lag.data.samples[-1].value - lag.data.samples[0].value
     usual = fmean(s.value for s in normal.data.samples)
-    return Fact(grown >= 5 * usual, ids_of(lag, normal))
+    return Fact(grown >= BACKLOG_SECONDS * usual, ids_of(lag, normal))
 
 
 # ---- its database ----

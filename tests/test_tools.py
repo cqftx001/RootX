@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 from confluent_kafka import KafkaError, KafkaException, TopicPartition
+from pydantic import SecretStr
 
 import rootcause.tools.live as live
 from rootcause.config import ReadOnlySettings
@@ -161,6 +162,55 @@ def test_a_gap_names_the_window_asked_for_and_whether_the_source_answered() -> N
         evidence = box.evidence[box.call("prom_query_range", args).evidence_ids[0]]
         assert evidence.window == BASELINE
         assert evidence.values["source_answered"] == ("yes" if no_data else "no")
+
+
+def test_a_source_that_is_slow_in_every_step_is_given_up_in_time(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Connecting, the login and the query each stay below the limit, and together they do not."""
+
+    def three_steps(self: live._Call, tool: str, args: Any) -> None:
+        for _ in range(3):
+            time.sleep(0.8 * self.left())
+
+    monkeypatch.setattr(live._Call, "left", lambda self: 0.3)
+    monkeypatch.setattr(live._Call, "answer", three_steps)
+    started = time.monotonic()
+    with pytest.raises(ToolFailure) as caught:
+        live.LiveBackend(ReadOnlySettings.model_construct(timeout_seconds=5, statement_history=None)).run(
+            "change_log", m.ChangeLogArgs(minutes=60), timeout=0.3
+        )
+    assert caught.value.code is ErrorCode.TIMEOUT and time.monotonic() - started < 0.6
+
+
+def test_nothing_is_asked_after_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The login took all the time. The thread that is left behind must not start a query for nobody."""
+    asked: list[str] = []
+
+    class Slow:
+        def __enter__(self) -> "Slow":
+            return self
+
+        def __exit__(self, *_: object) -> None:
+            pass
+
+        def cursor(self) -> "Slow":
+            return self
+
+        def execute(self, sql: str, _: object = None) -> None:
+            asked.append(sql)
+
+        def fetchall(self) -> list[Any]:
+            return []
+
+    monkeypatch.setattr(live.pymysql, "connect", lambda **_: time.sleep(0.05) or Slow())
+    settings = ReadOnlySettings.model_construct(
+        mysql_host="h", mysql_port=1, mysql_user="u", mysql_password=SecretStr("not a real one")
+    )
+    for limit, count in ((0.02, 0), (5, 1)):
+        asked.clear()
+        call = live._Call(settings, None, limit)
+        with contextlib.suppress(ToolFailure):
+            call._query("SELECT 1")
+        assert len(asked) == count
 
 
 def test_a_dripping_answer_does_not_outlive_the_deadline() -> None:

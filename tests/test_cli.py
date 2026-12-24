@@ -327,7 +327,7 @@ def test_a_table_that_contradicts_itself_does_not_load() -> None:
 
 
 def test_the_fixed_order_leaves_nothing_out(make: Make) -> None:
-    assert "changes" not in fixed.ORDER and len(fixed.ORDER) == 8
+    assert len(fixed.ORDER) == 8
 
 
 def test_the_rules_can_be_shown(capsys: pytest.CaptureFixture[str]) -> None:

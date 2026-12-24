@@ -4,7 +4,8 @@ requests, and the time left caps how long they may take."""
 
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from typing import Literal
 
 from rootcause.contracts.base import Budget
@@ -42,6 +43,17 @@ class BudgetMeter:
                 tokens=self._limit.tokens,
                 wall_ms=max(0, self._limit.wall_ms - self._elapsed_ms()),
             )
+
+    @contextmanager
+    def at_most(self, wall_ms: int) -> Iterator[None]:
+        """What is asked in here may take that long altogether, and never longer than the incident allows."""
+        whole = self._limit
+        end = min(whole.wall_ms, self._elapsed_ms() + wall_ms)
+        self._limit = whole.model_copy(update={"wall_ms": end})
+        try:
+            yield
+        finally:
+            self._limit = whole
 
     def _elapsed_ms(self) -> int:
         return int((self._clock() - self._started) * 1000)

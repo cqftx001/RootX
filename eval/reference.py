@@ -7,8 +7,18 @@ from dataclasses import replace
 from datetime import timedelta
 from typing import Any
 
-from eval.facts import FOLLOW_GROUP, FOLLOWER_PAGE, GROUP, LIKE_GROUP, PATHS, TOPIC, WORKER
-from eval.oracle import Submission, cited, judge, supported
+from eval.facts import (
+    FOLLOW_GROUP,
+    FOLLOWER_PAGE,
+    GROUP,
+    LIKE_GROUP,
+    PATHS,
+    TOPIC,
+    WORKER,
+    Fact,
+    Facts,
+)
+from eval.oracle import TOLD, Submission, cited, judge, supported
 from eval.runner import Strategy, run
 from eval.samples import Sample
 from rootcause.contracts.base import Budget, TimeWindow
@@ -16,6 +26,7 @@ from rootcause.contracts.diagnosis import RootCauseReport
 from rootcause.contracts.evidence import Evidence
 from rootcause.contracts.incident import Incident
 from rootcause.tools.models import METRIC_GRID
+from rootcause.tools.registry import TOOLS
 from rootcause.tools.toolbox import Toolbox
 
 ROOMY = Budget(calls=30, heavy_calls=2, tokens=0, wall_ms=120_000)  # to look at everything
@@ -27,11 +38,15 @@ class _Work:
     def __init__(self, incident: Incident, box: Toolbox) -> None:
         self.incident, self.box = incident, box
         self.ids: dict[str, str] = {}
+        self.facts: dict[str, Fact] = {}
 
     def ask(self, name: str, tool: str, **args: Any) -> Any:
         result = self.box.call(tool, args)
         if result.evidence_ids:
-            self.ids[name] = result.evidence_ids[0]
+            i = self.ids[name] = result.evidence_ids[0]
+            if result.ok:
+                parsed = TOOLS[tool].args.model_validate(args)
+                self.facts[i] = Fact(tool, parsed, result.data, self.box.evidence[i].observed_at)
         return result.data
 
     def both(self, name: str, tool: str, **args: Any) -> list[Any]:
@@ -43,6 +58,24 @@ class _Work:
 
     def rate(self, name: str, metric: str, target: str) -> None:
         self.both(name, "prom_query_range", metric=metric, target=target, step_seconds=METRIC_GRID)
+
+    def timeline(self) -> Iterator[dict[str, Any]]:
+        """Everything that the calls have shown to happen."""
+        known = Facts(self.facts.values(), self.incident, self.box.now(), {})
+        for shown in known.anomalies(known):
+            named = (shown.metric, shown.target)
+            ids = [
+                i
+                for i, f in self.facts.items()
+                if f.tool == "prom_query_range" and (f.args.metric, f.args.target) == named
+            ]
+            event = {"kind": "anomaly", "at": shown.at, "after": shown.after, "until": shown.until}
+            event |= {"open_start": shown.after is None, "metric": shown.metric, "subject": shown.target}
+            yield event | {"description": "reference", "evidence_ids": ids}
+        logs = [i for i, f in self.facts.items() if f.tool == "change_log"]
+        for c in known.changes[:TOLD]:
+            event = {"kind": "change", "at": c.at, "relation": "unclear", "subject": c.service}
+            yield event | {"description": f"{c.kind}：{c.summary}", "evidence_ids": logs}
 
     def cite(self, *names: str) -> list[str]:
         return [i for name, i in self.ids.items() if name in names or name.rpartition("_")[0] in names]
@@ -82,7 +115,8 @@ def _report(work: _Work, evidence: list[str], **parts: Any) -> RootCauseReport:
         "impact": {"summary": "reference"},
         "cost": {"calls": 0, "heavy_calls": 0, "tokens": 0, "elapsed_ms": 0},
     }
-    return RootCauseReport.model_validate(values | parts)
+    events = sorted([*parts.pop("timeline", []), *work.timeline()], key=lambda e: e["at"])
+    return RootCauseReport.model_validate(values | {"timeline": events} | parts)
 
 
 def _fault(
@@ -100,24 +134,18 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
     for found in work.both("statements", "mysql_top_digests", limit=20):
         page = next(row.digest_id for row in found.digests if row.statement.startswith(FOLLOWER_PAGE))
     work.ask("plan", "mysql_explain", digest_id=page)
-    # With the metrics hidden, "consumed" is the evidence that they are.
     rejected = _rejected(work, sample)
+    evidence = work.cite("published", "group", "indexes", "statements", "plan")
     return _fault(
         work,
         "mysql.missing_index",
         "user_follow.idx_followers",
-        work.cite("published", "group", "indexes", "statements", "plan"),
+        evidence,
         sample.case.top_confidence,
+        # With the metrics hidden, "consumed" is the evidence that they are.
+        finding_evidence_ids=[*evidence, *work.cite("consumed")],
         ruled_out=rejected,
         unknowns=[f"{source} is not available" for source in sample.case.hidden],
-        timeline=[
-            {
-                "at": incident.window.end,
-                "subject": GROUP,
-                "description": "reference",
-                "evidence_ids": work.cite("group", "consumed"),
-            }
-        ],
     )
 
 

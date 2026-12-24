@@ -109,13 +109,6 @@ CHECKS = {
             heavy=1,
             after="statements",
         ),
-        Check(
-            "changes",
-            "recent changes that operators logged",
-            1,
-            ("change_log",),
-            lambda case: case.ask("change_log", minutes=60),
-        ),
     )
 }
 

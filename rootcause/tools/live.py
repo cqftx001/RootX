@@ -2,6 +2,7 @@
 
 import json
 import math
+import threading
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -82,11 +83,13 @@ class LiveBackend:
 
     def run(self, tool: str, args: Any, timeout: float) -> Observation:
         if isinstance(args, m.TopDigestsArgs) and args.window and self._history:
-            return self._history.window(args)  # MySQL itself only has the totals of this moment
+            # MySQL itself only has the totals of this moment.
+            history = self._history
+            return _by_deadline(lambda: history.window(args), timeout)
         observed_at = datetime.now(UTC)
         call = _Call(self._settings, self._http, min(timeout, self._settings.timeout_seconds))
         try:
-            data = call.answer(tool, args)
+            data = _by_deadline(lambda: call.answer(tool, args), call.left())
             call.left()  # an answer after the deadline does not count
         except pymysql.MySQLError as error:
             raise _mysql_failure(error) from None
@@ -112,6 +115,29 @@ class LiveBackend:
             complete = len(data.changes) < _MAX_CHANGES
         available_at = max(observed_at, datetime.now(UTC))
         return Observation(data, observed_at=observed_at, available_at=available_at, complete=complete)
+
+
+def _by_deadline(ask: Callable[[], Any], seconds: float) -> Any:
+    """Gives up waiting in time. The clients apply their limits to each step by itself, to connecting, to the
+    login and to every read, so a source that is slow in all of them takes a multiple. The thread that is left
+    behind ends with them."""
+    answer: list[Any] = []
+    failure: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            answer.append(ask())
+        except BaseException as error:  # raised again below
+            failure.append(error)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if failure:
+        raise failure[0]
+    if not answer:
+        raise ToolFailure(ErrorCode.TIMEOUT, "the source took too long")
+    return answer[0]
 
 
 class _Call:
@@ -170,12 +196,13 @@ class _Call:
         )
         answers = []
         with connection, connection.cursor() as cursor:
+            self.left()
             if len(statements) > 1:
                 cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
             for sql, params in statements:
                 if len(statements) > 1:  # each may only use what the ones before it left
                     cursor.execute("SET SESSION max_execution_time = %s", (max(1, int(self.left() * 1000)),))
-                    self.left()
+                self.left()  # nobody waits any longer: then do not even ask
                 cursor.execute(sql, params or None)
                 answers.append(list(cursor.fetchall()))
         return answers

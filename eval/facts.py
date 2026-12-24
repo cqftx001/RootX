@@ -1,7 +1,7 @@
 """What the cited evidence shows, worked out from the tool results. The agent's skills, thresholds and
 summaries are not used: a mistake in them must not be able to confirm itself."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from statistics import fmean
@@ -26,6 +26,17 @@ class Fact:
     args: Any
     data: Any
     observed_at: datetime
+
+
+@dataclass(frozen=True)
+class Shown:
+    """An anomaly as the samples show it: first seen at ``at``, and begun after ``after``."""
+
+    metric: str
+    target: str
+    at: datetime
+    after: datetime | None
+    until: datetime | None  # None: to the end of the window
 
 
 class Facts:
@@ -84,6 +95,61 @@ class Facts:
         wanted = [end - step * i for i in range(LATE // step + 1)]
         there = window.end - end < step and all(at in samples and at >= window.start for at in wanted)
         return [samples[at] for at in wanted] if there else []
+
+    def anomalies(self, known: "Facts") -> list[Shown]:
+        """For each metric every time that it was abnormal for ten seconds or more, during the incident or
+        into it. What is normal is taken from ``known``, all that the run has seen."""
+        metrics = {(f.args.metric, f.args.target) for f in self._facts if f.tool == "prom_query_range"}
+        return [shown for metric, target in sorted(metrics) for shown in self._lasting(metric, target, known)]
+
+    def usual(self, metric: str, target: str) -> list[float]:
+        """What was normal. Nothing, if a fifth of the samples is missing: a few do not show it."""
+        found = self.before(metric, target)
+        whole = m.grid(self._incident.baseline, m.METRIC_GRID)
+        return found if len(found) >= 0.8 * len(whole) else []
+
+    @property
+    def changes(self) -> list[m.Change]:
+        """The newest first, as they were logged."""
+        logs = [f.data.changes for f in self._facts if f.tool == "change_log"]
+        return max(logs, key=len, default=[])
+
+    def _lasting(self, metric: str, target: str, known: "Facts") -> Iterator[Shown]:
+        usual, arrivals = known.usual(metric, target), known.usual("produce_rate", TOPIC)
+        limits = {
+            "service_up": lambda v: v == 0,
+            "group_members": lambda v: v == 0,
+            "produce_rate": lambda v: bool(usual) and v >= 1.3 * fmean(usual) > 0,
+            "consume_rate": lambda v: bool(usual) and v < 0.8 * fmean(usual),
+            "group_lag": (lambda v: v > 0)
+            if target == LIKE_GROUP
+            else (lambda v: bool(arrivals) and v >= 5 * fmean(arrivals) > 0),
+        }
+        wrong = limits[metric]
+        samples = {
+            sample.at: sample.value
+            for f in self._facts
+            if f.tool == "prom_query_range" and (f.args.metric, f.args.target) == (metric, target)
+            for sample in f.data.samples
+            if sample.at <= self._incident.window.end
+        }
+        window, step = self._incident.window, timedelta(seconds=m.METRIC_GRID)
+        # A scrape is up to five seconds old, and a rate is the average of thirty more.
+        blur = timedelta(seconds=35 if metric.endswith("_rate") else 5)
+        fine: datetime | None = None
+        run: list[datetime] = []
+        for at in [*sorted(samples), None]:
+            goes_on = at is not None and wrong(samples[at]) and (not run or at - run[-1] <= step)
+            if run and not goes_on:  # recovered, unknown for a while, or the last sample
+                if run[-1] - run[0] >= LATE and run[-1] >= window.start:
+                    until = run[-1] if window.end - run[-1] >= step else None
+                    yield Shown(metric, target, run[0], fine and fine - blur, until)
+                run = []
+            if at is not None:
+                if wrong(samples[at]):
+                    run.append(at)
+                else:
+                    fine = at
 
     @property
     def looked_lately(self) -> bool:

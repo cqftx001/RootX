@@ -114,11 +114,50 @@ class RuledOut(ContractModel):
     evidence_ids: list[Text] = Field(min_length=1)
 
 
+BusinessState = Literal[
+    "published",
+    "followed",
+    "undelivered",
+    "pull_entry_missing",
+    "like_unconfirmed",  # written down to be sent again, because Kafka did not confirm it
+    "like_unstored",
+]
+
+
 class TimelineEvent(ContractModel):
+    """``at`` is exact, unless a metric showed it. Then it is the first sample that did, and the event itself
+    lies between ``after`` and ``at``, or with ``open_start`` nobody knows how long before."""
+
+    kind: Literal["business", "anomaly", "change"]
     at: UtcDatetime
+    after: UtcDatetime | None = None
+    until: UtcDatetime | None = None  # the last sample of an anomaly that was not there to the end
+    open_start: bool = False
+    metric: Text | None = None  # that shows the anomaly
+    state: BusinessState | None = None  # what a business event is about, for a machine
     subject: Text
-    description: Text
+    description: Text  # of a change: "<kind>：<summary>", as it was logged
+    # Only of a change, to the first anomaly. "after" is no cause of that one, "before" is no proof. None if
+    # nothing was wrong.
+    relation: Literal["before", "after", "unclear"] | None = None
     evidence_ids: list[Text] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.after and (self.after >= self.at or self.open_start):
+            raise ValueError("after has to lie before at, and excludes an open start")
+        if self.until and self.until < self.at:
+            raise ValueError("an anomaly cannot end before it was seen")
+        anomaly = self.kind == "anomaly"
+        if anomaly != bool(self.after or self.open_start) or anomaly != bool(self.metric):
+            raise ValueError("an anomaly has a metric and begins after a known time or at an unknown one")
+        if self.until and not anomaly:
+            raise ValueError("only an anomaly lasts")
+        if (self.kind == "business") != bool(self.state):
+            raise ValueError("a business event, and nothing else, has a state")
+        if self.relation and self.kind != "change":
+            raise ValueError("only a change has a relation to the first anomaly")
+        return self
 
 
 class Impact(ContractModel):
@@ -164,6 +203,7 @@ class RootCauseReport(ContractModel):
     root_causes: list[RootCauseClaim] = []
     ruled_out: list[RuledOut] = []
     timeline: list[TimelineEvent] = []
+    omitted_changes: int = Field(default=0, ge=0)  # known, and not in the timeline
     impact: Impact
     remediation: list[RemediationSuggestion] = []
     unknowns: list[Text] = []
@@ -184,6 +224,8 @@ class RootCauseReport(ContractModel):
             raise ValueError("root causes are required for a fault and forbidden otherwise")
         if self.verdict != "unknown" and not self.finding_evidence_ids:
             raise ValueError(f"a {self.verdict} verdict needs evidence for its finding")
+        if [event.at for event in self.timeline] != sorted(event.at for event in self.timeline):
+            raise ValueError("the timeline is not in order")
         if self.verdict == "observing" and self.recheck_at is None:
             raise ValueError("an observing verdict needs recheck_at")
         if self.verdict == "unknown" and not (self.unknown_reason and self.unknowns):

@@ -2,12 +2,31 @@
 
 from collections.abc import Iterable, Mapping
 
-from rootcause.contracts.diagnosis import RootCauseReport
+from rootcause.contracts.diagnosis import RootCauseReport, TimelineEvent
 from rootcause.contracts.evidence import Evidence
 from rootcause.diagnosis.report import REFUTED
 
 VERDICTS = {"fault": "故障", "normal": "正常", "observing": "仍在观察", "unknown": "判定不了"}
 CONFIDENCE = {"high": "高", "medium": "中", "low": "低"}
+
+
+RELATION = {
+    "before": "在异常开始之前，是否有关需要人工判断",
+    "after": "晚于最早看到的异常",
+    "unclear": "和异常开始的先后分不清",
+}
+
+
+def _told(event: TimelineEvent) -> str:
+    when = f"{event.at:%H:%M:%S}"
+    if event.after:
+        when = f"{event.after:%H:%M:%S} 到 {when} 之间"
+    elif event.open_start:
+        when = f"最晚 {when}"
+    what = f"变更 {event.subject}，{event.description}" if event.kind == "change" else event.description
+    if event.kind == "anomaly":
+        what += f"（{event.subject}）" + (f"，至少持续到 {event.until:%H:%M:%S}" if event.until else "")
+    return f"{when} {what}" + (f"（{RELATION[event.relation]}）" if event.relation else "")
 
 
 def as_text(report: RootCauseReport, evidence: Mapping[str, Evidence]) -> str:
@@ -31,6 +50,8 @@ def as_text(report: RootCauseReport, evidence: Mapping[str, Evidence]) -> str:
     told = {i for claim in report.root_causes for i in claim.evidence_ids}
     if rest := [i for i in report.finding_evidence_ids if i not in told]:
         lines += ["", "其他依据：" if told else "依据：", *cited(rest)]
+    if report.timeline:
+        lines += ["", "经过：", *(f"  - {_told(event)}" for event in report.timeline)]
     if report.ruled_out:
         lines += ["", "已排除："]
         shown = {*told, *report.finding_evidence_ids}

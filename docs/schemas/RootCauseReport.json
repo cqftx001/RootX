@@ -389,11 +389,85 @@
     },
     "TimelineEvent": {
       "additionalProperties": false,
+      "description": "``at`` is exact, unless a metric showed it. Then it is the first sample that did, and the event itself\nlies between ``after`` and ``at``, or with ``open_start`` nobody knows how long before.",
       "properties": {
+        "kind": {
+          "enum": [
+            "business",
+            "anomaly",
+            "change"
+          ],
+          "title": "Kind",
+          "type": "string"
+        },
         "at": {
           "format": "date-time",
           "title": "At",
           "type": "string"
+        },
+        "after": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "After"
+        },
+        "until": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Until"
+        },
+        "open_start": {
+          "default": false,
+          "title": "Open Start",
+          "type": "boolean"
+        },
+        "metric": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metric"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "enum": [
+                "published",
+                "followed",
+                "undelivered",
+                "pull_entry_missing",
+                "like_unconfirmed",
+                "like_unstored"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "State"
         },
         "subject": {
           "minLength": 1,
@@ -404,6 +478,23 @@
           "minLength": 1,
           "title": "Description",
           "type": "string"
+        },
+        "relation": {
+          "anyOf": [
+            {
+              "enum": [
+                "before",
+                "after",
+                "unclear"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Relation"
         },
         "evidence_ids": {
           "items": {
@@ -416,6 +507,7 @@
         }
       },
       "required": [
+        "kind",
         "at",
         "subject",
         "description",
@@ -524,6 +616,12 @@
       },
       "title": "Timeline",
       "type": "array"
+    },
+    "omitted_changes": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Omitted Changes",
+      "type": "integer"
     },
     "impact": {
       "$ref": "#/$defs/Impact"
