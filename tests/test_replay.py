@@ -428,7 +428,7 @@ def test_a_recording_answers_like_the_live_system(monkeypatch: pytest.MonkeyPatc
     assert written.manifest.sampling["prom_query_range"].failed == 3
     args = {"metric": "service_up", "target": "streamhub-api", "window": {"start": end, "end": as_of}}
     assert ask(replay, "prom_query_range", args).data.samples[0].value == end.timestamp()
-    differing = [c for c in rec.compare(written, live) if c["differs_in"] and c["tool"] != "prom_query_range"]
+    differing = [c for c in rec.compare(written, live) if c["differs_in"] and c["tool"] not in rec.STRETCHES]
     assert differing == []
 
 

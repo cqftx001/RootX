@@ -21,7 +21,7 @@ from redis.exceptions import TimeoutError as RedisTimeout
 from redis.retry import Retry
 
 from rootcause.config import ReadOnlySettings
-from rootcause.contracts.base import ErrorCode, TimeWindow
+from rootcause.contracts.base import ErrorCode
 from rootcause.resources import INVENTORY, redis_keys
 from rootcause.tools import logs
 from rootcause.tools import models as m
@@ -524,23 +524,22 @@ class _Call:
             raise ToolFailure(ErrorCode.QUERY_REJECTED, "the window ends in the future")
         # A registered name, so it cannot close the quotes.
         stream = f'service="{args.service}"'
-        found = self._lines(f'{{{stream}, level=~"WARN|ERROR"}}', args.window, args.limit)
-        if not found:
-            # Every service writes when it starts. Without any line of it nothing was collected, and that must
-            # not pass for a service without warnings.
-            start = min(args.window.start, args.window.end - _LOG_AGE)
-            if not self._lines(f"{{{stream}}}", TimeWindow(start=start, end=args.window.end), 1):
-                message = "loki has no line of this service up to the end of this window"
-                raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, message, no_data=True)
+        start, end = args.window.start, args.window.end
+        found = self._lines(f'{{{stream}, level=~"WARN|ERROR"}}', start, end, args.limit)
+        # Every service writes when it starts. Without any line of it nothing was collected, and that must not
+        # pass for a service without warnings.
+        if not found and not self._lines(f"{{{stream}}}", end - _LOG_AGE, end, 1):
+            message = "loki has no line of this service up to the end of this window"
+            raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, message, no_data=True)
         return m.LogLines(service=args.service, lines=logs.read(found))
 
-    def _lines(self, query: str, window: TimeWindow, limit: int) -> list[dict[str, Any]]:
+    def _lines(self, query: str, start: datetime, end: datetime, limit: int) -> list[dict[str, Any]]:
         if not self._settings.loki_url:
             raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "no log store is configured")
         params = {
             "query": query,
-            "start": _nanos(window.start),
-            "end": _nanos(window.end),
+            "start": _nanos(start),
+            "end": _nanos(end),
             "limit": limit,
             "direction": "backward",
         }
