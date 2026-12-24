@@ -200,8 +200,9 @@ def parser() -> argparse.ArgumentParser:
         " fixed: all checks in one order",
     )
     how.add_argument("--calls", type=int, choices=range(1, 41), default=20, metavar="N", help="at most (20)")
-    how.add_argument("--json", action="store_true", help="the report with all of its evidence")
-    how.add_argument(
+    output = how.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="the report with all of its evidence")
+    output.add_argument(
         "--mcp",
         action="store_true",
         help="no report: offer the tools for this one incident to an MCP client, on stdin and stdout",

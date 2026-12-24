@@ -4,7 +4,7 @@ has checked what a model writes."""
 from collections.abc import Iterable
 from typing import Any, Literal
 
-from rootcause.contracts.base import Budget
+from rootcause.contracts.base import Budget, ErrorCode
 from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
 from rootcause.diagnosis import facts, logs, queries, spread, timeline
 from rootcause.diagnosis.casebook import Casebook
@@ -178,7 +178,17 @@ def _attribute(case: Casebook, impact: dict[str, Any], claim: dict[str, Any]) ->
 
 
 def stuck(case: Casebook, note: str, candidates: Iterable[str] = ()) -> EscalationReason:
-    """The rules do not know. Says whether that is for lack of data."""
+    """The rules do not know. Says whether that is because they could not ask, or for lack of data."""
+    if any(reading.error is ErrorCode.BUDGET_EXCEEDED for reading in case.readings):
+        left = case.tools.budget.left()
+        gone = "时间" if not left.wall_ms else "次数" if not left.calls else "重型查询的次数"
+        return EscalationReason(
+            kind="budget_insufficient",
+            candidates=list(candidates),
+            evidence_ids=lost(case),
+            budget_left=left,
+            note=f"{gone}已经用完，有的查询没有做，所以不知道原因",
+        )
     if gaps := case.gaps():
         sources = sorted({TOOLS[reading.tool].source for reading in gaps})
         return EscalationReason(

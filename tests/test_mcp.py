@@ -3,15 +3,19 @@
 import asyncio
 import json
 import os
+import subprocess
 import sys
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import mcp_types as types
 import pytest
 from mcp import Client, MCPError
+from mcp.client._memory import InMemoryTransport
 from mcp.client.stdio import StdioServerParameters
 from scenes import TWO, Make, at
 
@@ -33,12 +37,16 @@ INCIDENT_WINDOW = {"start": at(30).isoformat(), "end": at(60).isoformat()}
 class Watched(ReplayBackend):
     """Counts what really reaches the data, and how much of it at the same time."""
 
-    def __init__(self, sample: Sample, pause: float = 0) -> None:
+    def __init__(self, sample: Sample, pause: float = 0, late: timedelta = timedelta(0)) -> None:
         super().__init__(sample.snapshot)
+        self._late = late
         self.asked: list[str] = []
         self.together = self.most = 0
         self._pause = pause
         self._count = threading.Lock()
+
+    def now(self) -> datetime:
+        return super().now() + self._late
 
     def run(self, tool: str, args: Any, timeout: float) -> Observation:
         with self._count:
@@ -72,7 +80,9 @@ def talk[T](
     diagnose: mcp_server.Diagnose = STRATEGIES["search"],
 ) -> T:
     async def connected() -> T:
-        async with Client(mcp_server.build(sample.snapshot.incident, tools, diagnose)) as client:
+        # Over messages like a process, and not by direct calls: only so does a client's cancellation arrive.
+        server = InMemoryTransport(mcp_server.build(sample.snapshot.incident, tools, diagnose))
+        async with Client(server) as client:
             return await conversation(client)
 
     return asyncio.run(connected())
@@ -199,6 +209,83 @@ def test_the_diagnosis_and_the_single_tools_share_one_budget(make: Make) -> None
     assert last.structured_content["result"]["error"]["code"] == "E_BUDGET_EXCEEDED"
 
 
+@pytest.mark.parametrize("before", [17, 19, 20])
+@pytest.mark.parametrize("symptom", ["feed_missing", "like_gap"])
+def test_a_diagnosis_without_budget_does_not_blame_the_rules(
+    make: Make, make_like: Make, symptom: str, before: int
+) -> None:
+    sample = make("worker_down") if symptom == "feed_missing" else make_like("worker_down")
+    tools = box(sample, Watched(sample))
+
+    async def ask(client: Client) -> Any:
+        for _ in range(before):
+            await client.call_tool("get_video_state", {"video_id": "3"})
+        return (await client.call_tool("diagnose_incident")).structured_content["report"]
+
+    report = talk(sample, tools, ask)
+    assert report["verdict"] == "unknown" and not report["root_causes"]
+    assert "用完" in report["unknown_reason"] or "预算不够" in report["unknown_reason"]
+
+
+def test_a_diagnosis_out_of_time_says_so(make: Make) -> None:
+    sample = make("worker_down")
+    backend = Watched(sample)
+    tools = box(sample, backend, ALL.model_copy(update={"wall_ms": 0}))
+
+    async def ask(client: Client) -> Any:
+        return (await client.call_tool("diagnose_incident")).structured_content["report"]
+
+    report = talk(sample, tools, ask)
+    assert backend.asked == [] and report["verdict"] == "unknown"
+    assert report["unknown_reason"].startswith("时间已经用完")
+    assert [reason["kind"] for reason in report["escalation_reasons"]] == ["budget_insufficient"]
+
+
+def test_a_second_diagnosis_shows_only_its_own_evidence(make: Make) -> None:
+    sample = make("worker_down")
+    tools = box(sample, Watched(sample), ALL.model_copy(update={"calls": 40}))
+
+    async def ask(client: Client) -> Any:
+        extra = await client.call_tool("check_pull_follow", {"viewer_id": "1", "author_id": "2"})
+        assert not extra.is_error
+        return [(await client.call_tool("diagnose_incident")).structured_content for _ in range(2)]
+
+    first, second = talk(sample, tools, ask)
+    assert first["report"]["root_causes"] == second["report"]["root_causes"] != []
+    ids = [{e["evidence_id"] for e in told["evidence"]} for told in (first, second)]
+    assert ids[0] == ids[1] and len(ids[0]) < len(tools.evidence)
+
+
+def test_no_diagnosis_long_after_the_incident(make: Make) -> None:
+    """The system may have been repaired since, and the report would mix both."""
+    sample = make("worker_down")
+    window = sample.snapshot.incident.window
+    behind = sample.snapshot.manifest.as_of - window.end
+
+    async def ask(client: Client) -> Any:
+        diagnosis = await client.call_tool("diagnose_incident")
+        return diagnosis, await client.call_tool("get_video_state", {"video_id": "3"})
+
+    for late, refused in ((mcp_server.FRESH, False), (mcp_server.FRESH + timedelta(seconds=1), True)):
+        backend = Watched(sample, late=late - behind)
+        diagnosis, single = talk(sample, box(sample, backend), ask)
+        assert diagnosis.is_error is refused and not single.is_error
+        assert (len(backend.asked) == 1) is refused
+
+
+def test_a_cancelled_question_does_not_let_the_next_one_pass(make: Make) -> None:
+    sample = make("worker_down")
+    backend = Watched(sample, pause=0.2)
+
+    async def ask(client: Client) -> Any:
+        with pytest.raises(MCPError):
+            await client.call_tool("get_video_state", {"video_id": "3"}, read_timeout_seconds=0.05)
+        return await client.call_tool("get_video_state", {"video_id": "3"})
+
+    answer = talk(sample, box(sample, backend), ask)
+    assert not answer.is_error and backend.most == 1 and len(backend.asked) == 2
+
+
 def test_many_questions_at_once_are_answered_one_by_one(make: Make) -> None:
     sample = make("worker_down")
     backend = Watched(sample, pause=0.005)
@@ -213,20 +300,26 @@ def test_many_questions_at_once_are_answered_one_by_one(make: Make) -> None:
     assert sum(answer.is_error for answer in answers) == 10
 
 
-def test_a_failure_inside_is_not_told_to_the_client(make: Make) -> None:
+@pytest.mark.parametrize("kind", ["any", "validation"])  # the SDK would call the second a bad request
+def test_a_failure_inside_is_logged_and_not_told(
+    make: Make, caplog: pytest.LogCaptureFixture, kind: str
+) -> None:
     sample = make("worker_down")
 
     def broken(*_: Any) -> Any:
+        if kind == "validation":
+            Budget.model_validate({"calls": "hunter2"})
         raise RuntimeError("hunter2 at 10.0.0.5")
 
     async def ask(client: Client) -> Any:
         with pytest.raises(MCPError) as caught:
             await client.call_tool("diagnose_incident")
         after = await client.call_tool("get_incident")  # and the server goes on
-        return str(caught.value), after
+        return caught.value, after
 
     told, after = talk(sample, box(sample, Watched(sample)), ask, broken)
-    assert "hunter2" not in told and not after.is_error
+    assert told.code == types.INTERNAL_ERROR and "hunter2" not in str(told) and not after.is_error
+    assert "diagnose_incident failed" in caplog.text and "hunter2" in caplog.text
 
 
 # ---- as a process ----
@@ -252,5 +345,36 @@ def test_a_recording_can_be_served_to_a_client(make: Make, tmp_path: Path) -> No
     about, denied, told = asyncio.run(ask())
     assert about["incident"]["incident_id"] == sample.snapshot.incident.incident_id
     assert about["budget_left"]["calls"] == 15 and denied.is_error
+    assert about["budget_left"]["wall_ms"] > 25 * 60_000  # a client thinks between its questions
     [cause] = told.structured_content["report"]["root_causes"]
     assert (cause["type"], cause["target"]) in sample.truth.causes
+
+
+def test_nothing_but_the_protocol_goes_to_stdout(make: Make, tmp_path: Path) -> None:
+    make("worker_down")
+    server = command("replay", str(next(tmp_path.rglob("manifest.json")).parent))
+    about = {"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}
+    messages: list[dict[str, Any]] = [
+        {"id": 1, "method": "initialize", "params": about},
+        {"method": "notifications/initialized"},
+        {"id": 2, "method": "tools/call", "params": {"name": "DROP TABLE video", "arguments": {}}},
+        {"id": 3, "method": "tools/call", "params": {"name": "diagnose_incident", "arguments": {}}},
+    ]
+    with subprocess.Popen(
+        [server.command, *server.args],
+        cwd=server.cwd,
+        env=server.env,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    ) as process:
+        for message in messages:
+            process.stdin.write(json.dumps({"jsonrpc": "2.0", **message}) + "\n")
+            process.stdin.flush()
+            if "id" in message:
+                answer = json.loads(process.stdout.readline())
+                assert answer["jsonrpc"] == "2.0" and answer["id"] == message["id"]
+        rest, logged = process.communicate(timeout=20)
+    assert rest == "" and process.returncode == 0
+    assert "code=E_QUERY_REJECTED" in logged and "DROP" not in logged  # the audit log, without the input

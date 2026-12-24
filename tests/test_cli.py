@@ -346,3 +346,18 @@ def test_the_text_says_why_the_rules_were_not_enough(
     assert "规则没有定论，继续搜索的原因：规则确认了 kafka.consumer_down" in text
     assert cli.main(["replay", path, "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["report"]["route"] == "search"
+
+
+def test_a_report_takes_two_minutes_at_most(
+    folder: Callable[..., str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    limits = []
+
+    class Meter(cli.BudgetMeter):
+        def __init__(self, limit: Any) -> None:
+            limits.append(limit.wall_ms)
+            super().__init__(limit)
+
+    monkeypatch.setattr(cli, "BudgetMeter", Meter)
+    assert cli.main(["replay", folder("worker_down")]) == 0
+    assert limits == [120_000]
