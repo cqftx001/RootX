@@ -36,7 +36,7 @@ EXPECTED: dict[str, str | None] = {
     "S14": "budget_insufficient",
 }
 
-UNSOLVED = {"N02e-1"}  # known, see docs/execution/T1.1.md
+UNSOLVED = {"N02e-1": "unknown"}  # known, with the answer it gets instead, see docs/execution/T1.1.md
 KINDS = {case.name: case.kind for case in CASES}
 
 
@@ -47,6 +47,7 @@ class Taken:
     calls: int
     heavy_calls: int
     tokens: int
+    verdict: str
     passed: bool
     asked: int  # tool calls that ran, as the runner saw them
     allowed: int
@@ -71,6 +72,7 @@ def take(sample: Sample) -> Taken:
         calls=verdict.calls,
         heavy_calls=verdict.heavy_calls,
         tokens=done.report.cost.tokens,
+        verdict=verdict.verdict,
         passed=verdict.passed,
         asked=len(done.calls),
         allowed=sample.case.budget.calls,
@@ -81,7 +83,7 @@ def table(taken: Mapping[str, Taken]) -> str:
     lines = ["sample  route  reason  calls (heavy)  solved"]
     for name, way in taken.items():
         parts = [name, way.route, ",".join(way.reasons) or "-", f"{way.calls} ({way.heavy_calls})"]
-        parts.append("yes" if way.passed else "no, as known" if name in UNSOLVED else "NO")
+        parts.append("yes" if way.passed else "no, as known" if way.verdict == UNSOLVED.get(name) else "NO")
         if wrong := way.wrong(EXPECTED[KINDS[name]]):
             parts.append(f"WRONG WAY: {wrong}")
         lines.append("  ".join(parts))
@@ -103,5 +105,5 @@ def main() -> int:
     for name in missing:
         print(f"{name}: no sample")
     wrong = [name for name, way in taken.items() if way.wrong(EXPECTED[KINDS[name]])]
-    unsolved = [name for name, way in taken.items() if not way.passed and name not in UNSOLVED]
+    unsolved = [name for name, way in taken.items() if not way.passed and way.verdict != UNSOLVED.get(name)]
     return bool(missing or wrong or unsolved)

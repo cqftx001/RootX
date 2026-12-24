@@ -76,8 +76,8 @@ def test_what_no_rule_covers_is_handed_on(make: Make) -> None:
 
 
 def way_of(route: str, *reasons: str, **changes: int) -> routes.Taken:
-    usual = {"calls": 17, "heavy_calls": 1, "tokens": 0, "passed": True, "asked": 17, "allowed": 20}
-    return routes.Taken(route, reasons, **(usual | changes))
+    usual = {"calls": 17, "heavy_calls": 1, "tokens": 0, "asked": 17, "allowed": 20}
+    return routes.Taken(route, reasons, verdict="fault", passed=True, **(usual | changes))
 
 
 def test_the_budget_is_checked_before_the_list_of_the_rules(make: Make) -> None:
@@ -95,7 +95,9 @@ def test_likes_check_the_budget_first_too(tmp_path: Path) -> None:
     few = Budget(calls=6, heavy_calls=0, tokens=0, wall_ms=9000)
     done = run(STRATEGIES["search"], record_like(tmp_path, "like_dispatch_pending", budget=few))
     assert done.report.verdict == "unknown" and "剩余预算不够" in (done.report.unknown_reason or "")
-    assert not {"kafka_group_describe", "prom_query_range"} & {call.tool for call in done.calls}
+    assert not {"get_compensation_status", "kafka_group_describe", "prom_query_range"} & {
+        call.tool for call in done.calls
+    }
 
 
 def named(sample: Sample, name: str) -> Sample:
@@ -107,6 +109,7 @@ def test_the_command_fails_for_every_kind_of_trouble(
 ) -> None:
     good, refuted = make("missing_index"), make("missing_index", with_peak(), **PEAK)
     gave_up = record_like(tmp_path, "like_dispatch_pending", hidden=("mysql",))
+    good_but_wrong = replace(good, truth=make("pull_author").truth)
 
     def result(**samples: Any) -> bool:
         found = {name.replace("_", "-"): sample for name, sample in samples.items()}
@@ -119,6 +122,13 @@ def test_the_command_fails_for_every_kind_of_trouble(
     assert result(F01_1=good, F01_2=refuted)  # one wrong way among right ones
     assert result(F01_1=good, F15_1=gave_up)  # the rules gave up, and the route says "rules"
     assert not result(F01_1=good, N02e_1=gave_up)  # known
+    assert result(F01_1=good, N02e_1=good_but_wrong)  # known to give up, not to blame somebody
+
+
+def test_what_was_asked_and_allowed_is_taken_from_the_run(make: Make) -> None:
+    sample = make("missing_index")
+    way = routes.take(sample)
+    assert way.asked == way.calls > 0 and way.allowed == sample.case.budget.calls
 
 
 def test_tokens_in_the_report_count_as_a_model(make: Make, monkeypatch: pytest.MonkeyPatch) -> None:
