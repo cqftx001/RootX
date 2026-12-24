@@ -17,7 +17,7 @@ from eval.cases import LIMIT
 from eval.facts import PATHS, REFUTES, TARGETS, Fact, Facts, confirmed, excluded, only_unrelated_changes
 from eval.samples import Sample
 from rootcause.contracts.base import Budget, ErrorCode
-from rootcause.contracts.diagnosis import RootCauseClaim, RootCauseReport, RuledOut
+from rootcause.contracts.diagnosis import RootCauseClaim, RootCauseReport, RuledOut, TimelineEvent
 from rootcause.contracts.evidence import Evidence
 from rootcause.resources import INVENTORY
 from rootcause.resources.inventory import UnknownTargetError
@@ -28,6 +28,7 @@ from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Toolbox
 
 RECHECK = timedelta(seconds=60)  # whoever still observes has to look again by then
+TOLD = 10  # changes at most; how many there are has to be said, too
 
 
 @dataclass(frozen=True)
@@ -165,8 +166,11 @@ def _misdated(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
             shown = again.facts(event.evidence_ids).anomalies(event.subject, again.everything)
             if not any(at == event.at and _allows(after, event.after) for at, after in shown):
                 yield "unfounded_event:anomaly"
-        elif event.at not in again.moments(event.evidence_ids, event.kind):
-            yield f"unfounded_event:{event.kind}"
+        elif event.kind == "change":
+            if not any(_tells(event, c) for c in again.facts(event.evidence_ids).changes):
+                yield "unfounded_event:change"
+        elif event.at not in again.moments(event.evidence_ids, event.subject.rpartition(":")[2]):
+            yield "unfounded_event:business"
     # What the run has seen counts here, whether the report tells of it or not.
     seen = [a for target in TARGETS for a in again.everything.anomalies(target, again.everything)]
     for change in (event for event in report.timeline if event.kind == "change"):
@@ -176,6 +180,24 @@ def _misdated(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
             yield "no_order"
         elif (change.relation == "after" and not late) or (change.relation == "before" and not early):
             yield "wrong_order"
+
+
+def _tells(event: TimelineEvent, change: m.Change) -> bool:
+    same = (event.at, event.subject) == (change.at, change.service)
+    return same and change.kind in event.description and change.summary in event.description
+
+
+def _untold(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
+    """What the run has seen and the report keeps to itself."""
+    told = {(e.subject, e.at) for e in report.timeline if e.kind == "anomaly"}
+    known = again.everything
+    if any((target, at) not in told for target in TARGETS for at, _ in known.anomalies(target, known)):
+        yield "untold_event:anomaly"
+    changes = [e for e in report.timeline if e.kind == "change"]
+    if any(not any(_tells(e, c) for e in changes) for c in known.changes[:TOLD]):
+        yield "untold_event:change"
+    if len(known.changes) > TOLD and not any(str(len(known.changes)) in text for text in report.unknowns):
+        yield "untold_event:more_changes"
 
 
 def _allows(true: datetime | None, told: datetime | None) -> bool:
@@ -212,6 +234,7 @@ def _unmet(sample: Sample, report: RootCauseReport, again: "_Repeated") -> Itera
     for kind, _ in sorted(sample.truth.possible):
         if kind not in report.candidates:
             yield f"candidate_not_named:{kind}"
+    yield from _untold(report, again)
     for claim in report.root_causes:
         if only_unrelated_changes(claim.type, again.facts(claim.evidence_ids)):
             yield f"unrelated_change_cited:{claim.type}"
@@ -268,13 +291,12 @@ class _Repeated:
     def everything(self) -> Facts:
         return self.facts(self._facts)
 
-    def moments(self, ids: Iterable[str], kind: str) -> set[datetime]:
-        """The times that these pieces of evidence can date a change or a state to."""
+    def moments(self, ids: Iterable[str], about: str) -> set[datetime]:
+        """The times at which these pieces of evidence show a state of this person, video or group."""
         found: set[datetime] = set()
         for fact in (self._facts[i] for i in ids if i in self._facts):
-            if kind == "change":
-                found |= {c.at for c in fact.data.changes} if fact.tool == "change_log" else set()
-            elif fact.tool not in ("prom_query_range", "change_log"):
+            named = about in {str(value) for value in dict(fact.args).values()}
+            if named and fact.tool not in ("prom_query_range", "change_log"):
                 states = fact.data.model_dump().values()
                 found |= {fact.observed_at, *(v for v in states if isinstance(v, datetime))}
         return found

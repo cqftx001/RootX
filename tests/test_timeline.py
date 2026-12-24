@@ -5,9 +5,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import ValidationError
 
 from eval import reference
-from eval.facts import GROUP, LIKE_GROUP, TOPIC, WORKER
+from eval.facts import GROUP, LIKE_GROUP, TOPIC, WORKER, Fact, Facts
 from eval.oracle import judge
 from eval.runner import run
 from eval.samples import Sample
@@ -189,7 +190,7 @@ def test_a_later_change_is_never_a_cause(make: Make) -> None:
     assert not cited & {i for e in changes for i in e.evidence_ids}
     assert judge(sample, result).passed
     text = as_text(result.report, {e.evidence_id: e for e in result.evidence})
-    assert "10:00:50 变更 streamhub-web，deploy：static files（在异常开始之后，不是它的原因）" in text
+    assert "10:00:50 变更 streamhub-web，deploy：static files（晚于最早看到的异常）" in text
 
 
 def test_changes_alone_confirm_nothing(make: Make) -> None:
@@ -274,6 +275,35 @@ def test_a_misdated_event_is_caught(make: Make) -> None:
     assert retold(sample, good, "change", relation="before") == ("wrong_order",)
     assert retold(sample, good, "change", relation="unclear") == ()
     assert retold(sample, good, "change", relation=None) == ("no_order",)
+    assert retold(sample, good, "change", subject="mysql") == ("unfounded_event:change",)
+    assert retold(sample, good, "change", description="schema：index dropped") == ("unfounded_event:change",)
+    assert retold(sample, good, "business", subject="video:4") == ("unfounded_event:business",)
+
+
+def test_nothing_that_was_seen_is_kept_back(make: Make) -> None:
+    kept = [r for r in scene("worker_down") if r.tool != "change_log"]
+    sample = make("worker_down", [*kept, changed(*range(-589, -601, -1))])
+    good = run(STRATEGIES["search"], sample)
+    assert judge(sample, good).passed
+    assert sum(e.kind == "change" for e in good.report.timeline) == timeline.MAX_CHANGES
+    assert any("12 条变更" in text for text in good.report.unknowns)
+    silent = judge(sample, reference._with(good, timeline=[]))
+    assert {"untold_event:anomaly", "untold_event:change"} <= set(silent.unmet) and not silent.passed
+    quiet = [text for text in good.report.unknowns if "12 条变更" not in text]
+    assert judge(sample, reference._with(good, unknowns=quiet)).unmet == ("untold_event:more_changes",)
+
+
+def test_a_few_samples_do_not_show_what_was_normal(make: Make) -> None:
+    """Neither to the agent nor to the oracle, or they would disagree about the first anomaly."""
+    sample = make("missing_index")
+    case = casebook(sample)
+    window = sample.snapshot.incident.baseline
+    case.ask("prom_query_range", metric="consume_rate", target=GROUP, window=window, step_seconds=5)
+    [seen] = case.readings
+    for count, known in ((len(seen.data.samples), True), (1, False)):
+        few = seen.data.model_copy(update={"samples": seen.data.samples[:count]})
+        facts = Facts([Fact(seen.tool, seen.args, few, at(60))], sample.snapshot.incident, at(60), {})
+        assert bool(facts.usual("consume_rate", GROUP)) is known
 
 
 def test_an_interval_may_not_be_told_too_exactly(make: Make) -> None:
@@ -293,6 +323,8 @@ def test_an_interval_may_not_be_told_too_exactly(make: Make) -> None:
         return judge(sample, reference._with(good, timeline=order)).violations
 
     assert told() == told(after=at(10)) == told(after=None, open_start=True) == ()
+    with pytest.raises(ValidationError):  # the time of a sample is not the exact start
+        told(after=None)
     wrong = ("unfounded_event:anomaly",)
     assert told(at=at(45), after=at(44)) == told(after=at(33)) == told(subject=GROUP) == wrong
 

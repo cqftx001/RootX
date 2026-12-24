@@ -69,7 +69,7 @@ def onsets(case: Casebook) -> list[Onset]:
     less = consumed and (lambda v: v < f.LIMITS.slowed * consumed)
     signals.append(("consume_rate", group, "消费速率低于平时", less or None))
     if on_likes:
-        signals.append(("group_lag", group, "队列里一直有点赞没有落库", lambda v: v > 0))
+        signals.append(("group_lag", group, "消费组一直有点赞消息没处理完", lambda v: v > 0))
     else:
         long = arrivals and (lambda v: v >= f.BACKLOG_SECONDS * arrivals)
         text = f"队列积压超过平时 {f.BACKLOG_SECONDS} 秒的发布量"
@@ -102,8 +102,9 @@ def _onset(case: Casebook, metric: str, target: str, text: str, abnormal: Abnorm
 
 
 def relation(at: datetime, found: list[Onset]) -> Literal["before", "after", "unclear"]:
-    """Of a change to the first anomaly. What came after it did not cause it. What came before it may have
-    nothing to do with it either. The signals show one trouble or several, so all of them have to agree."""
+    """Of a change to the first anomaly. What came after it did not cause it, but may have caused a later one.
+    What came before it may have nothing to do with it. The signals show one trouble or several, so all of
+    them have to agree."""
     if found and at > min(onset.at for onset in found):
         return "after"
     early = bool(found) and all(onset.after and at <= onset.after for onset in found)
@@ -171,6 +172,15 @@ def _changes(case: Casebook, anomalies: list[Onset] | None) -> Iterator[Timeline
             relation=None if anomalies is None else relation(change.at, anomalies),
             evidence_ids=list(log.evidence_ids),
         )
+
+
+def omitted(case: Casebook) -> list[str]:
+    log = case.look("change_log", minutes=60)
+    count = len(log.data.changes) if log else 0
+    if count <= MAX_CHANGES:
+        return []
+    least = "" if case.tools.evidence[log.evidence_ids[0]].complete else "至少 "
+    return [f"最近 1 小时有{least or ' '}{count} 条变更，时间线只列出最新的 {MAX_CHANGES} 条"]
 
 
 def unexplained(case: Casebook, confirmed: list[str]) -> list[str]:

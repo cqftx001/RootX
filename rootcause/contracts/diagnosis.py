@@ -124,8 +124,8 @@ class TimelineEvent(ContractModel):
     open_start: bool = False
     subject: Text
     description: Text
-    # Only of a change, to the first anomaly. "after" cannot be the cause, "before" is no proof of one. None
-    # if nothing was wrong.
+    # Only of a change, to the first anomaly. "after" is no cause of that one, "before" is no proof. None if
+    # nothing was wrong.
     relation: Literal["before", "after", "unclear"] | None = None
     evidence_ids: list[Text] = Field(min_length=1)
 
@@ -133,8 +133,10 @@ class TimelineEvent(ContractModel):
     def _check(self) -> Self:
         if self.after and (self.after >= self.at or self.open_start):
             raise ValueError("after has to lie before at, and excludes an open start")
-        if self.kind != "anomaly" and (self.after or self.open_start):
-            raise ValueError("only an anomaly begins between two samples")
+        if (self.kind == "anomaly") != bool(self.after or self.open_start):
+            raise ValueError(
+                "an anomaly begins at an unknown time or after a known one, and nothing else does"
+            )
         if self.relation and self.kind != "change":
             raise ValueError("only a change has a relation to the first anomaly")
         return self

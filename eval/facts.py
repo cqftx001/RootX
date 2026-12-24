@@ -98,9 +98,22 @@ class Facts:
         shown = [self._lasting(metric, target, known) for metric in sorted(metrics)]
         return [found for found in shown if found]
 
+    def usual(self, metric: str, target: str) -> list[float]:
+        """What was normal. Nothing, if a fifth of the samples is missing: a few do not show it."""
+        found = self.before(metric, target)
+        whole = m.grid(self._incident.baseline, m.METRIC_GRID)
+        return found if len(found) >= 0.8 * len(whole) else []
+
+    @property
+    def changes(self) -> list[m.Change]:
+        """Of the last hour, the newest first."""
+        logs = [f for f in self._facts if f.tool == "change_log"]
+        found = {(c.at, c.service, c.kind, c.summary): c for f in logs for c in f.data.changes}
+        hour = self._as_of - timedelta(minutes=60)
+        return [found[key] for key in sorted(found, reverse=True) if key[0] >= hour]
+
     def _lasting(self, metric: str, target: str, known: "Facts") -> tuple[datetime, datetime | None] | None:
-        usual = known.before(metric, target)
-        arrivals = known.before("produce_rate", TOPIC)
+        usual, arrivals = known.usual(metric, target), known.usual("produce_rate", TOPIC)
         limits = {
             "service_up": lambda v: v == 0,
             "group_members": lambda v: v == 0,

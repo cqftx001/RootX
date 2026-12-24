@@ -2,6 +2,7 @@
 
 import json
 import math
+import threading
 import time
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
@@ -86,7 +87,7 @@ class LiveBackend:
         observed_at = datetime.now(UTC)
         call = _Call(self._settings, self._http, min(timeout, self._settings.timeout_seconds))
         try:
-            data = call.answer(tool, args)
+            data = _by_deadline(lambda: call.answer(tool, args), call.left())
             call.left()  # an answer after the deadline does not count
         except pymysql.MySQLError as error:
             raise _mysql_failure(error) from None
@@ -112,6 +113,29 @@ class LiveBackend:
             complete = len(data.changes) < _MAX_CHANGES
         available_at = max(observed_at, datetime.now(UTC))
         return Observation(data, observed_at=observed_at, available_at=available_at, complete=complete)
+
+
+def _by_deadline(ask: Callable[[], Any], seconds: float) -> Any:
+    """Gives up waiting in time. The clients apply their limits to each step by itself, to connecting, to the
+    login and to every read, so a source that is slow in all of them takes a multiple. The thread that is left
+    behind ends with them."""
+    answer: list[Any] = []
+    failure: list[BaseException] = []
+
+    def work() -> None:
+        try:
+            answer.append(ask())
+        except BaseException as error:  # raised again below
+            failure.append(error)
+
+    thread = threading.Thread(target=work, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if failure:
+        raise failure[0]
+    if not answer:
+        raise ToolFailure(ErrorCode.TIMEOUT, "the source took too long")
+    return answer[0]
 
 
 class _Call:

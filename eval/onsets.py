@@ -16,7 +16,6 @@ from rootcause.diagnosis.engine import STRATEGIES
 
 # Where a fault shows first. A stopped worker is seen itself, the others by the queue that they fill up.
 WORKER = "streamhub-worker"
-WRITERS = ("streamhub-feed-fanout", "streamhub-like-write-behind")  # its consumer groups
 SIGNS = {
     "kafka.consumer_down": (WORKER,),
     "mysql.missing_index": ("streamhub-feed-fanout",),
@@ -57,18 +56,16 @@ def dated(sample: Sample, truth: dict[str, Any]) -> Iterator[Dated]:
 
 
 def _left(sample: Sample, stopped: datetime) -> datetime | None:
-    """When Kafka first showed that the last consumer group of the worker was empty. One that is in the middle
-    of a slow query leaves later than the others, and the worker ends no sooner."""
-    empty: dict[str, datetime] = {}
+    """When Kafka first showed that all consumer groups of the worker were empty. One that is in the middle of
+    a slow query leaves later than the others, and the worker ends no sooner. None: one never was."""
+    empty: dict[str, datetime | None] = {}
     for r in sorted(sample.snapshot.readings, key=lambda r: r.observed_at):
-        group = r.args.get("group")
-        if r.tool != "kafka_group_describe" or group not in WRITERS or not r.data or r.observed_at < stopped:
+        if r.tool != "kafka_group_describe" or not r.data or r.observed_at < stopped:
             continue
-        if r.data["members"]:
-            empty.pop(group, None)
-        else:
-            empty.setdefault(group, r.observed_at)
-    return max(empty.values(), default=None)
+        group = r.args["group"]
+        empty[group] = None if r.data["members"] else empty.get(group) or r.observed_at
+    times = [at for at in empty.values() if at]
+    return max(times) if times and len(times) == len(empty) else None
 
 
 def main() -> int:

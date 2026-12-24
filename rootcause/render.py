@@ -12,7 +12,7 @@ CONFIDENCE = {"high": "高", "medium": "中", "low": "低"}
 
 RELATION = {
     "before": "在异常开始之前，是否有关需要人工判断",
-    "after": "在异常开始之后，不是它的原因",
+    "after": "晚于最早看到的异常",
     "unclear": "和异常开始的先后分不清",
 }
 
