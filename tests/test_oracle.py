@@ -56,10 +56,11 @@ def restarted(seconds: float = -60) -> SnapshotReading:
 
 
 def replacing(scenario: str, *new: SnapshotReading) -> list[SnapshotReading]:
-    old = {(r.tool, r.args.get("metric"), r.args.get("target")) for r in new}
-    return [r for r in scene(scenario) if (r.tool, r.args.get("metric"), r.args.get("target")) not in old] + [
-        *new
-    ]
+    def question(r: SnapshotReading) -> tuple[Any, ...]:
+        return r.tool, *(r.args.get(name) for name in ("metric", "target", "group"))
+
+    old = {question(r) for r in new}
+    return [*(r for r in scene(scenario) if question(r) not in old), *new]
 
 
 def test_a_restart_has_to_be_ruled_out_with_evidence(make: Make) -> None:
@@ -81,15 +82,14 @@ def test_a_restart_has_to_be_ruled_out_with_evidence(make: Make) -> None:
 
 
 def test_one_cause_with_two_symptoms(make: Make) -> None:
-    both = [*scene("worker_down"), writers(0, 50)]
-    sample = make("worker_down", both, also=("B2",))
+    sample = make("worker_down", replacing("worker_down", writers(0, 50)), also=("B2",))
     assert list(reference.problems(sample)) == []
     good = solved(sample)
     silent = reference._with(good, impact={"summary": "one"})
     assert judge(sample, silent).correct
     assert judge(sample, silent).unmet == ("symptom_not_attributed:B2",)
     # The other consumer is gone as well, but nothing waits for it, or nobody knows that path.
-    idle = make("worker_down", [*scene("worker_down"), writers(0, 0)], also=("B2",))
+    idle = make("worker_down", also=("B2",))
     assert "unfounded_symptom:B2" in judge(idle, solved(idle)).failures
     unknown = reference._with(good, impact={"summary": "one", "affected": ["B1", "B9"]})
     assert "unfounded_symptom:B9" in judge(sample, unknown).failures

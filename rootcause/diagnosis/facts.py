@@ -323,6 +323,27 @@ consumption_fell = _compared("consume_rate", GROUP, lambda ratio: ratio < LIMITS
 consumption_held = _compared("consume_rate", GROUP, lambda ratio: ratio >= 1)
 
 
+def harmless_restart(case: Casebook) -> tuple[datetime, tuple[str, ...]] | None:
+    """The last restart of the worker in the log, if it is not to blame, and what shows that: it was over
+    before all that is compared here, the group has members and kept up with the arrivals after it, and was no
+    slower during the incident. Anything else that changed may have made the worker slower for good."""
+    log = case.look("change_log", minutes=60)
+    entries = log.data.changes if log else []
+    restarts = [change.at for change in entries if (change.service, change.kind) == (WORKER, "restart")]
+    arrived, consumed = series(case, "produce_rate", TOPIC)[0], series(case, "consume_rate", GROUP)[0]
+    gone, held = consumer_gone(case), consumption_held(case)
+    if not restarts or arrived is None or consumed is None or gone.holds is not False or not held.holds:
+        return None
+    # The first rates of a window still look back.
+    settled = max(restarts) + timedelta(seconds=m.SCRAPE_SECONDS + m.RATE_SECONDS)
+    if settled > case.incident.baseline.start or not (covered(arrived) and covered(consumed)):
+        return None
+    usual, handled = (fmean(s.value for s in r.data.samples) for r in (arrived, consumed))
+    if not usual or handled < LIMITS.slowed * usual:
+        return None
+    return max(restarts), (*ids_of(log, arrived), *gone.evidence_ids, *held.evidence_ids)
+
+
 def usual_arrivals_known(case: Casebook) -> bool:
     usual = series(case, "produce_rate", TOPIC)[0]
     return usual is not None and covered(usual)

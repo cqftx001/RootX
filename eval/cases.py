@@ -29,8 +29,9 @@ class Case:
 
     @property
     def escalates(self) -> bool:
-        """The rules alone are not expected to solve it (plan 4.3)."""
-        return self.kind.startswith("S")
+        """The rules alone did not solve it when the model was compared, and that comparison is over. S5 and
+        S13a came later, and the rules are expected to solve them, other than in the plan (4.3)."""
+        return self.kind in ("S1", "S8a", "S13b", "S14", "S8b", "S9")
 
     @property
     def kind(self) -> str:

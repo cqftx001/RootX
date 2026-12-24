@@ -143,6 +143,7 @@ def scene(scenario: str) -> list[SnapshotReading]:
             "check_outbox_membership", {"author_id": "2", "video_id": "3"}, 60, timeline | {"present": pull}
         ),
         *fan_out(0 if down else 1, 60 if late else 0),
+        writers(0 if down else 1),
         follow_seen(),
         reading(
             "mysql_table_indexes",
@@ -204,6 +205,7 @@ def like_scene(scenario: str) -> list[SnapshotReading]:
         likes(10, True) if scenario == "like_stored" else likes(),
         waiting(6 if refused else 0),
         writers(0, 50) if down else writers(1),
+        reading("kafka_group_describe", {"group": GROUP}, 60, group(0 if down else 1, queued(0))),
         series("service_up", WORKER, 1, 0 if down else 1),
         series("group_lag", LIKE_GROUP, 0, 1 if down else 0),
         series("group_members", LIKE_GROUP, 1, 0 if down else 1),
