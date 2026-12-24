@@ -107,6 +107,9 @@ def conclude(
         for kind in still
     ]
     without = lost(case)
+    spent = None if confirmed else _unasked(case)
+    if spent and reason and spent not in reason.note:
+        gaps.append(spent)
     gaps += _look_back(case, STOPPED in confirmed)
     for entry in rejected:
         if entry["type"] == STOPPED and (restarts := facts.harmless_restarts(case)):
@@ -134,7 +137,7 @@ def conclude(
                     dict.fromkeys([*(i for kind in unnamed for i in verdicts[kind].evidence_ids), *without])
                 ),
                 "candidates": still,
-                "unknown_reason": reason.note if reason else "没有根因通过核验",
+                "unknown_reason": reason.note if reason else spent or "没有根因通过核验",
                 "unknowns": gaps + told or ["没有剩余的候选原因"],
             }
         )
@@ -179,26 +182,27 @@ def _attribute(case: Casebook, impact: dict[str, Any], claim: dict[str, Any]) ->
 
 def stuck(case: Casebook, note: str, candidates: Iterable[str] = ()) -> EscalationReason:
     """The rules do not know. Says whether that is because they could not ask, or for lack of data."""
-    if any(reading.error is ErrorCode.BUDGET_EXCEEDED for reading in case.readings):
+    gaps = case.gaps()
+    sources = sorted({TOOLS[reading.tool].source for reading in gaps})
+    missing = f"；缺少数据：{', '.join(sources)}" if sources else ""
+    known = {
+        "candidates": list(candidates),
+        "evidence_ids": [i for reading in gaps for i in reading.evidence_ids],
+        "missing_sources": sources,
+    }
+    if spent := _unasked(case):
         left = case.tools.budget.left()
-        gone = "时间" if not left.wall_ms else "次数" if not left.calls else "重型查询的次数"
-        return EscalationReason(
-            kind="budget_insufficient",
-            candidates=list(candidates),
-            evidence_ids=lost(case),
-            budget_left=left,
-            note=f"{gone}已经用完，有的查询没有做，所以不知道原因",
-        )
-    if gaps := case.gaps():
-        sources = sorted({TOOLS[reading.tool].source for reading in gaps})
-        return EscalationReason(
-            kind="missing_data",
-            candidates=list(candidates),
-            evidence_ids=[i for reading in gaps for i in reading.evidence_ids],
-            missing_sources=sources,
-            note=f"{note}；缺少数据：{', '.join(sources)}",
-        )
-    return EscalationReason(kind="no_rule", candidates=list(candidates), note=note)
+        return EscalationReason(kind="budget_insufficient", budget_left=left, note=spent + missing, **known)
+    return EscalationReason(kind="missing_data" if gaps else "no_rule", note=note + missing, **known)
+
+
+def _unasked(case: Casebook) -> str | None:
+    """What was used up, if a question could not be asked for that."""
+    if all(reading.error is not ErrorCode.BUDGET_EXCEEDED for reading in case.readings):
+        return None
+    left = case.tools.budget.left()
+    gone = "时间" if not left.wall_ms else "次数" if not left.calls else "重型查询的次数"
+    return f"{gone}已经用完，有的查询没有做，所以不知道原因"
 
 
 def _with_lost(ids: Iterable[str], case: Casebook) -> list[str]:

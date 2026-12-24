@@ -256,6 +256,19 @@ def test_a_second_diagnosis_shows_only_its_own_evidence(make: Make) -> None:
     assert ids[0] == ids[1] and len(ids[0]) < len(tools.evidence)
 
 
+def test_a_source_that_is_down_leaves_evidence_of_it(make: Make) -> None:
+    sample = make("worker_down")
+    tools = box(sample, ReplayBackend(sample.snapshot, unavailable=["redis"]))
+
+    async def ask(client: Client) -> Any:
+        await client.call_tool("get_video_state", {"video_id": "3"})
+        return await client.call_tool("check_inbox_membership", {"viewer_id": "1", "video_id": "3"})
+
+    answer = talk(sample, tools, ask)
+    [gap] = answer.structured_content["evidence"]  # and nothing of the first question
+    assert answer.is_error and not gap["complete"]
+
+
 def test_no_diagnosis_long_after_the_incident(make: Make) -> None:
     """The system may have been repaired since, and the report would mix both."""
     sample = make("worker_down")

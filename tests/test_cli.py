@@ -11,7 +11,7 @@ from pydantic import ValidationError
 from scenes import FANOUT, TWO, Make, at, statements
 
 from eval.cases import LIMIT
-from rootcause import cli
+from rootcause import cli, mcp_server
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import ErrorCode, TimeWindow
 from rootcause.contracts.diagnosis import RootCauseReport
@@ -361,3 +361,37 @@ def test_a_report_takes_two_minutes_at_most(
     monkeypatch.setattr(cli, "BudgetMeter", Meter)
     assert cli.main(["replay", folder("worker_down")]) == 0
     assert limits == [120_000]
+
+
+def test_a_spent_budget_does_not_hide_a_missing_source(
+    folder: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    where = folder("worker_down")
+    assert cli.main(["replay", where, "--calls", "3", "--without", "redis", "--json"]) == 0
+    report = json.loads(capsys.readouterr().out)["report"]
+    [reason] = report["escalation_reasons"]
+    assert reason["kind"] == "budget_insufficient" and "mysql+redis" in reason["missing_sources"]
+    assert "次数已经用完" in report["unknown_reason"] and "缺少数据：mysql+redis" in report["unknown_reason"]
+    assert set(reason["evidence_ids"]) <= set(report["finding_evidence_ids"])
+
+
+def test_without_a_reason_from_the_rules_a_spent_budget_is_named(
+    folder: Callable[..., str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    where = folder("worker_down")
+    assert cli.main(["replay", where, "--calls", "3", "--strategy", "fixed", "--json"]) == 0
+    assert "次数已经用完" in json.loads(capsys.readouterr().out)["report"]["unknown_reason"]
+
+
+def test_mcp_and_a_report_exclude_each_other(folder: Callable[..., str]) -> None:
+    with pytest.raises(SystemExit):
+        cli.main(["replay", folder("worker_down"), "--mcp", "--json"])
+
+
+def test_a_client_gets_the_strategy_that_was_chosen(
+    folder: Callable[..., str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    served = []
+    monkeypatch.setattr(mcp_server, "serve", lambda incident, tools, diagnose: served.append(diagnose))
+    assert cli.main(["replay", folder("worker_down"), "--mcp", "--strategy", "fixed"]) == 0
+    assert served == [STRATEGIES["fixed"]]
