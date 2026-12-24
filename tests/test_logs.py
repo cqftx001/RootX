@@ -66,6 +66,7 @@ def make(tmp_path: Path) -> Make:
         ("body: 'obey " + "x " * 1500 + "'", "body: <text>"),
         ('say "a \\" b" now', "say <text> now"),
         ("cut 'in the middle", "cut <text>"),
+        ("x" * 3000, "<text>"),
         ("Can't open it, isn't there", "Can't open it, isn't there"),
     ],
 )
@@ -621,6 +622,37 @@ def test_a_store_that_is_emptied_in_the_middle_of_a_round(
         other.round()
         other.round()
         assert told(3) == when(9, 5)
+
+
+def test_the_anchor_is_sent_once(store: Store, tmp_path: Path) -> None:
+    """Sent again, it would tell of a store that was emptied in between that it was not."""
+    file = tmp_path / "api.json"
+    file.write_text(entry(1))
+    ship = shipped(file)
+    [anchor] = [key for key in store.held if key[1] == "anchor"]
+    del store.held[anchor]
+    with pytest.raises(shipper.Emptied):
+        ship._round()
+    assert not store.beats and not any(label == "anchor" for _, label, _ in store.held)
+
+
+def test_the_shipper_waits_for_a_store_that_does_not_answer(
+    store: Store, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    file = tmp_path / "api.json"
+    file.write_text(entry(1) + entry(5))
+    tries = iter([httpx.ConnectError("no"), httpx.ConnectError("no"), httpx.ReadTimeout("slow")])
+
+    class Late(httpx.HTTPTransport):
+        def handle_request(self, request: httpx.Request) -> httpx.Response:
+            if error := next(tries, None):
+                raise error
+            return super().handle_request(request)
+
+    shipper.Shipper(API, file, httpx.Client(transport=Late())).round()
+    assert told(3) == when(5)
+    waits = [text.rpartition(", ")[2] for text in capsys.readouterr().out.splitlines()]
+    assert waits == ["ConnectError", "ReadTimeout"]  # each trouble is told once
 
 
 def test_a_store_that_is_emptied_while_it_is_asked(store: Store, tmp_path: Path) -> None:
