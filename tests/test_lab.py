@@ -21,6 +21,7 @@ from redis.cluster import RedisCluster
 from redis.exceptions import AuthenticationError, NoPermissionError
 from redis.retry import Retry
 
+from lab import __main__ as control
 from lab import experiment, faults, normal, probe, seed, services
 from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, LOGS, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
 from lab.faults import LikeDispatchPending
@@ -700,6 +701,28 @@ def test_a_stopped_collector_does_not_pass_for_a_quiet_service() -> None:
         services.start_shipper()
     time.sleep(5)  # it makes up for the time in between
     assert ask(stopped - timedelta(seconds=30), stopped + timedelta(seconds=1)).complete
+
+
+def test_a_log_store_that_lost_everything_is_filled_again() -> None:
+    """The shipper keeps running and has to notice. Until then the tool must not take the empty store for a
+    quiet service."""
+    end = datetime.now(UTC) - timedelta(seconds=5)
+    window = TimeWindow(start=end - timedelta(minutes=5), end=end)
+    args = TOOLS["loki_query_range"].args(service="streamhub-api", window=window)
+
+    def ask() -> Any:
+        try:
+            return LiveBackend(settings()).run("loki_query_range", args, 5)
+        except ToolFailure:
+            return None
+
+    before = ask()
+    assert before.complete
+    control.compose("up", "-d", "--force-recreate", "--no-deps", "loki")
+    deadline = time.monotonic() + 60
+    while (after := ask()) is None and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert after and after.complete and after.data.lines == before.data.lines
 
 
 def test_the_change_log_tool_reads_what_operators_wrote(box: Toolbox) -> None:

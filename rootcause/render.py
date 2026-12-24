@@ -61,7 +61,8 @@ def _logged(found: LogPattern) -> list[str]:
     if found.exception:
         what += f"（{found.exception}）"
     count = f"事故前 {found.before} 条，事故期间{'至少' if found.at_least else ''} {found.during} 条"
-    return [f"  - [{found.service}] {what}", f"    {count}，最早看到 {found.first_at:%H:%M:%S}"]
+    first = f"{'取到的行里' if found.at_least else ''}最早看到 {found.first_at:%H:%M:%S}"
+    return [f"  - [{found.service}] {what}", f"    {count}，{first}"]
 
 
 def as_text(report: RootCauseReport, evidence: Mapping[str, Evidence]) -> str:

@@ -314,6 +314,9 @@ def _untold(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
     listed = {_line(p) for p in report.log_patterns}
     if len(listed) + report.omitted_log_patterns != len(logged) or len(listed) < min(len(logged), TOLD_LINES):
         yield "untold_log"
+    for service in sorted(again.all.cut_logs()):
+        if not any("日志" in note and (service in note or "loki" in note) for note in report.unknowns):
+            yield f"untold_log_gap:{service}"
     known = again.all.changes
     changes = [e for e in report.timeline if e.kind == "change"]
     # By their times: of two at the same moment either may be the tenth.

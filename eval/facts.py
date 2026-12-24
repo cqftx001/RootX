@@ -360,6 +360,10 @@ class Facts:
                     found[key] = Logged(before, len(seen), not sides[1].complete, min(seen))
         return found
 
+    def cut_logs(self) -> set[str]:
+        """The services of which not every line is known."""
+        return {f.args.service for f in self._facts if f.tool == "loki_query_range" and not f.complete}
+
     def page_growth(self) -> Fraction | None:
         """Of one and the same statement: variants of it may differ in cost without anything being wrong."""
         before = self.rows_per_page(self._incident.baseline)

@@ -3,8 +3,8 @@
 It runs next to the services and not in a container. Docker on macOS does not show a container what a process
 of the machine adds to a file that it keeps open, so a collector in there finds nothing and says nothing.
 
-After everything up to the end of a file has been stored, a heartbeat is stored, too. Only that tells a
-service that logged nothing from one whose lines are missing.
+After everything up to the end of a file has been stored, a heartbeat is stored, too. It says from when on
+nothing is missing. Only that tells a service that logged nothing from one whose lines are lost.
 """
 
 import json
@@ -15,6 +15,7 @@ from collections.abc import Iterator
 from datetime import datetime
 from io import FileIO
 from pathlib import Path
+from typing import Any
 
 import httpx
 
@@ -23,11 +24,16 @@ from lab.config import AGENT_ENV, LOGS, SERVICE_PORTS
 URL = AGENT_ENV["ROOTCAUSE_LOKI_URL"]
 PERIOD = 0.5  # seconds
 MARGIN = 1.0  # seconds between the time of a line and the moment when it is certainly in the file
-BATCH = 1_000_000  # bytes; Loki takes 4 MB at once
+PATIENCE = 10.0  # seconds; if nobody looked for longer, a file may have been rolled over more than once
+BATCH = 1_000_000  # bytes, also of a single line; Loki takes 4 MB at once
 
 
 def nanos(at: float) -> int:
     return round(at * 1_000_000) * 1000
+
+
+class Emptied(Exception):
+    """Loki no longer holds what it was sent."""
 
 
 class Tail:
@@ -37,24 +43,36 @@ class Tail:
         self._path = path
         self._file: FileIO | None = None
         self._rest = b""
+        self._looked = 0.0
 
     @property
-    def found(self) -> bool:
-        return self._file is not None
+    def at_end(self) -> bool:
+        """Of a line, too: the rest of one that was cut may never come."""
+        return self._file is not None and not self._rest
 
-    def read(self) -> Iterator[bytes]:
+    def read(self) -> Iterator[bytes | None]:
+        """None: here lines may be missing."""
         while True:
             yield from self._more()
             try:
-                current = os.stat(self._path).st_ino
+                current = os.stat(self._path)
             except FileNotFoundError:
                 return
-            if self._file and os.fstat(self._file.fileno()).st_ino == current:
-                return
+            gap = self._file is None
             if self._file:
-                yield from self._more()  # written between the last look and the rollover
+                if os.fstat(self._file.fileno()).st_ino == current.st_ino:
+                    if current.st_size >= self._file.tell():
+                        self._looked = time.monotonic()
+                        return
+                    gap = True  # it was cut
+                else:
+                    yield from self._more()  # written between the last look and the rollover
+                    gap = bool(self._rest) or time.monotonic() - self._looked > PATIENCE
                 self._file.close()
             self._file, self._rest = self._path.open("rb", buffering=0), b""
+            self._looked = time.monotonic()
+            if gap:
+                yield None
 
     def _more(self) -> Iterator[bytes]:
         while self._file and (chunk := self._file.read(BATCH)):
@@ -65,50 +83,96 @@ class Tail:
 class Shipper:
     def __init__(self, service: str, path: Path, http: httpx.Client) -> None:
         self._service = service
-        self._tail = Tail(path)
+        self._path = path
         self._http = http
-        self._stored = self._last_heartbeat()  # by an earlier shipper, with everything before it
+        self._begin()
 
-    def _last_heartbeat(self) -> int:
-        query = f'{{service="{self._service}", collector="heartbeat"}}'
-        params = {"query": query, "limit": 1, "since": "24h"}
-        answer = self._http.get(f"{URL}/loki/api/v1/query_range", params=params).raise_for_status().json()
-        return max((int(at) for s in answer["data"]["result"] for at, _ in s["values"]), default=0)
+    def _begin(self) -> None:
+        self._tail = Tail(self._path)
+        self._since: int | None = None  # from here on every line is stored
+        # What an earlier shipper was sure of: nothing is missing between the two.
+        self._sure_since, self._stored = self._last_heartbeat()
+        self._first = self._last = self._stored  # heartbeats
 
     def round(self) -> None:
+        try:
+            self._round()
+        except Emptied:
+            print(f"loki lost the lines of {self._service}, sending them again", flush=True)
+            self._begin()
+
+    def _round(self) -> None:
         at = nanos(time.time() - MARGIN)
         streams: dict[str, list[tuple[str, str]]] = defaultdict(list)
         size = 0
         for line in self._tail.read():
-            try:
-                entry = json.loads(line)
-                written = nanos(datetime.fromisoformat(entry["@timestamp"]).timestamp())
-            except ValueError:  # a service that was killed can leave half a line
-                print(f"skipped an unreadable line of {self._service}: {line[:200]!r}", flush=True)
+            if line is None:
+                self._since = None
                 continue
+            try:
+                written, level = self._parse(line)
+            except (ValueError, KeyError, TypeError):  # a service that was killed can leave half a line
+                print(f"skipped an unreadable line of {self._service}: {line[:200]!r}", flush=True)
+                self._since = None
+                continue
+            if self._since is None:
+                # Something before this line may be missing, unless it had been stored already.
+                since = written + nanos(MARGIN)
+                self._since = self._sure_since if since <= self._stored else since
             if written < self._stored:
                 continue
-            streams[entry["level"]].append((str(written), line.decode()))
+            streams[level].append((str(written), line.decode()))
             size += len(line)
             if size > BATCH:
                 self._push(streams)
                 streams.clear()
                 size = 0
+                self._beat(written - nanos(MARGIN))
         if streams:
             self._push(streams)
-        if self._tail.found:
-            self._send([({"collector": "heartbeat"}, [(str(at), "read to the end")])])
+        if self._tail.at_end:
+            self._beat(at)
+
+    def _parse(self, line: bytes) -> tuple[int, str]:
+        if len(line) > BATCH:
+            raise ValueError("too long")
+        entry = json.loads(line)
+        # What the agent reads, so that one line without it does not spoil the answers.
+        level, *_ = (entry[name] + "" for name in ("level", "logger_name", "message"))
+        return nanos(datetime.fromisoformat(entry["@timestamp"]).timestamp()), level
 
     def _push(self, streams: dict[str, list[tuple[str, str]]]) -> None:
         self._send([({"level": level}, values) for level, values in streams.items()])
 
+    def _beat(self, at: int) -> None:
+        if self._since is None or at <= max(self._since, self._last):
+            return
+        # A store that was emptied would take this one, too, and it would speak for the lines that are gone.
+        if self._first and not self._heartbeats(start=self._first, end=self._first + 1):
+            raise Emptied
+        self._send([({"collector": "heartbeat"}, [(str(at), str(self._since))])])
+        self._first, self._last = self._first or at, at
+
+    def _last_heartbeat(self) -> tuple[int, int]:
+        """From when and until when. Zeros: there is none."""
+        found = self._heartbeats(since="168h")
+        return (int(found[0][1]), int(found[0][0])) if found else (0, 0)
+
+    def _heartbeats(self, **span: Any) -> list[tuple[str, str]]:
+        params = {"query": f'{{service="{self._service}", collector="heartbeat"}}', "limit": 1} | span
+        answer = self._ask("GET", "query_range", params=params)
+        return [value for stream in answer.json()["data"]["result"] for value in stream["values"]]
+
     def _send(self, streams: list[tuple[dict[str, str], list[tuple[str, str]]]]) -> None:
-        """Until Loki has it. What it refuses ends the shipper: without heartbeats nobody trusts the rest."""
         own = {"service": self._service}
         body = {"streams": [{"stream": own | labels, "values": values} for labels, values in streams]}
+        self._ask("POST", "push", json=body)
+
+    def _ask(self, method: str, path: str, **content: Any) -> httpx.Response:
+        """Until Loki answers. What it refuses ends the shipper: without heartbeats nobody trusts the rest."""
         while True:
             try:
-                answer = self._http.post(f"{URL}/loki/api/v1/push", json=body)
+                answer = self._http.request(method, f"{URL}/loki/api/v1/{path}", **content)
             except httpx.TransportError:
                 time.sleep(PERIOD)
                 continue
@@ -116,8 +180,8 @@ class Shipper:
                 time.sleep(PERIOD)
                 continue
             if answer.is_error:
-                raise SystemExit(f"loki refused lines of {self._service}: {answer.text}")
-            return
+                raise SystemExit(f"loki refused a request for {self._service}: {answer.text}")
+            return answer
 
 
 def ready(http: httpx.Client) -> None:

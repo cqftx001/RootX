@@ -14,20 +14,24 @@ LENGTH = 200  # of a pattern; the rest of a message is mostly values
 _MASKS = tuple(
     (re.compile(pattern), mask)
     for pattern, mask in (
-        (r"(?<!\w)'[^']*'(?!\w)|\"[^\"]*\"", "<text>"),
+        # Up to the end if it is not closed. An apostrophe within a word closes nothing.
+        (r"(?<!\w)'(?:[^']|'(?=\w))*(?:'|$)", "<text>"),
+        (r'"(?:\\.|[^"])*(?:"|$)', "<text>"),
         (r"\b[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\b", "<id>"),
-        (r"\S+@[\w-]+(?:\.[\w-]+)+", "<mail>"),
+        (r"\S{1,64}@[\w-]+(?:\.[\w-]+)+", "<mail>"),
         (r"(?<=@)[0-9a-f]{1,16}\b", "<id>"),  # of a Java object
         (r"\b0x[0-9a-fA-F]+\b|\b(?=\d*[a-fA-F])(?=[a-fA-F]*\d)[0-9a-fA-F]{8,}\b", "<id>"),
         (r"\d+(?:[.:]\d+)*", "<n>"),
     )
 )
-_CLASS = re.compile(r"(?:Caused by: )?([A-Za-z_$][\w$]*(?:\.[\w$]+)+)(?=:|\s|$)")
+_CLASS = re.compile(r"(?:Caused by: )?((?:[a-z_][\w$]*\.)+[A-Z][\w$]*)(?=:|\s|$)", re.A)
 
 
 def pattern(message: str) -> str:
     [text] = message.strip().splitlines()[:1] or [""]
-    text = "".join(c if c.isprintable() else " " for c in text[: 10 * LENGTH])
+    if len(text) > 10 * LENGTH:  # not within a word: half an address is not recognized as one
+        text = text[: 10 * LENGTH].rpartition(" ")[0]
+    text = "".join(c if c.isprintable() else " " for c in text)
     for expression, mask in _MASKS:
         text = expression.sub(mask, text)
     text = " ".join(text.split())
@@ -35,13 +39,14 @@ def pattern(message: str) -> str:
 
 
 def exception(stack: str | None) -> str | None:
-    """The class of the innermost cause. Its message can hold anything, so it is left out."""
+    """The class of the innermost cause. Its message can hold anything, so it is left out. A message of
+    several lines can pretend to have a cause, but nothing that does not look like the name of a class."""
     if not stack:
         return None
     lines = [line for line in stack.splitlines() if line]
     causes = [line for line in lines if line.startswith("Caused by: ")]
     found = _CLASS.match(causes[-1] if causes else lines[0]) if lines else None
-    return found[1] if found else None
+    return found[1] if found and len(found[1]) <= LENGTH else None
 
 
 def read(result: Iterable[dict[str, Any]]) -> list[m.LogLine]:

@@ -146,6 +146,11 @@ def _report(work: _Work, evidence: list[str], **parts: Any) -> RootCauseReport:
     }
     values["slow_queries"] = list(work.slow_queries())
     values |= work.log_patterns()
+    cut = Facts(work.facts.values(), work.incident, work.box.now(), {}).cut_logs()
+    parts["unknowns"] = [
+        *parts.get("unknowns", []),
+        *(f"{service} 的日志没有取全" for service in sorted(cut)),
+    ]
     events = sorted([*parts.pop("timeline", []), *work.timeline()], key=lambda e: e["at"])
     return RootCauseReport.model_validate(values | {"timeline": events} | parts)
 

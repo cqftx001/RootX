@@ -42,7 +42,7 @@ class Case:
 
 
 # When S8a was recorded there were no logs in the lab, so its missing source is the metrics
-# (docs/execution/T0.7.md). S8l is the one the plan describes.
+# (docs/execution/T0.7.md). S8l is without the logs, too, but asks for the same confidence.
 _NO_METRICS: dict[str, Any] = {"hidden": ("prometheus",), "top_confidence": "medium"}
 _PEAK: dict[str, Any] = {"rule_out": (("traffic.surge", "video.published"),)}
 _NO_MYSQL: dict[str, Any] = {"hidden": ("mysql",), "undecidable": True} | _PEAK

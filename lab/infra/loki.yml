@@ -16,13 +16,15 @@ schema_config:
       object_store: filesystem
       schema: v13
       index: { prefix: index_, period: 24h }
+ingester:
+  max_chunk_age: 48h  # half of it is how much older than the newest line of a stream another one may be
 limits_config:
   discover_log_levels: false
   discover_service_name: []
   allow_structured_metadata: false
   max_entries_limit_per_query: 500  # as many as the agent may ask for
   reject_old_samples: false  # a file may go back further than a week
-  max_line_size_truncate: true
+  max_line_size: 2MB  # lab/shipper.py leaves out what is longer, and says so; half a line is no JSON
   ingestion_rate_mb: 32  # after a start, whole files come at once
   ingestion_burst_size_mb: 64
   per_stream_rate_limit: 32MB

@@ -523,12 +523,12 @@ class _Call:
         # A registered name, so it cannot close the quotes.
         stream = f'service="{args.service}"'
         start, end = args.window.start, args.window.end
-        # A heartbeat of the collector says that everything up to then is stored. Asked first: what is stored
-        # afterwards does no harm. Without it, lines that never arrived would pass for a quiet service.
+        # A heartbeat of the collector says from when until when every line is stored. Asked first: what is
+        # stored afterwards does no harm. Without it, lost lines would pass for a quiet service.
         until = datetime.now(UTC) + _CLOCK_SKEW
         after = start + timedelta(microseconds=1)
         beats = self._lines(f'{{{stream}, collector="heartbeat"}}', after, until, 1)
-        if not beats:
+        if not beats or int(beats[0]["values"][0][1]) > int(_nanos(start)):
             message = "loki has no proof that the logs of this window were collected"
             raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, message, no_data=True)
         [(nanos, _)] = beats[0]["values"]
