@@ -15,7 +15,7 @@ import os
 import time
 from collections import defaultdict
 from collections.abc import Iterator
-from datetime import datetime
+from datetime import UTC, datetime
 from io import FileIO
 from pathlib import Path
 from typing import Any
@@ -98,7 +98,8 @@ class Shipper:
         self._last = self._stored  # heartbeat
         if not self._anchor:
             self._anchor = nanos(time.time())
-            self._send([({"collector": "anchor"}, [(str(self._anchor), "")])])
+            # Loki says yes to an entry without a text, and drops it.
+            self._send([({"collector": "anchor"}, [(str(self._anchor), "anchor")])])
 
     def round(self) -> None:
         try:
@@ -181,33 +182,27 @@ class Shipper:
 
     def _ask(self, method: str, path: str, **content: Any) -> httpx.Response:
         """Until Loki answers. What it refuses ends the shipper: without heartbeats nobody trusts the rest."""
+        waiting = ""
         while True:
             try:
                 answer = self._http.request(method, f"{URL}/loki/api/v1/{path}", **content)
-            except httpx.TransportError:
-                time.sleep(PERIOD)
-                continue
-            if answer.status_code in (429, 500, 502, 503, 504):
-                time.sleep(PERIOD)
-                continue
-            if answer.is_error:
-                raise SystemExit(f"loki refused a request for {self._service}: {answer.text}")
-            return answer
-
-
-def ready(http: httpx.Client) -> None:
-    while True:
-        try:
-            if http.get(f"{URL}/ready").is_success:
-                return
-        except httpx.TransportError:
-            pass
-        time.sleep(PERIOD)
+            except httpx.TransportError as error:
+                trouble = type(error).__name__
+            else:
+                if answer.is_success:
+                    return answer
+                if answer.status_code not in (429, 500, 502, 503, 504):
+                    raise SystemExit(f"loki refused a request for {self._service}: {answer.text}")
+                trouble = str(answer.status_code)
+            if trouble != waiting:
+                now = datetime.now(UTC).isoformat(timespec="seconds")
+                print(f"{now} {self._service}: waiting for loki, {trouble}", flush=True)
+                waiting = trouble
+            time.sleep(PERIOD)
 
 
 def main() -> None:
     with httpx.Client(timeout=10) as http:
-        ready(http)
         names = [f"streamhub-{name}" for name in SERVICE_PORTS]
         shippers = [Shipper(name, LOGS / f"{name}.json", http) for name in names]
         while True:

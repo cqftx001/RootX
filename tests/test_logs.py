@@ -423,6 +423,8 @@ class Store:
                     labels = stream["stream"]
                     assert labels["service"] == API
                     for nanos, text in stream["values"]:
+                        if not text:
+                            continue  # as Loki does, without a word
                         store.held[nanos, labels.get("level") or labels["collector"], text] = None
                 return self.answer(204, None)
 
@@ -444,7 +446,7 @@ class Store:
     def hold(self, until: float, since: float) -> None:
         """What another shipper left: it was sure of these seconds after START."""
         anchor = _ns(START - timedelta(minutes=1))
-        self.held[anchor, "anchor", ""] = None
+        self.held[anchor, "anchor", "anchor"] = None
         text = f"{_ns(START + timedelta(seconds=since))} {anchor}"
         self.held[_ns(START + timedelta(seconds=until)), "heartbeat", text] = None
 

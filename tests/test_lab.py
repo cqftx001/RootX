@@ -703,8 +703,10 @@ def test_a_stopped_collector_does_not_pass_for_a_quiet_service() -> None:
         assert not ask(stopped - timedelta(seconds=30), stopped).complete
     finally:
         services.start_shipper()
-    time.sleep(5)  # it makes up for the time in between
-    assert ask(stopped - timedelta(seconds=30), stopped + timedelta(seconds=1)).complete
+    deadline = time.monotonic() + 30
+    while not (seen := ask(stopped - timedelta(seconds=30), stopped + timedelta(seconds=1))).complete:
+        assert time.monotonic() < deadline, seen.data.collected_until  # it makes up for the time in between
+        time.sleep(0.2)
 
 
 def test_a_log_store_that_lost_everything_is_filled_again() -> None:
