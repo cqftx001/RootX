@@ -33,6 +33,7 @@ from rootcause.contracts.incident import Scope
 from rootcause.diagnosis.facts import PAGE
 from rootcause.tools import snapshot
 from rootcause.tools.budget import BudgetMeter
+from rootcause.tools.errors import ToolFailure
 from rootcause.tools.live import LiveBackend, promql
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
@@ -678,6 +679,27 @@ def test_the_log_store_holds_what_the_service_wrote(name: str) -> None:
     assert written, "a start alone leaves a warning on macOS; elsewhere cause one first"
     assert Counter(line.logger for line in seen.data.lines) == Counter(written[-500:])
     assert seen.complete == (len(written) < 500)
+
+
+def test_a_stopped_collector_does_not_pass_for_a_quiet_service() -> None:
+    def ask(start: datetime, end: datetime) -> Any:
+        args = TOOLS["loki_query_range"].args(
+            service="streamhub-api", window=TimeWindow(start=start, end=end)
+        )
+        return LiveBackend(settings()).run("loki_query_range", args, 5)
+
+    services.stop(services.SHIPPER)
+    try:
+        stopped = datetime.now(UTC)
+        time.sleep(1)
+        with pytest.raises(ToolFailure, match="no proof") as failure:
+            ask(stopped, datetime.now(UTC))
+        assert failure.value.code is ErrorCode.SOURCE_UNAVAILABLE and failure.value.no_data
+        assert not ask(stopped - timedelta(seconds=30), stopped).complete
+    finally:
+        services.start_shipper()
+    time.sleep(5)  # it makes up for the time in between
+    assert ask(stopped - timedelta(seconds=30), stopped + timedelta(seconds=1)).complete
 
 
 def test_the_change_log_tool_reads_what_operators_wrote(box: Toolbox) -> None:
