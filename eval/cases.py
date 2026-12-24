@@ -94,3 +94,9 @@ CASES = (
     Case("N02e-2", "like_window", {"seed": 122, "like_rate": 4} | _LIKES, first_look=True),
     Case("N02e-3", "like_window", {"seed": 123, "unrelated_changes": 3} | _LIKES, first_look=True),
 )
+
+# The load of F01-1 to F01-3 to the letter, with nothing broken (docs/execution/T1.4.md). They show what the
+# queries cost under that load, and are not part of the set above.
+CONTROLS = tuple(
+    Case(case.name.replace("F01", "N00"), "no_fault", case.params) for case in CASES if case.kind == "F01"
+)

@@ -39,10 +39,10 @@ class Sample:
     truth: Truth
 
 
-def load() -> dict[str, Sample | str]:
+def load(cases: tuple[Case, ...] = CASES) -> dict[str, Sample | str]:
     """By case. A text instead of a sample says why there is none."""
     found = [json.loads(file.read_text(encoding="utf-8")) for file in truth_dir().glob("*/truth.json")]
-    return {case.name: _find(case, found) for case in CASES}
+    return {case.name: _find(case, found) for case in cases}
 
 
 def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
