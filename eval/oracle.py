@@ -15,7 +15,18 @@ from typing import Any
 from pydantic import JsonValue
 
 from eval.cases import LIMIT
-from eval.facts import PATHS, REFUTES, Fact, Facts, Shown, confirmed, excluded, only_unrelated_changes
+from eval.facts import (
+    FOLLOWER_PAGE,
+    PATHS,
+    REFUTES,
+    Fact,
+    Facts,
+    Shown,
+    confirmed,
+    excluded,
+    needs,
+    only_unrelated_changes,
+)
 from eval.samples import Sample
 from rootcause.contracts.base import Budget, ErrorCode
 from rootcause.contracts.diagnosis import (
@@ -220,10 +231,13 @@ def _misdated(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
 
 
 def _names(report: RootCauseReport, target: str) -> bool:
-    """Whether the report says which query suffers, in which table, and which columns lack an index."""
+    """Whether the report says that the query of the fan-out suffers, and which columns lack an index."""
     table, _, index = target.partition(".")
     wanted = (table, list(INVENTORY.tables[table][index]))
-    return any(q.lacks_index and (q.table, q.lookup_columns) == wanted for q in report.slow_queries)
+    return any(
+        q.lacks_index and (q.table, q.lookup_columns) == wanted and q.statement.startswith(FOLLOWER_PAGE)
+        for q in report.slow_queries
+    )
 
 
 def _true(told: SlowQuery, again: "_Repeated") -> bool:
@@ -238,20 +252,15 @@ def _true(told: SlowQuery, again: "_Repeated") -> bool:
     costs = (told.rows_before, told.rows_during, told.ms_before, told.ms_during)
     if not all(isclose(a, b, rel_tol=1e-6) for a, b in zip(costs, (*seen.rows, *seen.ms), strict=True)):
         return False
-    if told.table is None:
-        return True
-    source, _, conditions = told.statement.partition(" WHERE ")
-    if not source.endswith(f" FROM `{told.table}`") or "SELECT" in conditions:
+    wanted = needs(told.statement)
+    if wanted is None:
+        return told.table is None
+    if (told.table, tuple(told.lookup_columns)) != (wanted.table, wanted.columns):
         return False
-    named = [conditions.lower().find(column) for column in told.lookup_columns]
-    if -1 in named or named != sorted(named):
-        return False
-    lists = facts.of("mysql_table_indexes", table=told.table)
     if told.lacks_index is None:
         return not again.all.of("mysql_table_indexes", table=told.table)
-    first = told.lookup_columns[0]
-    served = [any(columns[0] == first for columns in found.indexes.values()) for found in lists]
-    return bool(served) and served[-1] != told.lacks_index
+    met = [wanted.met(d.indexes.values()) for d in facts.of("mysql_table_indexes", table=told.table)]
+    return bool(met) and met[-1] != told.lacks_index
 
 
 def _tells_of(event: TimelineEvent, shown: Shown) -> bool:

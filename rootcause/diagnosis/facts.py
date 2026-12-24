@@ -348,7 +348,8 @@ def _pages(reading: Reading) -> dict[str, m.DigestStat]:
 
 
 def _reads_followers(row: m.DigestStat) -> bool:
-    return f"FROM `{FOLLOWERS}` WHERE `followee_id` = ?" in row.statement
+    """Not just any statement about that table: a slow one that the fan-out never runs delays no video."""
+    return row.statement.startswith("SELECT `follower_id` FROM") and queries.lookup(row.statement) == PAGE
 
 
 def _page_change(case: Casebook) -> tuple[queries.Change | None, tuple[str, ...]]:

@@ -37,9 +37,9 @@ def _explained(query: SlowQuery) -> list[str]:
     if query.lacks_index:
         lines.append(f"    没有索引能直接找到这些行，缺少的索引：{columns}")
     elif query.lacks_index is False:
-        lines.append(f"    {query.table} 上有可用的索引，原因不是缺索引")
+        lines.append(f"    {query.table} 已有能用上查询条件的索引，但没有判断它是否足够好")
     else:
-        lines.append("    没有检查它需要的索引")
+        lines.append("    不知道它是否缺少索引")
     return lines
 
 

@@ -18,6 +18,7 @@ PATHS = {
 }
 
 
+EXTRA_MS = 5000  # for all that is asked after the conclusion
 REFUTED = "被证据推翻："
 
 
@@ -40,10 +41,15 @@ def write(
 
 
 def _look_back(case: Casebook) -> list[str]:
-    """The conclusion stands. What is asked from here on only shows how it came about."""
-    timeline.gather(case)
+    """The conclusion stands. What is asked from here on only shows how it came about. The report must not be
+    late for it, so it gets little time."""
+    left = case.tools.budget.left().wall_ms
+    with case.tools.budget.at_most(min(EXTRA_MS, left // 2)):
+        timeline.gather(case)
+        queries.gather(case)
     known = case.look("change_log", minutes=60)
-    return timeline.omission(case) if known else ["没有查到变更记录，不知道故障前后改过什么"]
+    changes = timeline.omission(case) if known else ["没有查到变更记录，不知道故障前后改过什么"]
+    return [*changes, *queries.untold(case)]
 
 
 def conclude(

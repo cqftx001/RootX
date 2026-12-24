@@ -91,7 +91,7 @@ class Change:
 
     @property
     def rows(self) -> float:
-        """How many times as many. Less than one row counts as one."""
+        """How many times as many. Less than one row counts as one: three of them are no scan."""
         return self.during.rows / max(self.before.rows, 1)
 
     @property
@@ -130,6 +130,26 @@ def slow(case: Casebook) -> list[SlowQuery]:
     ids = [i for reading in readings for i in reading.evidence_ids]
     found.sort(key=lambda pair: (-pair[0].total_ms, pair[0].digest_id))
     return [_described(case, row, changed, ids) for row, changed in found]
+
+
+def gather(case: Casebook) -> None:
+    """Asks for the indexes of the tables that a slow statement reads, once the conclusion stands."""
+    for query in slow(case):
+        known = query.table in INVENTORY.tables and query.lacks_index is None
+        if known and case.tools.budget.left().calls > 0 and not case.missing("mysql_table_indexes"):
+            case.ask("mysql_table_indexes", table=query.table)
+
+
+def untold(case: Casebook) -> list[str]:
+    """MySQL only tells of the statements that take the most time, so one may be missing before or during."""
+    readings = statements(case)
+    if not readings:
+        return []
+    before, during = (reading.data for reading in readings)
+    lost = {row.digest_id for row in during.digests if row.executions} - {r.digest_id for r in before.digests}
+    if not (count := len(lost | {*during.unknown})):
+        return []
+    return [f"有 {count} 条 SQL 语句没有事故前后都能比较的读数，不知道它们是否变慢"]
 
 
 def _described(case: Casebook, row: m.DigestStat, changed: Change, ids: Iterable[str]) -> SlowQuery:

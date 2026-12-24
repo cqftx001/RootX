@@ -15,7 +15,10 @@ GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-wo
 FOLLOW_GROUP = "streamhub-feed-follow"
 LIKE_GROUP = "streamhub-like-write-behind"
 LATE = timedelta(seconds=10)  # for a like, as the lab has it
-FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
+FOLLOWER_PAGE = (  # of the fan-out
+    "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"
+    " AND `follower_id` > ? ORDER BY `follower_id`"
+)
 
 
 @dataclass(frozen=True)
@@ -26,6 +29,54 @@ class Fact:
     args: Any
     data: Any
     observed_at: datetime
+
+
+@dataclass(frozen=True)
+class Needs:
+    """What a statement asks of an index, worked out apart from the diagnosis."""
+
+    table: str
+    equal: tuple[str, ...]
+    columns: tuple[str, ...]  # these first, then the first range or what it sorts by
+
+    def met(self, indexes: Iterable[list[str]]) -> bool:
+        leading = {columns[0] for columns in indexes}
+        return bool(leading & set(self.equal or self.columns[:1]))
+
+
+def needs(statement: str) -> Needs | None:
+    """Read word by word. None: not one table and conditions that all have to hold."""
+    words = statement.split()
+    if words.count("SELECT") != 1 or "WHERE" not in words:
+        return None
+    where = words.index("WHERE")
+    if words[0] != "SELECT" or words[where - 2] != "FROM":
+        return None
+    equal, ranges, order = [], [], []
+    rest = ["AND", *words[where + 1 :]]
+    while rest and rest[0] == "AND":
+        column, sign, value = (*rest[1:4], "", "", "")[:3]
+        if (sign, value) in (("=", "?"), ("IN", "(...)")):
+            equal.append(_plain(column))
+        elif sign in ("<", "<=", ">", ">=") and value == "?":
+            ranges.append(_plain(column))
+        else:
+            return None
+        rest = rest[4:]
+    if rest[:2] == ["ORDER", "BY"]:
+        end = rest.index("LIMIT") if "LIMIT" in rest else len(rest)
+        order = [_plain(word) for word in rest[2:end] if word not in (",", "ASC", "DESC")]
+        rest = rest[end:]
+    if rest and (rest[0] != "LIMIT" or set("".join(rest[1:])) - set("?,")):
+        return None
+    if not all(name.isidentifier() for name in (*equal, *ranges, *order)):
+        return None
+    columns = tuple(dict.fromkeys([*equal, *(ranges[:1] or order)]))
+    return Needs(_plain(words[where - 1]), tuple(equal), columns)
+
+
+def _plain(word: str) -> str:
+    return word.strip("`") if word.startswith("`") else word.lower()
 
 
 @dataclass(frozen=True)

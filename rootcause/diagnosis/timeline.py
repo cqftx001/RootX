@@ -15,7 +15,6 @@ from rootcause.tools import models as m
 
 LASTING = f.OUTAGE_LIMIT // timedelta(seconds=m.METRIC_GRID) + 1  # samples; what is shorter may be a restart
 MAX_CHANGES = 10  # the newest ones
-EXTRA_MS = 5000  # for all that only the timeline needs
 type Abnormal = Callable[[float], bool]
 
 
@@ -34,19 +33,17 @@ class Onset:
 
 def gather(case: Casebook) -> None:
     """Asks what only the timeline needs, once the conclusion stands: the log of changes, and enough to know
-    the start of the first anomaly within ten seconds. A rate only shows it within forty. The report must not
-    be late for it, so it gets little time."""
-    left = case.tools.budget.left().wall_ms
-    with case.tools.budget.at_most(min(EXTRA_MS, left // 2)):
-        _ask(case, "change_log", minutes=60)
-        group = likes.GROUP if case.incident.symptom == "like_gap" else f.GROUP
-        found = onsets(case)
-        if found and all(onset.metric in m.RATES for onset in found):
-            _ask(case, "prom_query_range", **f.series_args("group_lag", group, case.incident.window))
-        for onset in onsets(case):
-            if onset.after is None:  # it was there when the window opened, so when did it begin?
-                args = f.series_args(onset.metric, onset.subject, case.incident.baseline)
-                _ask(case, "prom_query_range", **args)
+    the start of the first anomaly within ten seconds. A rate only shows it within forty."""
+    _ask(case, "change_log", minutes=60)
+    group = likes.GROUP if case.incident.symptom == "like_gap" else f.GROUP
+    found = onsets(case)
+    if found and all(onset.metric in m.RATES for onset in found):
+        _ask(case, "prom_query_range", **f.series_args("group_lag", group, case.incident.window))
+    for onset in onsets(case):
+        if onset.after is None:  # it was there when the window opened, so when did it begin?
+            _ask(
+                case, "prom_query_range", **f.series_args(onset.metric, onset.subject, case.incident.baseline)
+            )
 
 
 def _ask(case: Casebook, tool: str, **args: object) -> None:

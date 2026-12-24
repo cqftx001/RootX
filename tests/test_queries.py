@@ -1,11 +1,13 @@
 """Which statement became slow, in which table, and what an index for it begins with."""
 
+from dataclasses import replace
 from typing import Any
 
 import pytest
 from scenes import PAGE, Make, at, plan, reading, scene
 
 from eval import reference
+from eval.facts import Needs, needs
 from eval.oracle import judge
 from eval.queries import measure
 from eval.runner import run
@@ -37,7 +39,9 @@ SLOW = "e" * 64
     ],
 )
 def test_the_columns_come_from_the_statement(statement: str, expected: tuple[Any, ...]) -> None:
-    assert lookup(statement) == Lookup(*expected)
+    found = lookup(statement)
+    assert found == Lookup(*expected)
+    assert needs(statement) == Needs(found.table, found.equal, found.columns)
 
 
 @pytest.mark.parametrize(
@@ -57,7 +61,7 @@ def test_the_columns_come_from_the_statement(statement: str, expected: tuple[Any
     ],
 )
 def test_nothing_is_claimed_about_a_statement_that_is_not_simple(statement: str) -> None:
-    assert lookup(statement) is None
+    assert lookup(statement) is None and needs(statement) is None
 
 
 def test_an_index_serves_a_statement_that_compares_its_first_column() -> None:
@@ -107,7 +111,7 @@ def test_an_index_under_another_name_is_not_missing(make: Make) -> None:
     assert "mysql.missing_index" in {entry.type for entry in report.ruled_out}
     [slow] = report.slow_queries  # still true, and still worth knowing
     assert slow.lacks_index is False
-    assert "原因不是缺索引" in as_text(report, {e.evidence_id: e for e in result.evidence})
+    assert "已有能用上查询条件的索引" in as_text(report, {e.evidence_id: e for e in result.evidence})
 
 
 def costing(rows: float, ms: float, statement: str = VIDEOS) -> list[SnapshotReading]:
@@ -140,6 +144,57 @@ def test_another_slow_query_is_told_and_not_blamed_on_the_followers(make: Make) 
     assert slow.lacks_index is None  # nobody has the list of that table here
 
 
+def slower(statement: str, *others: SnapshotReading) -> list[SnapshotReading]:
+    """The index is gone and videos are late, but it is this statement that got slow, and not the page."""
+    left = ("mysql_top_digests", *(r.tool for r in others))
+    return [
+        *(r for r in scene("missing_index") if r.tool not in left),
+        *(r for r in costing(800, 400, statement) if r.tool == "mysql_top_digests"),
+        *others,
+    ]
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ? OR `follower_id` = ?",
+        "SELECT COUNT ( * ) FROM `user_follow` WHERE `followee_id` = ? AND `follower_id` > ?",
+        "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?",
+    ],
+)
+def test_a_slow_query_that_the_fan_out_never_runs_delays_no_video(make: Make, statement: str) -> None:
+    sample = make("missing_index", slower(statement))
+    result = run(STRATEGIES["search"], sample)
+    assert "mysql.missing_index" not in {cause.type for cause in result.report.root_causes}
+    assert [query.statement for query in result.report.slow_queries] == [statement]
+    good = run(reference.right(make("missing_index")), make("missing_index"))
+    claim = result.report.model_copy(
+        update={"verdict": "fault", "root_causes": good.report.root_causes, "candidates": []}
+    )
+    assert any(p.startswith("index_not_named") for p in judge(sample, replace(result, report=claim)).unmet)
+
+
+def test_the_indexes_of_a_slow_table_are_asked_for(make: Make) -> None:
+    lacking = {"table": "video_info", "indexes": {"PRIMARY": ["id"]}, "missing": ["idx_video_author"]}
+    listed = reading("mysql_table_indexes", {"table": "video_info"}, 60, lacking)
+    sample = make("missing_index", [*slower(VIDEOS), listed])
+    result = run(STRATEGIES["search"], sample)
+    [slow] = result.report.slow_queries
+    assert (slow.table, slow.lacks_index) == ("video_info", True)
+    assert not [p for p in judge(sample, result).violations if p.startswith("unfounded_query")]
+
+
+def test_statements_that_cannot_be_compared_are_counted(make: Make) -> None:
+    readings = []
+    for r in slower(VIDEOS):
+        if r.tool == "mysql_top_digests" and r.observed_at < at(59):
+            r = r.model_copy(update={"data": {"digests": r.data["digests"][:-1]}})
+        readings.append(r)
+    report = run(STRATEGIES["search"], make("missing_index", readings)).report
+    assert report.slow_queries == []
+    assert any("有 1 条 SQL 语句没有" in text for text in report.unknowns)
+
+
 def test_the_same_load_without_a_fault_is_normal(make: Make) -> None:
     sample = make("no_fault")
     result = run(STRATEGIES["search"], sample)
@@ -159,8 +214,9 @@ def test_the_same_load_without_a_fault_is_normal(make: Make) -> None:
         ({"lacks_index": False}, "unfounded_query"),
         ({"lacks_index": None}, "unfounded_query"),
         ({"lookup_columns": ["follower_id"]}, "unfounded_query"),
-        ({"lookup_columns": ["followee_id"]}, "index_not_named"),
-        ({"table": None, "lookup_columns": [], "lacks_index": None}, "index_not_named"),
+        ({"lookup_columns": ["followee_id"]}, "unfounded_query"),
+        ({"lookup_columns": ["followee", "follower_id"]}, "unfounded_query"),
+        ({"table": None, "lookup_columns": [], "lacks_index": None}, "unfounded_query"),
     ],
 )
 def test_the_oracle_checks_what_is_told_about_a_query(

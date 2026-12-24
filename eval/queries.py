@@ -23,7 +23,7 @@ from rootcause.tools.toolbox import Toolbox
 @dataclass(frozen=True)
 class Measured:
     page: queries.Change | None  # of the busiest variant of the query that reads the followers
-    executions: tuple[int, int]
+    executions: tuple[int | str, int] | None  # None: it is not among the statements that MySQL told of
     slow: list[SlowQuery]
 
 
@@ -49,8 +49,8 @@ def measure(sample: Sample) -> Measured:
     ]
     page = max(rows[1].values(), key=lambda d: d.executions, default=None)
     if page is None:
-        return Measured(None, (0, 0), queries.slow(case))
-    ran = rows[0][page.digest_id].executions if page.digest_id in rows[0] else 0
+        return Measured(None, None, queries.slow(case))
+    ran = rows[0][page.digest_id].executions if page.digest_id in rows[0] else "?"
     return Measured(queries.change(case, page.digest_id), (ran, page.executions), queries.slow(case))
 
 
@@ -74,17 +74,21 @@ def main() -> int:
         truth = json.loads((folder / "truth.json").read_text(encoding="utf-8"))
         dropped = {factor["target"] for factor in truth["injected_factors"] if factor["type"] == INDEX}
         found = measure(sample)
-        missing = [named(query) or f"none for {query.statement[:60]}" for query in found.slow]
+        missing = [name for query in found.slow if (name := named(query))]
         cost = "not in both windows"
         if page := found.page:
             rows, ms = (page.before.rows, page.during.rows), (page.before.ms, page.during.ms)
             cost = f"{rows[0]:.0f} -> {rows[1]:.0f}  {ms[0]:.2f} -> {ms[1]:.2f}"
         right = set(missing) == dropped and len(missing) == len(dropped)
         wrong += not right
-        ran = f"{found.executions[0]} -> {found.executions[1]}"
+        ran = " -> ".join(map(str, found.executions)) if found.executions else "not seen"
         print(f"{name:<7} {ran:<13} {cost:<36} {', '.join(missing) or '-'}{'' if right else '  WRONG'}")
+        for query in found.slow:
+            if not query.lacks_index:
+                print(f"        slow for another reason, or nobody knows: {query.statement[:80]}")
         if sample.case in CONTROLS:
             judged = judge(sample, run(STRATEGIES["search"], sample))
+            wrong += not judged.passed
             print(f"        the diagnosis says {judged.verdict}, {'right' if judged.passed else 'wrong'}")
     print(f"{wrong} wrong")
     return bool(wrong)
