@@ -25,7 +25,7 @@ def _told(event: TimelineEvent) -> str:
         when = f"最晚 {when}"
     what = f"变更 {event.subject}，{event.description}" if event.kind == "change" else event.description
     if event.kind == "anomaly":
-        what += f"（{event.subject}）"
+        what += f"（{event.subject}）" + (f"，至少持续到 {event.until:%H:%M:%S}" if event.until else "")
     return f"{when} {what}" + (f"（{RELATION[event.relation]}）" if event.relation else "")
 
 

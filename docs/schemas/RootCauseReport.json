@@ -418,10 +418,56 @@
           "default": null,
           "title": "After"
         },
+        "until": {
+          "anyOf": [
+            {
+              "format": "date-time",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Until"
+        },
         "open_start": {
           "default": false,
           "title": "Open Start",
           "type": "boolean"
+        },
+        "metric": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Metric"
+        },
+        "state": {
+          "anyOf": [
+            {
+              "enum": [
+                "published",
+                "followed",
+                "undelivered",
+                "pull_entry_missing",
+                "like_unconfirmed",
+                "like_unstored"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "State"
         },
         "subject": {
           "minLength": 1,
@@ -570,6 +616,12 @@
       },
       "title": "Timeline",
       "type": "array"
+    },
+    "omitted_changes": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Omitted Changes",
+      "type": "integer"
     },
     "impact": {
       "$ref": "#/$defs/Impact"

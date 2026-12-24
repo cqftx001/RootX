@@ -1,7 +1,7 @@
 """What the cited evidence shows, worked out from the tool results. The agent's skills, thresholds and
 summaries are not used: a mistake in them must not be able to confirm itself."""
 
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from statistics import fmean
@@ -14,7 +14,6 @@ from rootcause.tools import models as m
 GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
 FOLLOW_GROUP = "streamhub-feed-follow"
 LIKE_GROUP = "streamhub-like-write-behind"
-TARGETS = (WORKER, GROUP, TOPIC, LIKE_GROUP)  # whose metrics can show an anomaly
 LATE = timedelta(seconds=10)  # for a like, as the lab has it
 FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
 
@@ -27,6 +26,17 @@ class Fact:
     args: Any
     data: Any
     observed_at: datetime
+
+
+@dataclass(frozen=True)
+class Shown:
+    """An anomaly as the samples show it: first seen at ``at``, and begun after ``after``."""
+
+    metric: str
+    target: str
+    at: datetime
+    after: datetime | None
+    until: datetime | None  # None: to the end of the window
 
 
 class Facts:
@@ -86,17 +96,11 @@ class Facts:
         there = window.end - end < step and all(at in samples and at >= window.start for at in wanted)
         return [samples[at] for at in wanted] if there else []
 
-    def anomalies(self, target: str, known: "Facts") -> list[tuple[datetime, datetime | None]]:
-        """For each metric of the target that is abnormal until the end of the window, for ten seconds at
-        least: the first sample of that, and a time at which it had not begun. What is normal is taken from
-        ``known``, all that the run has seen."""
-        metrics = {
-            f.args.metric
-            for f in self._facts
-            if f.tool == "prom_query_range" and f.args.target == target and f.data.samples
-        }
-        shown = [self._lasting(metric, target, known) for metric in sorted(metrics)]
-        return [found for found in shown if found]
+    def anomalies(self, known: "Facts") -> list[Shown]:
+        """For each metric every time that it was abnormal for ten seconds or more, during the incident or
+        into it. What is normal is taken from ``known``, all that the run has seen."""
+        metrics = {(f.args.metric, f.args.target) for f in self._facts if f.tool == "prom_query_range"}
+        return [shown for metric, target in sorted(metrics) for shown in self._lasting(metric, target, known)]
 
     def usual(self, metric: str, target: str) -> list[float]:
         """What was normal. Nothing, if a fifth of the samples is missing: a few do not show it."""
@@ -106,13 +110,11 @@ class Facts:
 
     @property
     def changes(self) -> list[m.Change]:
-        """Of the last hour, the newest first."""
-        logs = [f for f in self._facts if f.tool == "change_log"]
-        found = {(c.at, c.service, c.kind, c.summary): c for f in logs for c in f.data.changes}
-        hour = self._as_of - timedelta(minutes=60)
-        return [found[key] for key in sorted(found, reverse=True) if key[0] >= hour]
+        """The newest first, as they were logged."""
+        logs = [f.data.changes for f in self._facts if f.tool == "change_log"]
+        return max(logs, key=len, default=[])
 
-    def _lasting(self, metric: str, target: str, known: "Facts") -> tuple[datetime, datetime | None] | None:
+    def _lasting(self, metric: str, target: str, known: "Facts") -> Iterator[Shown]:
         usual, arrivals = known.usual(metric, target), known.usual("produce_rate", TOPIC)
         limits = {
             "service_up": lambda v: v == 0,
@@ -131,22 +133,23 @@ class Facts:
             for sample in f.data.samples
             if sample.at <= self._incident.window.end
         }
-        run: list[datetime] = []
-        fine: datetime | None = None
-        for at in sorted(samples):
-            if not wrong(samples[at]):
-                run, fine = [], at
-            elif run and at - run[-1] > timedelta(seconds=m.METRIC_GRID):
-                run = [at]  # what happened in the gap is not known
-            else:
-                run.append(at)
-        if not run or run[-1] - run[0] < LATE:
-            return None
-        if self._incident.window.end - run[-1] >= timedelta(seconds=m.METRIC_GRID):
-            return None  # nobody has seen the end
+        window, step = self._incident.window, timedelta(seconds=m.METRIC_GRID)
         # A scrape is up to five seconds old, and a rate is the average of thirty more.
-        blur = 35 if metric.endswith("_rate") else 5
-        return run[0], fine and fine - timedelta(seconds=blur)
+        blur = timedelta(seconds=35 if metric.endswith("_rate") else 5)
+        fine: datetime | None = None
+        run: list[datetime] = []
+        for at in [*sorted(samples), None]:
+            goes_on = at is not None and wrong(samples[at]) and (not run or at - run[-1] <= step)
+            if run and not goes_on:  # recovered, unknown for a while, or the last sample
+                if run[-1] - run[0] >= LATE and run[-1] >= window.start:
+                    until = run[-1] if window.end - run[-1] >= step else None
+                    yield Shown(metric, target, run[0], fine and fine - blur, until)
+                run = []
+            if at is not None:
+                if wrong(samples[at]):
+                    run.append(at)
+                else:
+                    fine = at
 
     @property
     def looked_lately(self) -> bool:

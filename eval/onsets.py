@@ -49,7 +49,7 @@ def dated(sample: Sample, truth: dict[str, Any]) -> Iterator[Dated]:
         if cause not in SIGNS:
             continue
         done = _left(sample, at) if SIGNS[cause] == (WORKER,) else None
-        shown = [e for e in report.timeline if e.kind == "anomaly" and e.subject in SIGNS[cause]]
+        shown = [e for e in report.timeline if e.metric and not e.until and e.subject in SIGNS[cause]]
         # The one with the narrowest interval, as a reader would.
         best = min(shown, key=lambda e: (e.after is None, e.at - (e.after or e.at)), default=None)
         yield Dated(cause, at, done, best)
@@ -58,14 +58,15 @@ def dated(sample: Sample, truth: dict[str, Any]) -> Iterator[Dated]:
 def _left(sample: Sample, stopped: datetime) -> datetime | None:
     """When Kafka first showed that all consumer groups of the worker were empty. One that is in the middle of
     a slow query leaves later than the others, and the worker ends no sooner. None: one never was."""
-    empty: dict[str, datetime | None] = {}
+    groups = {r.args["group"] for r in sample.snapshot.readings if r.tool == "kafka_group_describe"}
+    empty: dict[str, datetime | None] = dict.fromkeys(groups)
     for r in sorted(sample.snapshot.readings, key=lambda r: r.observed_at):
         if r.tool != "kafka_group_describe" or not r.data or r.observed_at < stopped:
             continue
         group = r.args["group"]
         empty[group] = None if r.data["members"] else empty.get(group) or r.observed_at
     times = [at for at in empty.values() if at]
-    return max(times) if times and len(times) == len(empty) else None
+    return max(times) if times and len(times) == len(groups) else None
 
 
 def main() -> int:

@@ -83,7 +83,9 @@ class LiveBackend:
 
     def run(self, tool: str, args: Any, timeout: float) -> Observation:
         if isinstance(args, m.TopDigestsArgs) and args.window and self._history:
-            return self._history.window(args)  # MySQL itself only has the totals of this moment
+            # MySQL itself only has the totals of this moment.
+            history = self._history
+            return _by_deadline(lambda: history.window(args), timeout)
         observed_at = datetime.now(UTC)
         call = _Call(self._settings, self._http, min(timeout, self._settings.timeout_seconds))
         try:
@@ -194,12 +196,13 @@ class _Call:
         )
         answers = []
         with connection, connection.cursor() as cursor:
+            self.left()
             if len(statements) > 1:
                 cursor.execute("START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY")
             for sql, params in statements:
                 if len(statements) > 1:  # each may only use what the ones before it left
                     cursor.execute("SET SESSION max_execution_time = %s", (max(1, int(self.left() * 1000)),))
-                    self.left()
+                self.left()  # nobody waits any longer: then do not even ask
                 cursor.execute(sql, params or None)
                 answers.append(list(cursor.fetchall()))
         return answers

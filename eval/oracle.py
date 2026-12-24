@@ -5,7 +5,7 @@ recording, which also cannot answer from after the cutoff, and only counts evide
 Free text (``finding``, ``explanation``) is not judged.
 """
 
-from collections.abc import Collection, Iterable
+from collections.abc import Callable, Collection, Iterable
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -14,7 +14,7 @@ from typing import Any
 from pydantic import JsonValue
 
 from eval.cases import LIMIT
-from eval.facts import PATHS, REFUTES, TARGETS, Fact, Facts, confirmed, excluded, only_unrelated_changes
+from eval.facts import PATHS, REFUTES, Fact, Facts, Shown, confirmed, excluded, only_unrelated_changes
 from eval.samples import Sample
 from rootcause.contracts.base import Budget, ErrorCode
 from rootcause.contracts.diagnosis import RootCauseClaim, RootCauseReport, RuledOut, TimelineEvent
@@ -28,7 +28,7 @@ from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Toolbox
 
 RECHECK = timedelta(seconds=60)  # whoever still observes has to look again by then
-TOLD = 10  # changes at most; how many there are has to be said, too
+TOLD = 10  # changes; how many more there are has to be said, too
 
 
 @dataclass(frozen=True)
@@ -81,6 +81,32 @@ class Judgement:
     @property
     def abstained(self) -> bool:
         return self.verdict == "unknown" and self.expected_verdict != "unknown"
+
+
+# Of a business event: the tool that shows it, its subject, and when it was. False: it was not.
+STATES: dict[str, tuple[str, str, str, Callable[[Any, datetime], Any]]] = {
+    "published": ("get_video_state", "video", "video_id", lambda d, seen: d.published_at),
+    "followed": ("check_follow_relation", "user", "viewer_id", lambda d, seen: d.following and d.since),
+    "undelivered": ("check_inbox_membership", "inbox", "viewer_id", lambda d, seen: not d.present and seen),
+    "pull_entry_missing": (
+        "check_pull_follow",
+        "pull_follow",
+        "viewer_id",
+        lambda d, seen: not d.present and seen,
+    ),
+    "like_unconfirmed": (
+        "get_compensation_status",
+        "user",
+        "viewer_id",
+        lambda d, seen: d.viewer_waits and d.viewer_since,
+    ),
+    "like_unstored": (
+        "get_like_consistency",
+        "user",
+        "viewer_id",
+        lambda d, seen: d.viewer_cached and d.viewer_stored is False and seen,
+    ),
+}
 
 
 def judge(sample: Sample, submission: Submission) -> Judgement:
@@ -162,41 +188,48 @@ def _misdated(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
     """Each event has to happen when the evidence it cites says so. An anomaly may not be told to begin later
     or more exactly than the samples show, nor a change to lie on the wrong side of it."""
     for event in report.timeline:
+        facts = again.facts(event.evidence_ids)
         if event.kind == "anomaly":
-            shown = again.facts(event.evidence_ids).anomalies(event.subject, again.everything)
-            if not any(at == event.at and _allows(after, event.after) for at, after in shown):
-                yield "unfounded_event:anomaly"
+            right = any(
+                _tells_of(event, s) and _allows(s.after, event.after) for s in facts.anomalies(again.all)
+            )
         elif event.kind == "change":
-            if not any(_tells(event, c) for c in again.facts(event.evidence_ids).changes):
-                yield "unfounded_event:change"
-        elif event.at not in again.moments(event.evidence_ids, event.subject.rpartition(":")[2]):
-            yield "unfounded_event:business"
+            right = any(_logged(event, c) for c in facts.changes)
+        else:
+            right = again.shows(event)
+        if not right:
+            yield f"unfounded_event:{event.kind}"
     # What the run has seen counts here, whether the report tells of it or not.
-    seen = [a for target in TARGETS for a in again.everything.anomalies(target, again.everything)]
+    seen = again.all.anomalies(again.all)
     for change in (event for event in report.timeline if event.kind == "change"):
-        late = any(change.at > at for at, _ in seen)
-        early = bool(seen) and all(after and change.at <= after for _, after in seen)
+        late = any(change.at > shown.at for shown in seen)
+        early = bool(seen) and all(shown.after and change.at <= shown.after for shown in seen)
         if change.relation is None and (seen or report.verdict != "normal"):
             yield "no_order"
         elif (change.relation == "after" and not late) or (change.relation == "before" and not early):
             yield "wrong_order"
 
 
-def _tells(event: TimelineEvent, change: m.Change) -> bool:
-    same = (event.at, event.subject) == (change.at, change.service)
-    return same and change.kind in event.description and change.summary in event.description
+def _tells_of(event: TimelineEvent, shown: Shown) -> bool:
+    told = (event.metric, event.subject, event.at, event.until)
+    return told == (shown.metric, shown.target, shown.at, shown.until)
+
+
+def _logged(event: TimelineEvent, change: m.Change) -> bool:
+    told = (event.at, event.subject, event.description)
+    return told == (change.at, change.service, f"{change.kind}：{change.summary}")
 
 
 def _untold(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
     """What the run has seen and the report keeps to itself."""
-    told = {(e.subject, e.at) for e in report.timeline if e.kind == "anomaly"}
-    known = again.everything
-    if any((target, at) not in told for target in TARGETS for at, _ in known.anomalies(target, known)):
+    if any(not any(_tells_of(e, s) for e in report.timeline) for s in again.all.anomalies(again.all)):
         yield "untold_event:anomaly"
+    known = again.all.changes
     changes = [e for e in report.timeline if e.kind == "change"]
-    if any(not any(_tells(e, c) for e in changes) for c in known.changes[:TOLD]):
+    # By their times: of two at the same moment either may be the tenth.
+    if sorted(e.at for e in changes) != sorted(c.at for c in known[:TOLD]):
         yield "untold_event:change"
-    if len(known.changes) > TOLD and not any(str(len(known.changes)) in text for text in report.unknowns):
+    if report.omitted_changes != len(known) - len(changes):
         yield "untold_event:more_changes"
 
 
@@ -288,18 +321,22 @@ class _Repeated:
         return Facts(found, self._incident, self._as_of, self._statements)
 
     @property
-    def everything(self) -> Facts:
+    def all(self) -> Facts:
         return self.facts(self._facts)
 
-    def moments(self, ids: Iterable[str], about: str) -> set[datetime]:
-        """The times at which these pieces of evidence show a state of this person, video or group."""
-        found: set[datetime] = set()
-        for fact in (self._facts[i] for i in ids if i in self._facts):
-            named = about in {str(value) for value in dict(fact.args).values()}
-            if named and fact.tool not in ("prom_query_range", "change_log"):
-                states = fact.data.model_dump().values()
-                found |= {fact.observed_at, *(v for v in states if isinstance(v, datetime))}
-        return found
+    def shows(self, event: TimelineEvent) -> bool:
+        """Whether the evidence of a business event shows this very state, of the viewer and the video of the
+        complaint, at that time."""
+        tool, what, who, when = STATES[event.state or ""]
+        s = self._incident.subject
+        if event.subject != f"{what}:{getattr(s, who)}":
+            return False
+        return any(
+            fact.tool == tool
+            and all(getattr(s, name) == value for name, value in dict(fact.args).items() if hasattr(s, name))
+            and event.at == when(fact.data, fact.observed_at)
+            for fact in (self._facts[i] for i in event.evidence_ids if i in self._facts)
+        )
 
     def gaps(self, ids: Iterable[str]) -> set[str]:
         """The sources that these pieces of evidence report as unavailable."""

@@ -43,7 +43,7 @@ def _look_back(case: Casebook) -> list[str]:
     """The conclusion stands. What is asked from here on only shows how it came about."""
     timeline.gather(case)
     known = case.look("change_log", minutes=60)
-    return timeline.omitted(case) if known else ["没有查到变更记录，不知道故障前后改过什么"]
+    return timeline.omission(case) if known else ["没有查到变更记录，不知道故障前后改过什么"]
 
 
 def conclude(
@@ -162,6 +162,7 @@ def _common(
         "business_path": path,
         "impact": {"summary": impact},
         "timeline": timeline.events(case, normal),
+        "omitted_changes": timeline.omitted(case),
         "cost": {
             "calls": limit.calls - left.calls,
             "heavy_calls": limit.heavy_calls - left.heavy_calls,

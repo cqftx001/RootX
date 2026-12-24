@@ -125,13 +125,30 @@ def test_two_windows_are_one_series(make: Make, monkeypatch: pytest.MonkeyPatch)
     def onset(before: list[tuple[int, float]], during: list[tuple[int, float]]) -> timeline.Onset | None:
         case, pair = windows_apart(sample, before, during)
         monkeypatch.setattr(timeline.f, "series", lambda *args: pair)
-        return timeline._onset(case, "service_up", WORKER, "down", lambda v: v == 0)
+        return next(iter(timeline._of(case, "service_up", WORKER, "down", lambda v: v == 0)), None)
 
     # The time between them is a gap like any other.
     apart = onset([(0, 1), (5, 0), (10, 0)], [(30, 0), (35, 0), (40, 0)])
     assert apart and (apart.after, apart.at) == (at(0 - m.SCRAPE_SECONDS), at(30))
     # A sample that is in both counts once.
     assert onset([(0, 1), (5, 1), (10, 0)], [(10, 0), (15, 0)]) is None
+
+
+def test_an_anomaly_that_was_over_for_a_while_counts(make: Make) -> None:
+    """Down from 30 to 40, up at 45, down again. A change at 39 came after the first time."""
+    twice = samples("service_up", WORKER, lambda t: float(t < 30 or t == 45))
+    kept = [r for r in with_series("worker_down", twice) if r.tool != "change_log"]
+    sample = make("worker_down", [*kept, changed(39)])
+    good = run(STRATEGIES["search"], sample)
+    assert judge(sample, good).passed
+    downs = [e for e in good.report.timeline if e.metric == "service_up"]
+    assert [(e.at, e.until) for e in downs] == [(at(30), at(40)), (at(50), None)]
+    [change] = [e for e in good.report.timeline if e.kind == "change"]
+    assert change.relation == "after"
+    text = as_text(good.report, {e.evidence_id: e for e in good.evidence})
+    assert "worker 停止响应（streamhub-worker），至少持续到 10:00:40" in text
+    rest = [e.model_dump() for e in good.report.timeline if e != downs[0]]
+    assert "untold_event:anomaly" in judge(sample, reference._with(good, timeline=rest)).unmet
 
 
 def test_a_rate_looks_back(make: Make) -> None:
@@ -276,6 +293,9 @@ def test_a_misdated_event_is_caught(make: Make) -> None:
     assert retold(sample, good, "change", relation="unclear") == ()
     assert retold(sample, good, "change", relation=None) == ("no_order",)
     assert retold(sample, good, "change", subject="mysql") == ("unfounded_event:change",)
+    assert retold(sample, good, "business", state="published") == ("unfounded_event:business",)
+    twisted = "deploy：static files were not touched"
+    assert retold(sample, good, "change", description=twisted) == ("unfounded_event:change",)
     assert retold(sample, good, "change", description="schema：index dropped") == ("unfounded_event:change",)
     assert retold(sample, good, "business", subject="video:4") == ("unfounded_event:business",)
 
@@ -289,8 +309,15 @@ def test_nothing_that_was_seen_is_kept_back(make: Make) -> None:
     assert any("12 条变更" in text for text in good.report.unknowns)
     silent = judge(sample, reference._with(good, timeline=[]))
     assert {"untold_event:anomaly", "untold_event:change"} <= set(silent.unmet) and not silent.passed
-    quiet = [text for text in good.report.unknowns if "12 条变更" not in text]
-    assert judge(sample, reference._with(good, unknowns=quiet)).unmet == ("untold_event:more_changes",)
+    assert judge(sample, reference._with(good, omitted_changes=0)).unmet == ("untold_event:more_changes",)
+
+
+def test_changes_at_the_same_moment_may_come_in_any_order(make: Make) -> None:
+    kept = [r for r in scene("worker_down") if r.tool != "change_log"]
+    entry = {"at": at(-600).isoformat(), "kind": "deploy", "summary": "static files"}
+    many = {"changes": [entry | {"service": f"streamhub-{i % 7}"} for i in range(12)]}
+    sample = make("worker_down", [*kept, reading("change_log", {"minutes": 120}, 55, many)])
+    assert judge(sample, run(STRATEGIES["search"], sample)).passed
 
 
 def test_a_few_samples_do_not_show_what_was_normal(make: Make) -> None:
