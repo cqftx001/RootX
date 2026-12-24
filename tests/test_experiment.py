@@ -553,6 +553,42 @@ def test_likes_need_the_videos_of_pull_authors() -> None:
     assert (feed.group, feed.rate) == ("streamhub-feed-fanout", 5)
 
 
+def test_likes_go_along_only_where_both_can_suffer() -> None:
+    assert Params.parse(["likes_too=2"]).likes_too == 2
+    for wrong in ({"likes_too": -1}, {"likes_too": 2, "mode": "PULL"}):
+        with pytest.raises(ValueError, match="likes_too"):
+            Params(**wrong)
+    with pytest.raises(ValueError, match="likes_too"):
+        experiment.Run("publish_surge", Params(likes_too=2), nothing)
+
+
+@pytest.mark.parametrize(
+    ("likes", "validity"),
+    [
+        ({}, "effective"),
+        ({"symptom": BASELINE}, "environment_failure"),  # they went on as if nothing had happened
+        ({"baseline": stage(delay_p95=20)}, "environment_failure"),
+        ({"recovered": stage(delay_p95=20)}, "environment_failure"),
+    ],
+)
+def test_one_cause_has_to_reach_both_paths(
+    fault: FakeFault, monkeypatch: pytest.MonkeyPatch, likes: dict[str, Stage], validity: str
+) -> None:
+    dead = stage(delay_p95=50, consume_rate=0, min_members=0, max_members=0, lag_at_end=80)
+    beside = {"baseline": BASELINE, "symptom": dead, "recovered": BASELINE} | likes
+    monkeypatch.setattr(experiment, "LikeTraffic", FakeTraffic)
+
+    def measure(self: experiment.Run, name: str, *_: object) -> Stage:
+        self.like_stages[name] = beside[name]
+        return LATE[name]
+
+    monkeypatch.setattr(experiment.Run, "_stage", measure)
+    truth = experiment.Run("worker_down", Params(likes_too=2), nothing).execute()
+    assert truth["validity"] == validity
+    assert (truth["also_affected"].keys() == {"likes"}) is (validity == "effective")
+    assert experiment.quarantine_file().exists() is ("recovered" in likes)
+
+
 def test_unsent_likes_are_told_from_a_dead_worker() -> None:
     unsent, dead = LikeDispatchPending(), WorkerDown("streamhub-like-write-behind")
     nothing_sent = stage(delay_p95=57, produce_rate=0, consume_rate=0)

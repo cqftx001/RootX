@@ -194,6 +194,10 @@ class Facts:
         metrics = {(f.args.metric, f.args.target) for f in self._facts if f.tool == "prom_query_range"}
         return [shown for metric, target in sorted(metrics) for shown in self._lasting(metric, target, known)]
 
+    @property
+    def compared_from(self) -> datetime:
+        return self._incident.baseline.start
+
     def usual(self, metric: str, target: str) -> list[float]:
         """What was normal. Nothing, if a fifth of the samples is missing: a few do not show it."""
         found = self.before(metric, target)
@@ -746,8 +750,31 @@ def only_unrelated_changes(kind: str, facts: Facts) -> bool:
     return bool(entries) and CHANGES.get(kind) not in entries
 
 
+def _restart_did_no_harm(f: Facts) -> bool:
+    """The restart is in the log, from before all that is compared. After it the group had members and kept up
+    with what arrived, and it did not become slower when the trouble began."""
+    entries = [change.at for change in f.changes if (change.service, change.kind) == (WORKER, "restart")]
+    arrived, consumed = f.usual("produce_rate", TOPIC), f.usual("consume_rate", GROUP)
+    if not entries or not arrived or not consumed or not _group_has_members(f):
+        return False
+    kept_up = fmean(consumed) >= 0.8 * fmean(arrived) > 0
+    return max(entries) < f.compared_from and kept_up and _at_least(f.ratio("consume_rate", GROUP), 1)
+
+
 # What a report has to cite to reject an explanation that fits at first sight.
-REFUTES: dict[tuple[str, str], Check] = {("traffic.surge", TOPIC): _consumes_less_or_nothing}
+REFUTES: dict[tuple[str, str], Check] = {
+    ("traffic.surge", TOPIC): _consumes_less_or_nothing,
+    ("kafka.consumer_down", WORKER): _restart_did_no_harm,
+}
+
+
+def _videos_pile_up(f: Facts) -> bool:
+    groups = f.of("kafka_group_describe", group=GROUP)
+    return any(d.members == 0 and sum(p.lag for p in d.partitions) for d in groups)
+
+
+# By business path: what shows that the stopped worker keeps something waiting there, too.
+SUFFERS: dict[str, Check] = {"B1": _videos_pile_up, "B2": _likes_pile_up}
 
 
 def confirmed(rules: Rules, facts: Facts) -> bool:

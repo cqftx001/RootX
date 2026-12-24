@@ -23,6 +23,7 @@ from scenes import (
     reading,
     scene,
     series,
+    writers,
 )
 
 from eval import reference, samples
@@ -46,6 +47,52 @@ def test_right_reports_pass_and_every_mistake_is_caught(make: Make, scenario: st
 
 
 PEAK = (("traffic.surge", TOPIC),)
+RESTART = (("kafka.consumer_down", WORKER),)
+
+
+def restarted(seconds: float = -60) -> SnapshotReading:
+    entry = {"service": WORKER, "kind": "restart", "summary": "routine", "at": at(seconds).isoformat()}
+    return reading("change_log", {"minutes": 120}, 55, {"changes": [entry]})
+
+
+def replacing(scenario: str, *new: SnapshotReading) -> list[SnapshotReading]:
+    old = {(r.tool, r.args.get("metric"), r.args.get("target")) for r in new}
+    return [r for r in scene(scenario) if (r.tool, r.args.get("metric"), r.args.get("target")) not in old] + [
+        *new
+    ]
+
+
+def test_a_restart_has_to_be_ruled_out_with_evidence(make: Make) -> None:
+    sample = make("publish_surge", replacing("publish_surge", restarted()), rule_out=RESTART)
+    assert list(reference.problems(sample)) == []
+    good = solved(sample)
+    [entry] = good.report.ruled_out
+    log = named(good, "change_log")
+    for ids in ([log], [i for i in entry.evidence_ids if i != log]):  # it happened, and it did no harm
+        part = reference._with(good, ruled_out=[entry.model_dump() | {"evidence_ids": ids}])
+        assert judge(sample, part).unmet == ("not_ruled_out:kafka.consumer_down",)
+    blamed = with_claim(good, *good.report.finding_evidence_ids, log)
+    assert "unrelated_change_cited:traffic.surge" in judge(sample, blamed).unmet
+    # Of what fell behind right after it, or in the middle of what is compared, nobody can say that.
+    slow = series("consume_rate", GROUP, 3, 6)
+    for spoilt in ([restarted(), slow], [restarted(20)]):
+        other = make("publish_surge", replacing("publish_surge", *spoilt), rule_out=RESTART)
+        assert "not_ruled_out:kafka.consumer_down" in judge(other, solved(other)).unmet
+
+
+def test_one_cause_with_two_symptoms(make: Make) -> None:
+    both = [*scene("worker_down"), writers(0, 50)]
+    sample = make("worker_down", both, also=("B2",))
+    assert list(reference.problems(sample)) == []
+    good = solved(sample)
+    silent = reference._with(good, impact={"summary": "one"})
+    assert judge(sample, silent).correct
+    assert judge(sample, silent).unmet == ("symptom_not_attributed:B2",)
+    # The other consumer is gone as well, but nothing waits for it, or nobody knows that path.
+    idle = make("worker_down", [*scene("worker_down"), writers(0, 0)], also=("B2",))
+    assert "unfounded_symptom:B2" in judge(idle, solved(idle)).failures
+    unknown = reference._with(good, impact={"summary": "one", "affected": ["B1", "B9"]})
+    assert "unfounded_symptom:B9" in judge(sample, unknown).failures
 
 
 @pytest.mark.parametrize(
@@ -294,7 +341,7 @@ def test_the_cost_is_counted_by_the_oracle(make: Make) -> None:
         """The twentieth call is the last. The order in which parallel calls were noted must not matter."""
         for _ in range(17):
             box.call(ask.tool, ask.args)
-        report = reference._worker_down(incident, box)
+        report = reference._worker_down(incident, box, sample)
         box.calls.reverse()
         return report
 
@@ -438,7 +485,7 @@ def test_arguments_may_be_reused_by_the_strategy(make: Make) -> None:
     sample = make("worker_down")
 
     def strategy(incident: Incident, box: Any) -> Any:
-        report = reference._worker_down(incident, box)
+        report = reference._worker_down(incident, box, sample)
         args = {"table": "user_follow"}
         box.call("mysql_table_indexes", args)
         args["table"] = "video_info"
@@ -474,7 +521,11 @@ def test_the_prototype_set_is_complete_and_has_no_copies() -> None:
     """Plan 11.1 and 13.4: three independent scenes of each kind."""
     kinds = [case.kind for case in CASES]
     assert {kind: kinds.count(kind) for kind in kinds} == dict.fromkeys(
-        ("F01", "F08", "F09", "N01", "S1", "S8a", "S13b", "S14", "S8b", "S9", "F15", "F08L", "N02", "N02e"), 3
+        (
+            *("F01", "F08", "F09", "N01", "S1", "S8a", "S13b", "S14", "S8b", "S9"),
+            *("F15", "F08L", "N02", "N02e", "S5", "S13a"),
+        ),
+        3,
     )
     runs = {(case.scenario, Params(**case.params), case.first_look) for case in CASES}
     assert len(runs) == len(CASES) and {scenario for scenario, *_ in runs} <= set(SCENARIOS)

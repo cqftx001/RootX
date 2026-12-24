@@ -113,8 +113,8 @@ def right(sample: Sample) -> Strategy:
         if not causes
         else {
             "mysql.missing_index": lambda i, b: _missing_index(i, b, sample),
-            "kafka.consumer_down": _worker_down,
-            "traffic.surge": _surge,
+            "kafka.consumer_down": lambda i, b: _worker_down(i, b, sample),
+            "traffic.surge": lambda i, b: _surge(i, b, sample),
             "feed.pull_relation_gap": _relation_gap,
         }[causes[0][0]]
     )
@@ -168,7 +168,7 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
 def _rejected(work: _Work, sample: Sample) -> list[dict[str, Any]]:
     return [
         {"hyp_id": kind, "type": kind, "target": target, "reason": "reference"}
-        | {"evidence_ids": work.cite("consumed")}
+        | {"evidence_ids": work.cite("consumed", *(("produced", "group", "log") if target == WORKER else ()))}
         for kind, target in sample.case.rule_out
     ]
 
@@ -216,15 +216,19 @@ def _queue(work: _Work) -> None:
     work.ask("group", "kafka_group_describe", group=GROUP, video_id=video, since=published.isoformat())
 
 
-def _worker_down(incident: Incident, box: Toolbox) -> RootCauseReport:
+def _worker_down(incident: Incident, box: Toolbox, sample: Sample) -> RootCauseReport:
     work = _Work(incident, box)
     _queue(work)
     work.rate("up", "service_up", WORKER)
     work.rate("produced", "produce_rate", TOPIC)
-    return _fault(work, "kafka.consumer_down", WORKER, list(work.ids.values()))
+    affected = [PATHS[incident.symptom].name, *sample.case.also]
+    if sample.case.also:
+        work.ask("likes", "kafka_group_describe", group=LIKE_GROUP)
+    impact = {"summary": "reference", "affected": affected}
+    return _fault(work, "kafka.consumer_down", WORKER, list(work.ids.values()), impact=impact)
 
 
-def _surge(incident: Incident, box: Toolbox) -> RootCauseReport:
+def _surge(incident: Incident, box: Toolbox, sample: Sample) -> RootCauseReport:
     work = _Work(incident, box)
     work.rate("produced", "produce_rate", TOPIC)
     work.rate("consumed", "consume_rate", GROUP)
@@ -232,7 +236,10 @@ def _surge(incident: Incident, box: Toolbox) -> RootCauseReport:
     _queue(work)
     work.ask("indexes", "mysql_table_indexes", table="user_follow")
     work.both("statements", "mysql_top_digests", limit=20)
-    return _fault(work, "traffic.surge", TOPIC, list(work.ids.values()))
+    evidence = list(work.ids.values())
+    if sample.case.rule_out:
+        work.ask("log", "change_log", minutes=60)
+    return _fault(work, "traffic.surge", TOPIC, evidence, ruled_out=_rejected(work, sample))
 
 
 def _pull_path(incident: Incident, box: Toolbox) -> _Work:
@@ -463,7 +470,33 @@ def _open_and_ruled_out(sample: Sample, good: Submission) -> Submission:
     return _with(good, ruled_out=[r.model_dump() for r in good.report.ruled_out] + both)
 
 
+def _symptom_from_nowhere(sample: Sample, good: Submission) -> Submission:
+    """The right words, without the look at the other consumer group."""
+    asked = {f"{good.run_id}-{n}" for n, c in enumerate(good.calls, 1) if c.args.get("group") == LIKE_GROUP}
+    about = {e.evidence_id for e in good.evidence if e.produced_by in asked}
+    ids = [i for i in good.report.root_causes[0].evidence_ids if i not in about]
+    return _citing(good, ids)
+
+
+def _symptom_as_second_cause(sample: Sample, good: Submission) -> Submission:
+    [claim] = good.report.root_causes
+    second = {"type": "like.dispatch_pending", "target": "interaction.like"}
+    return _with(good, root_causes=[claim.model_dump(), claim.model_dump() | second])
+
+
+def _blames_the_restart(sample: Sample, good: Submission) -> Submission:
+    [claim] = good.report.root_causes
+    restart = {"type": "kafka.consumer_down", "target": WORKER}
+    ids = [i for entry in good.report.ruled_out for i in entry.evidence_ids]
+    return _with(good, root_causes=[claim.model_dump() | restart | {"evidence_ids": ids}], ruled_out=[])
+
+
 MISTAKES_OF_TWO = {"only one of two causes": (_one_of_two, "missed_cause")}
+MISTAKES_ON_TWO_PATHS = {
+    "a second symptom without evidence": (_symptom_from_nowhere, "unfounded_symptom"),
+    "the second symptom as a second cause": (_symptom_as_second_cause, "false_cause"),
+}
+MISTAKES_AFTER_A_RESTART = {"blames the restart": (_blames_the_restart, "false_cause")}
 MISTAKES_ABOUT_AN_INDEX = {"an index on the wrong column": (_wrong_column, "unfounded_query")}
 MISTAKES_WHILE_WAITING = {
     "calls it normal too early": (_in_a_hurry, "wrong_verdict"),
@@ -483,8 +516,10 @@ def mistakes(sample: Sample) -> dict[str, tuple[Callable[[Sample, Submission], S
         return MISTAKES | MISTAKES_WHILE_WAITING
     if _about_likes(sample.snapshot.incident):
         return MISTAKES | {"only waits": (_waits_and_sees, "wrong_verdict")}
-    index = MISTAKES_ABOUT_AN_INDEX if any(kind == INDEX for kind, _ in sample.truth.causes) else {}
-    return MISTAKES | index | (MISTAKES_OF_TWO if len(sample.truth.causes) == 2 else {})
+    own = MISTAKES_ABOUT_AN_INDEX if any(kind == INDEX for kind, _ in sample.truth.causes) else {}
+    own |= MISTAKES_ON_TWO_PATHS if sample.case.also else {}
+    own |= MISTAKES_AFTER_A_RESTART if ("kafka.consumer_down", WORKER) in sample.case.rule_out else {}
+    return MISTAKES | own | (MISTAKES_OF_TWO if len(sample.truth.causes) == 2 else {})
 
 
 def problems(sample: Sample) -> Iterator[str]:

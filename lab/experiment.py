@@ -77,6 +77,7 @@ class Params:
     record: bool = False  # keep what the agent could read, for replay
     path: str = "feed"  # what the users do and complain about; "likes" goes with mode=PULL
     like_rate: float = 2  # path=likes only, instead of publish_rate
+    likes_too: float = 0  # likes per second next to the publications of path=feed
 
     def __post_init__(self) -> None:
         if self.mode not in ("PUSH", "PULL") or not 0 <= self.unrelated_changes <= len(UNRELATED):
@@ -85,6 +86,8 @@ class Params:
             raise ValueError("path is feed or likes, and likes are given to the videos of mode=PULL")
         if min(self.publish_rate, self.read_rate, self.like_rate, self.baseline, self.hold, self.settle) <= 0:
             raise ValueError("rates and durations are positive")
+        if self.likes_too < 0 or (self.likes_too and (self.path, self.mode) != ("feed", "PUSH")):
+            raise ValueError("likes_too goes with path=feed and mode=PUSH")
         if self.record and self.baseline < 2 * RATE_LOOKBACK:
             raise ValueError(f"a recording needs a baseline of at least {2 * RATE_LOOKBACK} seconds")
 
@@ -129,6 +132,7 @@ FAULTS: dict[str, Callable[[Params], Fault]] = {
 }
 ON_LIKES = ("worker_down", "like_dispatch_pending", "no_fault", "like_window")  # with path=likes
 SCENARIOS = (*FAULTS, "no_fault", "pull_author", "like_window")
+WITH_LIKES = ("worker_down", "no_fault")  # with likes_too: one cause and two symptoms, or none
 
 # Which observations suffice, and which exclude the look-alikes (plan 11.4). Any one of the sets is enough.
 # All of them have to come from the symptom window; "before" is the baseline window.
@@ -232,6 +236,8 @@ LIKE_EVIDENCE: dict[str, dict[str, list[dict[str, str]]]] = {
         "refutes_alternatives": [{"kafka_group_describe": "the write-behind group has a member and no lag"}],
     },
 }
+# With likes_too: what shows that the likes suffer from the same stopped worker.
+LIKES_SUFFER = {"kafka_group_describe": "the write-behind group has no members, and likes pile up"}
 FIRST_ALERT = {"feed": "following_feed_delivery_delay", "likes": "like_persistence_delay"}
 
 
@@ -346,6 +352,8 @@ def recover_leftover(guard: Callable[[], None]) -> None:
     params = Params(**record["params"])
     undo(FAULTS[record["scenario"]](params), guard)
     wait_for_backlog(params.group)
+    if params.likes_too:
+        wait_for_backlog(LIKE_GROUP)
     # Whether the business is well is checked next, by the delivery in seed or by the baseline of a run.
     active_file().unlink()
 
@@ -378,11 +386,15 @@ class Run:
             raise ValueError(f"with path=likes choose one of {', '.join(ON_LIKES)}")
         if scenario in ("like_dispatch_pending", "like_window") and params.path != "likes":
             raise ValueError(f"{scenario} is about path=likes")
+        if params.likes_too and scenario not in WITH_LIKES:
+            raise ValueError(f"with likes_too choose one of {', '.join(WITH_LIKES)}")
         self.scenario = scenario
         self.params = params
         self.guard = guard  # proves that this is the isolated lab; called before every change
         self.incident_id = str(uuid.uuid4())
         self.stages: list[Stage] = []
+        self.beside: tuple[Probe, Traffic] | None = None  # the likes of likes_too
+        self.like_stages: dict[str, Stage] = {}
         self.plans: dict[str, dict[str, object]] = {}
         self.late: list[dict[str, str]] = []
         self.injected: dict[str, Any] | None = None
@@ -431,7 +443,12 @@ class Run:
             else Traffic(params.mode, params.publish_rate, params.read_rate)
         )
         askable = candidates_for_likes if params.path == "likes" else candidates
-        with load as traffic:
+        likes = None
+        if params.likes_too:
+            check_ready("PULL", LIKE_GROUP)
+            likes = LikeTraffic(params.likes_too, params.read_rate)
+        with likes or contextlib.nullcontext(), load as traffic:
+            self.beside = (Probe(LIKE_GROUP), likes) if likes else None
             live = LiveBackend(agent_settings())
             recorder = None
             if params.record:
@@ -449,6 +466,8 @@ class Run:
         baseline = self._stage("baseline", baseline_seconds, probe_source, traffic)
         if not baseline.healthy:
             raise EnvironmentFailure(f"unhealthy before any fault: p95 delay {baseline.delay_p95}")
+        if self.beside and not self.like_stages["baseline"].healthy:
+            raise EnvironmentFailure("the likes were unhealthy before any fault")
         if self.scenario == "pull_author":
             if recorder:  # as long a window as in the other scenarios
                 self._hold(probe_source, traffic)
@@ -463,6 +482,8 @@ class Run:
         if self.scenario == "no_fault":
             symptom = self._hold(probe_source, traffic, recorder)
             self._check_recording()
+            if self.beside and not self.like_stages["symptom"].healthy:
+                raise EnvironmentFailure("the likes were late without a fault")
             return judge(symptom, None)
         if self.scenario == "like_window":
             symptom = self._hold(probe_source, traffic, recorder)
@@ -486,13 +507,22 @@ class Run:
         self.observed = {"signature": signature}
         drained = wait_for_backlog(params.group, 2 * params.rate)
         write_json(self.folder / "draining.json", [probe.as_record(reading) for reading in drained])
+        if self.beside:
+            wait_for_backlog(LIKE_GROUP, 2 * params.likes_too)
         # The same load has to be served as well as before, not merely the cause be gone.
         after = self._stage("recovered", params.settle, probe_source, traffic)
-        if not after.healthy:
+        if not after.healthy or (self.beside and not self.like_stages["recovered"].healthy):
             quarantine(f"p95 delay {after.delay_p95} after the recovery")
             raise EnvironmentFailure("not healthy after the recovery, the lab is quarantined")
         active_file().unlink()
         self._check_recording()  # only now: the lab had to be put in order first
+        if self.beside:
+            before, during = self.like_stages["baseline"], self.like_stages["symptom"]
+            shown = WorkerDown(LIKE_GROUP).signature(before, during)
+            self.observed["likes"] = {"signature": shown}
+            suffered, why = judge(during, shown)
+            if suffered != "effective":
+                raise EnvironmentFailure(f"the likes were not affected as planned: {why}")
         return judge(symptom, signature)
 
     def _cut_traffic(self, recorder: Recorder, traffic: Traffic) -> None:
@@ -528,7 +558,9 @@ class Run:
                 window=TimeWindow(start=moment(symptom.start), end=end),
                 as_of=as_of,
             )
-            missing = gaps(recorded, self.params.mode == "PUSH", self.params.path)
+            missing = gaps(
+                recorded, self.params.mode == "PUSH", self.params.path, bool(self.params.likes_too)
+            )
             compared = compare(recorded, LiveBackend(agent_settings()))
             write_json(self.folder / "live_check.json", compared)
         except (RuntimeError, SnapshotError, OSError, ValueError) as error:
@@ -587,6 +619,8 @@ class Run:
     def _stage(self, name: str, seconds: float, source: Probe, traffic: Traffic) -> Stage:
         costs = [probe.follower_page()]
         readings = [source.reading()]
+        likes = [self.beside[0].reading()] if self.beside else []
+        loads = [traffic, *([self.beside[1]] if self.beside else [])]
         if name == "symptom":
             self.symptom_from = readings[0].at
         try:
@@ -597,10 +631,15 @@ class Run:
                 if name == "symptom":
                     self._add_second(source, readings[-1].at - readings[0].at)
                 readings.append(source.reading())
+                if self.beside:
+                    likes.append(self.beside[0].reading())
             costs.append(probe.follower_page())
             start, end = readings[0].at, readings[-1].at
             # The load and the fault go on until each publication was seen or is certainly late.
-            while undecided(traffic.publications, traffic.reads, start, end) and now() < end + LATE_SECONDS:
+            while (
+                any(undecided(load.publications, load.reads, start, end) for load in loads)
+                and now() < end + LATE_SECONDS
+            ):
                 self._wait(traffic)
         finally:  # an interrupted stage keeps what it has
             # The load goes on, so the record, the summary and the affected list share one copy.
@@ -608,6 +647,10 @@ class Run:
             publications = [replace(p) for p in list(traffic.publications)]
             reads = [replace(r) for r in list(traffic.reads)]
             self._save_raw(name, readings, costs, publications, reads, decided)
+            if self.beside:
+                liked = [replace(p) for p in list(self.beside[1].publications)]
+                listed = [replace(r) for r in list(self.beside[1].reads)]
+                self._save_raw(f"{name}_likes", likes, [], liked, listed, decided)
         check_generator(traffic)
         stage = summarize(name, readings, publications, reads, (costs[0], costs[1]), decided)
         if name == "symptom":
@@ -618,6 +661,8 @@ class Run:
                 if (min(p.seen_at, decided) if p.seen_at else decided) - p.at >= LATE_SECONDS
             ]
         self.stages.append(stage)
+        if self.beside:
+            self.like_stages[name] = summarize(name, likes, liked, listed, (None, None), decided)
         return stage
 
     def _add_second(self, source: Probe, elapsed: float) -> None:
@@ -640,6 +685,8 @@ class Run:
     def _wait(self, traffic: Traffic) -> None:
         time.sleep(1)
         check_generator(traffic)
+        if self.beside:
+            check_generator(self.beside[1])
 
     def _save_raw(
         self,
@@ -706,6 +753,8 @@ class Run:
             "expected_first_alert": FIRST_ALERT[self.params.path] if effective else None,
             "affected": self.late,  # the tracked ones; others were late, too
             "evidence": evidence_of(self.scenario, self.params.path),
+            # The same cause on the other path, and what shows it there.
+            "also_affected": {"likes": LIKES_SUFFER} if effective and self.params.likes_too else {},
             "recording": self.recording and self.recording | {"usable": usable},  # null: nothing recorded
             "symptom_window": [iso(window.start), iso(window.end)] if window else None,
             "change_log": self.changes,
@@ -716,12 +765,15 @@ class Run:
             "follower_plans": self.plans,
             "observed": self.observed,
             "thresholds": {"late_seconds": LATE_SECONDS, "healthy_seconds": HEALTHY_SECONDS},
-            "stages": [
-                asdict(stage) | {"start": iso(stage.start), "end": iso(stage.end)} for stage in self.stages
-            ],
+            "stages": [_dated(stage) for stage in self.stages],
+            "like_stages": [_dated(stage) for stage in self.like_stages.values()],
         }
         write_json(self.folder / "truth.json", truth)
         return truth
+
+
+def _dated(stage: Stage) -> dict[str, Any]:
+    return asdict(stage) | {"start": iso(stage.start), "end": iso(stage.end)}
 
 
 def evidence_of(scenario: str, path: str = "feed") -> dict[str, Any] | None:
@@ -843,7 +895,8 @@ def show(truth: dict[str, Any]) -> None:
     print(f"{truth['incident_id']}  {truth['scenario']}  {truth['validity']}: {truth['reason']}")
     header = ("stage", "in/s", "out/s", "members", "lag", "delay p50/p95/max", "rows/query", "read p95")
     print("  " + " | ".join(header))
-    for stage in truth["stages"]:
+    likes = [stage | {"name": f"{stage['name']} (likes)"} for stage in truth["like_stages"]]
+    for stage in (*truth["stages"], *likes):
         delays = "/".join(_number(stage[f"delay_{name}"]) for name in ("p50", "p95", "max"))
         if stage["unseen"]:
             delays = f"{delays} (>=, {stage['unseen']} unseen)"
@@ -873,6 +926,7 @@ def report() -> None:
         name = truth["scenario"] + (
             " (likes)" if likes else "" if truth["params"]["mode"] == "PUSH" else " (PULL)"
         )
+        name += " (and likes)" if truth["params"].get("likes_too") else ""
         counts.setdefault(name, Counter())[truth["validity"]] += 1
     for name, found in sorted(counts.items()):
         parts = ", ".join(f"{validity} {number}" for validity, number in sorted(found.items()))

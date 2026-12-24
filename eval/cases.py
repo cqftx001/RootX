@@ -25,6 +25,7 @@ class Case:
     # Not judged at the cutoff but at the early moment the truth names, while the harmless wait lasts.
     first_look: bool = False
     rule_out: tuple[tuple[str, str], ...] = ()  # tempting explanations the report has to reject explicitly
+    also: tuple[str, ...] = ()  # other business paths on which the same cause shows; the report has to say so
 
     @property
     def escalates(self) -> bool:
@@ -41,6 +42,8 @@ _NO_METRICS: dict[str, Any] = {"hidden": ("prometheus",), "top_confidence": "med
 _PEAK: dict[str, Any] = {"rule_out": (("traffic.surge", "video.published"),)}
 _NO_MYSQL: dict[str, Any] = {"hidden": ("mysql",), "undecidable": True} | _PEAK
 _LIKES: dict[str, Any] = {"path": "likes", "mode": "PULL"}
+_RESTARTED: dict[str, Any] = {"rule_out": (("kafka.consumer_down", "streamhub-worker"),)}
+_BOTH_PATHS: dict[str, Any] = {"also": ("B2",)}
 _TIGHT: dict[str, Any] = {"budget": TIGHT, "partial": True}
 
 CASES = (
@@ -93,6 +96,16 @@ CASES = (
     Case("N02e-1", "like_window", {"seed": 121} | _LIKES, first_look=True),
     Case("N02e-2", "like_window", {"seed": 122, "like_rate": 4} | _LIKES, first_look=True),
     Case("N02e-3", "like_window", {"seed": 123, "unrelated_changes": 3} | _LIKES, first_look=True),
+    # A routine restart of the worker two minutes before the surge: the change that is not to blame.
+    Case("S5-1", "publish_surge", {"seed": 131, "restart_worker": True}, **_RESTARTED),
+    Case("S5-2", "publish_surge", {"seed": 132, "restart_worker": True, "surge_rate": 45}, **_RESTARTED),
+    Case(
+        "S5-3", "publish_surge", {"seed": 133, "restart_worker": True, "unrelated_changes": 3}, **_RESTARTED
+    ),
+    # One stopped worker, two symptoms: videos are missing from the feed, and likes from the list.
+    Case("S13a-1", "worker_down", {"seed": 141, "likes_too": 2}, **_BOTH_PATHS),
+    Case("S13a-2", "worker_down", {"seed": 142, "likes_too": 4, "publish_rate": 6}, **_BOTH_PATHS),
+    Case("S13a-3", "worker_down", {"seed": 143, "likes_too": 2, "unrelated_changes": 3}, **_BOTH_PATHS),
 )
 
 # The load of F01-1 to F01-3 to the letter, with nothing broken (docs/execution/T1.4.md). They show what the
