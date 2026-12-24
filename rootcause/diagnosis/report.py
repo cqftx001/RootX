@@ -61,6 +61,8 @@ def _look_back(case: Casebook, stopped: bool = False) -> list[str]:
             gaps.append(f"没有查到{other.text}在 worker 停止前后的情况，不知道那里是否也受影响")
         elif queue.broken_before:
             gaps.append(f"{other.text}的消费组在 worker 停止之前就没有成员，原因不清楚")
+        elif queue.suffers and queue.mostly_older:
+            gaps.append(f"worker 停止之前，{other.text}已经有 {queue.already:.0f} 条在等，原因不清楚")
         elif queue.unclear:
             gaps.append(
                 f"{other.text}也有积压，但没有看到它在 worker 停止之后继续增加，不知道是不是同一个原因"
@@ -108,9 +110,11 @@ def conclude(
         if entry["type"] == STOPPED and (restarts := facts.harmless_restarts(case)):
             times, ids = restarts
             when = "、".join(f"{at:%H:%M:%S}" for at in times)
+            usual = case.incident.baseline
+            compared = f"{usual.start:%H:%M:%S} 到 {usual.end:%H:%M:%S}"
             entry["reason"] += (
-                f"；{when} 的 worker 重启也不是原因：之后消费组有成员，消费跟得上平时的发布，"
-                f"积压一直不到平时 {facts.BACKLOG_SECONDS} 秒的发布量，异常期间也没有变慢"
+                f"；{when} 的 worker 重启也不是原因：它之后、事故窗口之前的对照时段（{compared}）里，"
+                f"消费跟得上发布，积压不到 {facts.BACKLOG_SECONDS} 秒的发布量；事故窗口里消费没有变慢"
             )
             entry["evidence_ids"] = list(dict.fromkeys([*entry["evidence_ids"], *ids]))
     common = _common(case, limit, reason, tokens, route) | {"ruled_out": rejected}

@@ -32,12 +32,18 @@ class Queue:
 
     members: tuple[float, float]
     waiting: tuple[float, float]
+    already: float  # waiting while the worker was surely there
     evidence_ids: tuple[str, ...]
 
     @property
     def suffers(self) -> bool:
         """It had a consumer until the worker stopped, and more has been waiting since."""
         return self.members[0] > 0 == self.members[1] and self.waiting[1] > self.waiting[0]
+
+    @property
+    def mostly_older(self) -> bool:
+        """More had been waiting before the stop than what has come since."""
+        return self.already > self.waiting[1] - self.waiting[0]
 
     @property
     def unclear(self) -> bool:
@@ -75,11 +81,13 @@ def queue(case: Casebook) -> Queue | None:
     after, end = down + step, max(members)
     if case.incident.window.end - end >= step:  # the last sample is missing
         return None
-    if any(at not in members for at in (before, end)) or any(at not in waiting for at in (down, after, end)):
+    if any(at not in members for at in (before, end)):
+        return None
+    if any(at not in waiting for at in (before, down, after, end)):
         return None
     ids = tuple(dict.fromkeys((*up_ids, *member_ids, *waiting_ids)))
     most = max(value for at, value in waiting.items() if before <= at <= after)
-    return Queue((members[before], members[end]), (most, waiting[end]), ids)
+    return Queue((members[before], members[end]), (most, waiting[end]), waiting[before], ids)
 
 
 def _before_the_stop(case: Casebook) -> datetime | None:

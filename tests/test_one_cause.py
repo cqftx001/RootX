@@ -86,6 +86,18 @@ def test_what_had_piled_up_when_the_worker_stopped_is_not_its_doing(make: Make) 
     assert any("不知道是不是同一个原因" in told for told in result.report.unknowns)
 
 
+def test_most_of_the_queue_may_be_older_than_the_stop(make: Make) -> None:
+    """200 were waiting while everybody was there. The stop explains what came on top, not those."""
+    old = series("group_lag", LIKE_GROUP, 200, 200 / 60)
+    points = [s | {"value": 200 + max(0, i - 6)} for i, s in enumerate(old.data["samples"])]
+    old = old.model_copy(update={"data": old.data | {"samples": points}})
+    result = solve(make("worker_down", replacing("worker_down", old)))
+    assert result.report.impact.affected == ["B1", "B2"]
+    assert any("已经有 200 条在等，原因不清楚" in told for told in result.report.unknowns)
+    fresh = solve(make("worker_down", replacing("worker_down", PILE_UP)))
+    assert not any("条在等，原因不清楚" in told for told in fresh.report.unknowns)
+
+
 def test_a_consumer_that_was_gone_before_has_another_trouble(make: Make) -> None:
     alone = series("group_members", LIKE_GROUP, 0, 0)
     result = solve(make("worker_down", replacing("worker_down", PILE_UP, alone)))
@@ -147,6 +159,9 @@ def test_harmless_restarts_are_ruled_out(make: Make) -> None:
     assert judge(sample, result).passed
     [entry] = [r for r in result.report.ruled_out if r.type == DOWN]
     assert f"{at(-200):%H:%M:%S}、{at(-60):%H:%M:%S} 的 worker 重启也不是原因" in entry.reason
+    # The queue is long later on, so the reason must name the period.
+    usual = sample.snapshot.incident.baseline
+    assert f"对照时段（{usual.start:%H:%M:%S} 到 {usual.end:%H:%M:%S}）" in entry.reason
     assert all(len(line) > 1 for line in result.report.unknowns)
     told = text(result)
     assert told.count("（已排除，见下）") == 2 and told.count("是否有关需要人工判断") == 1
