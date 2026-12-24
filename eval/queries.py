@@ -36,6 +36,11 @@ class Measured:
         ran = [digest for digest in both if self.before[digest].executions and self.during[digest].executions]
         return {digest for digest in ran if Grown(self.before[digest], self.during[digest]).slow}
 
+    @property
+    def compared(self) -> bool:
+        """Whether the query of the fan-out ran before and during the incident."""
+        return all((row := self.page(rows)) and row.executions for rows in (self.before, self.during))
+
     def page(self, rows: Rows) -> m.DigestStat | None:
         """The query by which the fan-out reads the followers."""
         return next((row for row in rows.values() if row.statement == FOLLOWER_PAGE), None)
@@ -70,7 +75,7 @@ def target(query: SlowQuery) -> str:
 def _cost(found: Measured) -> str:
     before, during = found.page(found.before), found.page(found.during)
     ran = " -> ".join(str(row.executions) if row else "?" for row in (before, during))
-    if not (before and during and before.executions and during.executions):
+    if not found.compared:
         return f"{ran:<13} {'cannot be compared':<36}"
     grown = Grown(before, during)
     rows, ms = grown.rows, grown.ms
@@ -90,7 +95,8 @@ def main() -> int:
         dropped = {factor["target"] for factor in truth["injected_factors"] if factor["type"] == INDEX}
         found = measure(sample)
         lacks = {target(query) for query in found.slow if query.statement == FOLLOWER_PAGE} - {""}
-        right = lacks == dropped and {query.digest_id for query in found.slow} == found.expected
+        measured = found.compared or not (dropped or sample.case in CONTROLS)
+        right = measured and lacks == dropped and {query.digest_id for query in found.slow} == found.expected
         wrong += not right
         print(f"{name:<7} {_cost(found)} {', '.join(lacks) or '-'}{'' if right else '  WRONG'}")
         for query in found.slow:

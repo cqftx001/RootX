@@ -46,7 +46,7 @@ class Lookup:
 
 _COLUMN = r"(?:`(\w+)`|(\w+))"
 _SIMPLE = re.compile(
-    r"SELECT (?:(?!\bSELECT\b|\bUNION\b).)+? FROM `(?P<table>\w+)` WHERE (?P<where>.+?)"
+    r"SELECT (?P<read>(?:(?!\bSELECT\b|\bUNION\b).)+?) FROM `(?P<table>\w+)` WHERE (?P<where>.+?)"
     r"(?: ORDER BY (?P<order>.+?))?(?: LIMIT [?, ]+)?"
 )
 _EQUAL = re.compile(_COLUMN + r" (?:= \?|IN \(\.\.\.\))")
@@ -69,10 +69,16 @@ def lookup(statement: str) -> Lookup | None:
         else:
             return None
     order = [_SORTED.fullmatch(part) for part in found["order"].split(" , ")] if found["order"] else []
-    if not all(order):
-        return None
     sorts = [_name(match) for match in order if match]
+    if len(sorts) < len(order) or {name.lower() for name in sorts} & _aliases(found["read"]):
+        return None
     return Lookup(found["table"], *(tuple(dict.fromkeys(names)) for names in (equal, ranges, sorts)))
+
+
+def _aliases(read: str) -> set[str]:
+    """What a statement may call something that it reads. Such a name need not be that of a column."""
+    parts = [part.split() for part in read.split(" , ")]
+    return {part[-1].strip("`").lower() for part in parts if len(part) > 1}
 
 
 def _name(match: re.Match[str]) -> str:
@@ -100,7 +106,8 @@ class Change:
     @property
     def degraded(self) -> bool:
         """More rows alone do no harm: a longer list of authors is read in the same time."""
-        return self.rows >= LIMITS.degraded and self.during.ms >= LIMITS.slower * self.before.ms
+        slower = self.during.ms > self.before.ms and self.during.ms >= LIMITS.slower * self.before.ms
+        return self.rows >= LIMITS.degraded and slower
 
 
 def statements(case: Casebook) -> tuple[Reading, Reading] | None:

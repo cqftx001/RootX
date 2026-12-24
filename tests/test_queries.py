@@ -12,7 +12,7 @@ from eval.oracle import judge
 from eval.queries import measure
 from eval.runner import run
 from eval.samples import Sample
-from rootcause.contracts.diagnosis import SlowQuery
+from rootcause.contracts.diagnosis import RootCauseClaim, SlowQuery
 from rootcause.contracts.incident import Incident
 from rootcause.contracts.snapshot import SnapshotReading
 from rootcause.diagnosis.engine import STRATEGIES
@@ -43,6 +43,8 @@ SLOW = "e" * 64
         ("SELECT `id` FROM `t` WHERE STATUS = ? AND `at` <= ? LIMIT ?", ("t", ("status",), ("at",), ())),
         ("SELECT MAX ( `id` ) FROM `t` WHERE `at` >= ?", ("t", (), ("at",), ())),
         ("SELECT `a` FROM `t` WHERE `at` >= ? AND `id` > ?", ("t", (), ("at", "id"), ())),
+        ("SELECT `a` , `at` FROM `t` WHERE `b` = ? ORDER BY `at`", ("t", ("b",), (), ("at",))),
+        ("SELECT COUNT ( * ) AS `n` FROM `t` WHERE `b` = ? ORDER BY `at` ASC", ("t", ("b",), (), ("at",))),
     ],
 )
 def test_the_columns_come_from_the_statement(statement: str, expected: tuple[Any, ...]) -> None:
@@ -66,6 +68,11 @@ def test_the_columns_come_from_the_statement(statement: str, expected: tuple[Any
         "SELECT `a` FROM `t`",
         "UPDATE `t` SET `a` = ? WHERE `b` = ?",
         "SELECT `a` FROM `t` WHERE `b` = ? ...",
+        "SELECT `published_at` AS `sort_at` FROM `t` WHERE `b` = ? ORDER BY `sort_at` LIMIT ?",
+        "SELECT `a` , `published_at` AS `sort_at` , `c` FROM `t` WHERE `b` = ? ORDER BY `sort_at`",
+        "SELECT `a` `sort_at` FROM `t` WHERE `b` = ? ORDER BY `Sort_At` DESC",
+        "SELECT `a` FROM `t` WHERE `b` = ? ORDER BY `at` IS NULL",
+        "SELECT `a` FROM `t` WHERE `b` = ? ORDER BY `at` DESC , LENGTH ( `c` )",
     ],
 )
 def test_nothing_is_claimed_about_a_statement_that_is_not_simple(statement: str) -> None:
@@ -236,23 +243,67 @@ def test_the_plan_of_one_query_and_the_cost_of_another_do_not_add_up(make: Make)
         assert not found.passed and "index_not_named:user_follow.idx_followers" in found.unmet
 
 
+def test_more_rows_for_a_moment_do_not_stand_in_for_the_slow_query(make: Make) -> None:
+    """One digest read more rows for 15 seconds, as fast as ever. The one that got slow is not cited."""
+    seen = {  # executions, rows, ms so far: of the steady digest, then of the slow one
+        -1: ((100, 50_000, 100), (100, 50_000, 100)),
+        29: ((200, 100_000, 200), (200, 100_000, 200)),
+        44: ((210, 220_000, 210), (200, 100_000, 200)),
+        59: ((1200, 715_000, 1200), (300, 40_100_000, 40_200)),
+    }
+    readings = [r for r in scene("missing_index") if r.tool not in ("mysql_top_digests", "mysql_explain")]
+    for second, both in seen.items():
+        rows = [
+            {"digest_id": digest, "statement": FOLLOWER_PAGE, "executions": n, "rows_examined": rows}
+            | {"rows_sent": 1, "total_ms": ms, "max_ms": 1, "first_seen": at(-9).isoformat()}
+            for digest, (n, rows, ms) in zip((PAGE, SLOW), both, strict=True)
+        ]
+        readings.append(reading("mysql_top_digests", {"limit": 20}, second, {"digests": rows}))
+    sample = make("missing_index", readings)
+    moment: list[str] = []
+
+    def strategy(incident: Incident, tools: Toolbox) -> Any:
+        window = {"start": at(30), "end": at(44)}
+        moment.extend(tools.call("mysql_top_digests", {"limit": 20, "window": window}).evidence_ids)
+        before = {"limit": 20, "window": incident.baseline}
+        moment.extend(tools.call("mysql_top_digests", before).evidence_ids)
+        return run_search(incident, tools)
+
+    run_search = STRATEGIES["search"]
+    result = run(strategy, sample)
+    assert [q.digest_id for q in result.report.slow_queries] == [SLOW]
+    kinds = {e.evidence_id: e.kind for e in result.evidence}
+    kept = [i for i in kinds if kinds[i] not in ("slow_query", "explain_plan")]
+    claim = {"type": "mysql.missing_index", "target": "user_follow.idx_followers", "confidence": "high"}
+    claims = [RootCauseClaim(**claim, evidence_ids=[*kept, *moment], explanation="mixed")]
+    report = result.report.model_copy(update={"verdict": "fault", "root_causes": claims, "candidates": []})
+    found = judge(sample, replace(result, report=report))
+    assert "index_not_named:user_follow.idx_followers" in found.unmet and not found.passed
+    assert not any(failure.startswith("insufficient_evidence") for failure in found.failures)
+
+
+def counted(rows: int, ms: float) -> m.DigestStat:
+    numbers = {"executions": 3, "rows_examined": rows, "rows_sent": 1, "total_ms": ms, "max_ms": ms}
+    return m.DigestStat(digest_id=SLOW, statement=VIDEOS, first_seen=at(-9), **numbers)
+
+
 @pytest.mark.parametrize(("before", "during", "slow"), [(37, 370, True), (37, 369, False)])
 def test_ten_times_is_ten_times(before: int, during: int, slow: bool) -> None:
-    def row(rows: int, ms: float) -> m.DigestStat:
-        return m.DigestStat(
-            digest_id=SLOW,
-            statement=VIDEOS,
-            executions=3,
-            rows_examined=rows,
-            total_ms=ms,
-            max_ms=ms,
-            rows_sent=1,
-            first_seen=at(-9),
-        )
-
-    old, new = row(before, 3), row(during, 6)
+    old, new = counted(before, 3), counted(during, 6)
     assert Grown(old, new).slow is slow
     assert Change(Cost(old), Cost(new)).degraded is slow
+
+
+def test_no_time_is_not_twice_the_time() -> None:
+    old, new = counted(30, 0), counted(3000, 0)
+    assert not Grown(old, new).slow and not Change(Cost(old), Cost(new)).degraded
+
+
+def test_a_control_that_was_not_measured_controls_nothing(make: Make) -> None:
+    sample = make("no_fault")
+    assert measure(sample).compared
+    kept = [r for r in scene("no_fault") if r.tool != "mysql_top_digests"]
+    assert not measure(make("no_fault", kept)).compared
 
 
 def test_a_list_of_indexes_from_before_the_incident_says_nothing_about_it(make: Make) -> None:

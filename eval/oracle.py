@@ -232,17 +232,22 @@ def _misdated(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
 
 def _names(report: RootCauseReport, claim: RootCauseClaim, again: "_Repeated") -> bool:
     """Whether the report says that the query of the fan-out suffers, and which columns lack an index. It has
-    to be the very query that the evidence of the claim is about: plan and cost of two do not add up."""
+    to be the very query that the evidence of the claim is about: plan and cost of two do not add up. Costs
+    that are cited have to show it slow, in rows and in time."""
     table, _, index = claim.target.partition(".")
     cited = again.facts(claim.evidence_ids)
     planned = {plan.digest_id for plan in cited.of("mysql_explain")}
-    slow = {digest for digest, grown in cited.grown().items() if grown.slow}
+    grown = cited.grown()
+    about = [planned] if planned else []
+    if grown:
+        about.append({digest for digest, cost in grown.items() if cost.slow})
     wanted = (table, list(INVENTORY.tables[table][index]))
     return any(
         q.lacks_index
         and (q.table, q.lookup_columns) == wanted
         and q.statement == FOLLOWER_PAGE
-        and all(q.digest_id in shown for shown in (planned, slow) if shown)
+        and about
+        and all(q.digest_id in digests for digests in about)
         for q in report.slow_queries
     )
 

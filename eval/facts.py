@@ -67,8 +67,18 @@ def needs(statement: str) -> Needs | None:
         rest = rest[4:]
     if rest[:2] == ["ORDER", "BY"]:
         end = rest.index("LIMIT") if "LIMIT" in rest else len(rest)
-        order = [_plain(word) for word in rest[2:end] if word not in (",", "ASC", "DESC")]
+        for item in " ".join(rest[2:end]).split(" , "):
+            column, *direction = item.split()
+            if direction not in ([], ["ASC"], ["DESC"]):
+                return None
+            order.append(_plain(column))
         rest = rest[end:]
+        # A name given in the list of what is read hides the column of that name.
+        named = [
+            words[i - 1] for i in range(3, where - 1) if words[i] in (",", "FROM") and words[i - 2] != ","
+        ]
+        if {_plain(n).lower() for n in named} & {n.lower() for n in order}:
+            return None
     if rest and (rest[0] != "LIMIT" or set("".join(rest[1:])) - set("?,")):
         return None
     if not all(name.isidentifier() for name in (*equal, *ranges, *order)):
@@ -103,7 +113,11 @@ class Grown:
         Rows are compared as whole numbers: a quotient may miss the limit by a hair."""
         old, new = self.before, self.during
         rows = max(old.rows_examined, old.executions) * new.executions
-        return new.rows_examined * old.executions >= 10 * rows and self.ms[1] >= 2 * self.ms[0]
+        return (
+            new.rows_examined * old.executions >= 10 * rows
+            and self.ms[1] >= 2 * self.ms[0]
+            and self.ms[1] > 0
+        )
 
 
 @dataclass(frozen=True)
