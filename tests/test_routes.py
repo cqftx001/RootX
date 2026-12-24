@@ -45,22 +45,27 @@ def test_each_kind_takes_its_way(make: Make, kind: str, scenario: str, options: 
     assert way.passed and way.wrong(routes.EXPECTED[kind]) is None
 
 
-@pytest.mark.parametrize("scenario", ["like_dispatch_pending", "worker_down", "like_window"])
+@pytest.mark.parametrize("scenario", ["like_dispatch_pending", "like_worker_down", "like_stored"])
 def test_likes_are_settled_by_the_rules(tmp_path: Path, scenario: str) -> None:
     way = routes.take(record_like(tmp_path, scenario))
     assert way.passed and way.wrong(None) is None
 
 
 @pytest.mark.parametrize(("scenario", "budget"), [("missing_index", None), (TWO, TIGHT)])
-def test_the_calls_of_rules_and_search_are_paid_from_one_budget(
-    make: Make, scenario: str, budget: Any
-) -> None:
-    """Both with and without the search, what the report says it cost is what was asked."""
+def test_rules_and_search_are_paid_from_one_budget(make: Make, scenario: str, budget: Any) -> None:
+    """With and without the search, the report says what both of them asked together."""
     sample = make(scenario, **({"budget": budget, "partial": True} if budget else {}))
     done = run(STRATEGIES["search"], sample)
     spent = sample.case.budget.calls - done.budget_left.calls
     assert done.report.cost.calls == spent <= sample.case.budget.calls
     assert done.report.cost.heavy_calls <= sample.case.budget.heavy_calls
+
+
+def test_what_no_rule_covers_is_handed_on(make: Make) -> None:
+    """More is published, but too little for a surge, and nothing else is wrong. No sample is like this."""
+    kept = [r for r in scene("publish_surge") if r.args.get("metric") != "produce_rate"]
+    way = routes.take(make("publish_surge", [*kept, series("produce_rate", TOPIC, 5, 7)]))
+    assert way.wrong("no_rule") is None and not way.passed
 
 
 def test_another_way_is_told_even_if_the_report_is_right() -> None:
