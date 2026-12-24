@@ -9,7 +9,7 @@
 ## 核心思路
 
 - **规则优先。** 已知的单一故障和正常情况由业务规则直接判定，不调用模型。
-- **规则判定不了才升级。** 设计了 6 类原因，已实现 5 类：多组件同时异常、数据源不可用、初始假设被推翻、查询预算不足、没有匹配的规则；无关变更干扰还没有做。
+- **规则判定不了才升级（关注流）。** 点赞的规则判定不了时直接说明原因，不再搜索。 设计了 6 类原因，已实现 5 类：多组件同时异常（目前只能认出「缺索引同时还有另一个故障」）、数据源不可用、初始假设被推翻、查询预算不足、没有匹配的规则；第 6 类「无关变更干扰」目前用不上，规则自己就能用证据排除无关的重启。每类样本应走哪条路是写死的，可以检查，见 [T3.9](docs/execution/T3.9.md)。
 - **升级后由程序搜索决定怎么查。** 每次选最能区分剩余原因的检查。模型规划作为对照保留，它提出的检查和根因同样要通过程序校验。
 - **用注入的故障做评测。** 在隔离环境注入故障并录制，所有策略在同一份回放上比较。Agent 代码接触不到标准答案。
 
@@ -35,8 +35,8 @@
 | 0 | 工程、数据契约、资源清单 | 完成，见 [T0.1](docs/execution/T0.1.md)、[T0.2](docs/execution/T0.2.md) |
 | 1 | 最小观测、故障注入、录制回放、独立判定 | 完成，见 [T0.3](docs/execution/T0.3.md)、[T0.4](docs/execution/T0.4.md)、[T0.6](docs/execution/T0.6.md)、[T0.7](docs/execution/T0.7.md) |
 | 2 | 原型：规则与模型在升级事件上的可行性比较 | 完成，结论是收缩：模型不参与选择检查，见 [T1.0](docs/execution/T1.0.md)、[T1.0 续](docs/execution/T1.0b.md) |
-| 3 | 只读工具、诊断技能、规则基线 | 进行中：关注流和点赞两条链路都能诊断，有独立运行的命令，能确认投诉的作品是否还在消息队列里，报告附有事故时间线，慢查询能定位到表和缺少的列，一个根因造成的两处症状会写在一起，无关的重启会被排除，新出现的告警日志会列在报告里，见 [T0.4b](docs/execution/T0.4b.md)、[T1.5](docs/execution/T1.5.md)、[T1.7](docs/execution/T1.7.md)、[T1.1](docs/execution/T1.1.md)、[T1.3](docs/execution/T1.3.md)、[T1.4](docs/execution/T1.4.md)、[T1.8](docs/execution/T1.8.md)、[T1.9](docs/execution/T1.9.md)；链路追踪没有做 |
-| 4 | MCP Server、规则优先路由、规划与重规划、报告 | 未开始 |
+| 3 | 只读工具、诊断技能、规则基线 | 完成：关注流和点赞两条链路都能诊断，有独立运行的命令，能确认投诉的作品是否还在消息队列里，报告附有事故时间线，慢查询能定位到表和缺少的列，一个根因造成的两处症状会写在一起，无关的重启会被排除，新出现的告警日志会列在报告里，见 [T0.4b](docs/execution/T0.4b.md)、[T1.5](docs/execution/T1.5.md)、[T1.7](docs/execution/T1.7.md)、[T1.1](docs/execution/T1.1.md)、[T1.3](docs/execution/T1.3.md)、[T1.4](docs/execution/T1.4.md)、[T1.8](docs/execution/T1.8.md)、[T1.9](docs/execution/T1.9.md)；链路追踪没有做 |
+| 4 | MCP Server、规则优先路由、规划与重规划、报告 | 进行中：路由完成，见 [T3.9](docs/execution/T3.9.md) |
 | 5 | 恢复测试、冻结测试集评测、演示 | 未开始 |
 
 ## 本地运行
@@ -63,6 +63,7 @@ uv run python -m lab down
 uv run python -m eval                           # 检查样本是否齐全、判分是否可靠，不需要实验环境
 uv run python -m eval compare                   # 在样本上比较各种诊断策略，需要本机的录制
 uv run python -m eval queries                   # 检查慢查询、表和缺少的列找得对不对
+uv run python -m eval routes                    # 检查每份样本由规则处理还是转给程序搜索，以及原因
 uv run python -m eval compare model             # 加上通义模型，需要 DASHSCOPE_API_KEY，会产生费用
 ```
 
