@@ -1,5 +1,6 @@
 """``python -m eval routes``: which samples the rules settle, which they hand on, and for what reason. A
-sample that takes another way than written down here fails, also if its report is right."""
+sample that takes another way than written down here fails, also if its report is right, and so does one that
+is not solved: when the rules for likes give up, the report still says "rules"."""
 
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -35,6 +36,7 @@ EXPECTED: dict[str, str | None] = {
     "S14": "budget_insufficient",
 }
 
+UNSOLVED = {"N02e-1"}  # known, see docs/execution/T1.1.md
 KINDS = {case.name: case.kind for case in CASES}
 
 
@@ -46,13 +48,17 @@ class Taken:
     heavy_calls: int
     tokens: int
     passed: bool
+    asked: int  # tool calls that ran, as the runner saw them
+    allowed: int
 
     def wrong(self, expected: str | None) -> str | None:
         """How the way differs from the expected one."""
         wanted = ("search", (expected,)) if expected else ("rules", ())
         if (self.route, self.reasons) != wanted:
             return f"expected {wanted[0]} {expected or ''}".strip()
-        return "used a model" if self.tokens else None
+        if self.tokens:
+            return "used a model"
+        return "asked more than its budget" if self.asked > self.allowed else None
 
 
 def take(sample: Sample) -> Taken:
@@ -66,6 +72,8 @@ def take(sample: Sample) -> Taken:
         heavy_calls=verdict.heavy_calls,
         tokens=done.report.cost.tokens,
         passed=verdict.passed,
+        asked=len(done.calls),
+        allowed=sample.case.budget.calls,
     )
 
 
@@ -73,7 +81,7 @@ def table(taken: Mapping[str, Taken]) -> str:
     lines = ["sample  route  reason  calls (heavy)  solved"]
     for name, way in taken.items():
         parts = [name, way.route, ",".join(way.reasons) or "-", f"{way.calls} ({way.heavy_calls})"]
-        parts.append("yes" if way.passed else "NO")
+        parts.append("yes" if way.passed else "no, as known" if name in UNSOLVED else "NO")
         if wrong := way.wrong(EXPECTED[KINDS[name]]):
             parts.append(f"WRONG WAY: {wrong}")
         lines.append("  ".join(parts))
@@ -94,4 +102,6 @@ def main() -> int:
     print(table(taken))
     for name in missing:
         print(f"{name}: no sample")
-    return bool(missing) or any(way.wrong(EXPECTED[KINDS[name]]) for name, way in taken.items())
+    wrong = [name for name, way in taken.items() if way.wrong(EXPECTED[KINDS[name]])]
+    unsolved = [name for name, way in taken.items() if not way.passed and name not in UNSOLVED]
+    return bool(missing or wrong or unsolved)
