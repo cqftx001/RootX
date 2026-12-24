@@ -622,11 +622,12 @@ def test_wrong_password_is_not_an_empty_answer() -> None:
 def test_a_recording_holds_the_scene_and_not_the_answer() -> None:
     """The shortest run that has an impact. The injected fault, its record and the lab stay out of sight."""
     command = [sys.executable, "-m", "lab", "experiment", "worker_down"]
-    run = subprocess.run([*command, "record=true", "hold=20"], capture_output=True, text=True)
+    run = subprocess.run([*command, "record=true", "hold=20", "likes_too=2"], capture_output=True, text=True)
     assert run.returncode == 0, run.stderr
     incident_id = run.stdout.split()[0]
     truth = json.loads((experiment.truth_dir() / incident_id / "truth.json").read_text(encoding="utf-8"))
     assert truth["validity"] == "effective" and truth["recording"]["unseen_at_cutoff"]
+    assert truth["also_affected"].keys() == {"likes"}  # the same worker stores them
     assert truth["recording"]["live_check"]["only_replay"] == 0
     folder = snapshot_dir() / incident_id
     text = "".join(file.read_text(encoding="utf-8") for file in folder.iterdir())
@@ -643,7 +644,9 @@ def test_a_recording_holds_the_scene_and_not_the_answer() -> None:
         backend=ReplayBackend(recorded),
     )
     window = recorded.incident.window.model_dump(mode="json")
-    assert data(box.call("kafka_group_describe", {"group": GROUP})).members == 0
+    for group in (GROUP, probe.LIKE_GROUP):
+        state = data(box.call("kafka_group_describe", {"group": group}))
+        assert state.members == 0 and sum(p.lag for p in state.partitions) > 0
     up = {"metric": "service_up", "target": "streamhub-worker", "window": window, "step_seconds": 5}
     assert data(box.call("prom_query_range", up)).samples[-1].value == 0
     names = recorded.incident.subject.model_dump(include={"viewer_id", "video_id"})
