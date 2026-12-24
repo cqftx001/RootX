@@ -4,6 +4,7 @@
 is gone). Whether a missing inbox entry is a fault depends on the fan-out mode, so that is left to the skills.
 """
 
+from collections import Counter
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
@@ -172,6 +173,16 @@ def _series(a: m.RangeArgs, d: m.Series) -> Finding:
     )
 
 
+def _logs(a: m.LogArgs, d: m.LogLines) -> Finding:
+    counts = Counter((line.level, line.logger, line.pattern) for line in d.lines)
+    values: dict[str, float | str] = {"lines": float(len(d.lines)), "patterns": float(len(counts))}
+    text = f"{a.service}: {len(d.lines)} warnings and errors stored"
+    if counts:
+        [((level, logger, pattern), count)] = counts.most_common(1)
+        text += f", most often ({count}) {level} {logger.rpartition('.')[2]}: {pattern}"
+    return Finding(a.service, text, values)
+
+
 TOOLS: dict[str, ToolSpec] = {
     spec.name: spec
     for spec in (
@@ -250,5 +261,6 @@ TOOLS: dict[str, ToolSpec] = {
             "change_log", "cheap", "change_log", "change_record", m.ChangeLogArgs, m.ChangeLog, _changes, 45
         ),
         ToolSpec("prom_query_range", "normal", "prometheus", "rate_compare", m.RangeArgs, m.Series, _series),
+        ToolSpec("loki_query_range", "normal", "loki", "log_pattern", m.LogArgs, m.LogLines, _logs),
     )
 }

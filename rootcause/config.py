@@ -19,6 +19,7 @@ class ReadOnlySettings(BaseSettings):
     redis_password: SecretStr
     kafka_bootstrap: str
     prometheus_url: str
+    loki_url: str | None = None  # None: this installation keeps no logs
     # Written by ``python -m rootcause watch``. Without it nothing is known about SQL of an earlier time.
     statement_history: Path | None = None
     timeout_seconds: int = Field(default=5, ge=1, le=30)  # per request to a data source

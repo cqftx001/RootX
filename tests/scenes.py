@@ -215,6 +215,21 @@ def like_scene(scenario: str) -> list[SnapshotReading]:
     ]
 
 
+def logged(
+    service: str, *lines: tuple[float, str, str], start: float = 0, end: float = 60, **more: Any
+) -> SnapshotReading:
+    """Each line: when, level and pattern."""
+    window = {"start": at(start).isoformat(), "end": at(end).isoformat()}
+    entries = [
+        {"at": at(t).isoformat(), "level": level, "logger": "com.streamhub.Any", "pattern": pattern}
+        for t, level, pattern in lines
+    ]
+    data = {"service": service, "lines": entries[::-1], "collected_until": at(end).isoformat()}
+    return reading("loki_query_range", {"service": service, "window": window}, 61, data).model_copy(
+        update=more
+    )
+
+
 def record_like(tmp_path: Path, scenario: str, *replaced: SnapshotReading, **case: Any) -> Sample:
     """``replaced`` readings take the place of those that answer the same question."""
 
@@ -247,8 +262,16 @@ def record(
     readings: list[SnapshotReading] | None = None,
     cursor: str | None = None,
     symptom: Any = "feed_missing",
+    logs: bool = True,
     **case: Any,
 ) -> Sample:
+    readings = scene(scenario) if readings is None else readings
+    if logs:
+        told = {r.args["service"] for r in readings if r.tool == "loki_query_range"}
+        readings = [
+            *readings,
+            *(logged(service) for service in ("streamhub-api", WORKER) if service not in told),
+        ]
     recorded = store.save(
         tmp_path / f"{len(list(tmp_path.iterdir()))}",
         incident=Incident(
@@ -266,7 +289,7 @@ def record(
         scope=Scope(
             scope_ref="s", environment="lab", viewer_ids={"1"}, author_ids={"2", "4"}, video_ids={"3"}
         ),
-        readings=scene(scenario) if readings is None else readings,
+        readings=readings,
         as_of=at(CUTOFF),
         streamhub_commit="c",
         sampling={},

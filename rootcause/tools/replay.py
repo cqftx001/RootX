@@ -22,6 +22,10 @@ def _given(args: dict[str, Any]) -> dict[str, Any]:
     return {name: value for name, value in args.items() if value is not None}
 
 
+def overlap(one: TimeWindow, other: TimeWindow) -> bool:
+    return one.start < other.end and other.start < one.end
+
+
 class ReplayBackend:
     source: Literal["replay"] = "replay"
 
@@ -56,6 +60,8 @@ class ReplayBackend:
             raise ToolFailure(ErrorCode.QUERY_REJECTED, "the window ends in the future")
         if isinstance(args, m.RangeArgs):
             return self._series(args)
+        if isinstance(args, m.LogArgs):
+            return self._logs(args)
         if isinstance(args, m.TopDigestsArgs):
             return self._digests(args)
         if isinstance(args, m.ChangeLogArgs):
@@ -84,6 +90,38 @@ class ReplayBackend:
         recorded = m.ChangeLog.model_validate(last.data)
         data = m.ChangeLog(changes=[c for c in recorded.changes if since <= c.at <= last.observed_at])
         return Observation(data, last.observed_at, last.available_at, last.complete)
+
+    def _logs(self, args: m.LogArgs) -> Observation:
+        """The recorded stretches side by side. Where one is missing, nobody knows what was logged."""
+        asked, wanted = args.window, []
+        for reading in self._readings.get("loki_query_range", []):
+            query = m.LogArgs.model_validate(reading.args)
+            if query.service == args.service and overlap(query.window, asked):
+                wanted.append((query.window, reading))
+        good = [r for _, r in sorted(wanted, key=lambda pair: pair[0].start) if r.error is None]
+        if not good:
+            if failed := [r for _, r in wanted]:
+                last = max(failed, key=later)
+                raise ToolFailure(last.error, last.message, no_data=last.no_data)
+            raise ToolFailure(ErrorCode.NOT_IN_SNAPSHOT, "the logs of this window were not recorded")
+        lines: list[m.LogLine] = []
+        reached, whole = asked.start, True
+        for reading in good:
+            query, recorded = m.LogArgs.model_validate(reading.args), m.LogLines.model_validate(reading.data)
+            if recorded.collected_until <= reached:
+                continue
+            # One that was only collected in part goes on in the next stretch.
+            holes = not reading.complete and recorded.collected_until >= query.window.end
+            whole &= query.window.start <= reached and len(recorded.lines) < query.limit and not holes
+            until = min(recorded.collected_until, asked.end)
+            lines += [line for line in recorded.lines if reached <= line.at < until]
+            reached = until
+        if reached == asked.start:
+            raise ToolFailure(ErrorCode.NOT_IN_SNAPSHOT, "the logs of this window were not recorded")
+        complete = whole and reached == asked.end and len(lines) < args.limit
+        lines.sort(key=lambda line: line.at, reverse=True)
+        data = m.LogLines(service=args.service, lines=lines[: args.limit], collected_until=reached)
+        return Observation(data, reached, max(r.available_at for r in good), complete=complete)
 
     def _series(self, args: m.RangeArgs) -> Observation:
         """Three kinds of missing: the source had no sample, the source did not answer, nobody asked."""

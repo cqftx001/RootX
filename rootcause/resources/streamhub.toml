@@ -1,6 +1,6 @@
 # What the agent may name, limited to the core business paths B1 (following feed) and B2 (likes).
 # Checked against the StreamHub source by scripts/verify_streamhub.py.
-commit = "0fc214bf3c48d71e6f11aa31801dcac23f200bff"
+commit = "f6ddb7ed10d2cd9fdae12bee485c8c17661aa70b"
 
 services = ["streamhub-api", "streamhub-worker"]
 

@@ -532,8 +532,8 @@ def test_two_causes_need_the_evidence_of_both() -> None:
 
 
 def test_the_prototype_set_is_complete_and_has_no_copies() -> None:
-    """Plan 11.1 and 13.4: three independent scenes of each kind."""
-    kinds = [case.kind for case in CASES]
+    """Plan 11.1 and 13.4: three independent scenes of each kind, and three more of two with the logs."""
+    kinds = [case.kind for case in CASES if not case.with_logs]
     assert {kind: kinds.count(kind) for kind in kinds} == dict.fromkeys(
         (
             *("F01", "F08", "F09", "N01", "S1", "S8a", "S13b", "S14", "S8b", "S9"),
@@ -541,10 +541,15 @@ def test_the_prototype_set_is_complete_and_has_no_copies() -> None:
         ),
         3,
     )
-    runs = {(case.scenario, Params(**case.params), case.first_look) for case in CASES}
+    later = [case.name for case in CASES if case.with_logs]
+    assert later == [
+        f"{kind}-{n}"
+        for kind, n in zip(["F15"] * 3 + ["F01"] * 3 + ["S8l"] * 3, [4, 5, 6] * 2 + [1, 2, 3], strict=True)
+    ]
+    runs = {(case.scenario, Params(**case.params), case.first_look, case.hidden) for case in CASES}
     assert len(runs) == len(CASES) and {scenario for scenario, *_ in runs} <= set(SCENARIOS)
-    early = {(scenario, params) for scenario, params, first in runs if first}  # share their recordings
-    assert early == {(scenario, params) for scenario, params, _ in runs if scenario == "like_window"}
+    early = {(scenario, params) for scenario, params, first, _ in runs if first}  # share their recordings
+    assert early == {(scenario, params) for scenario, params, *_ in runs if scenario == "like_window"}
 
 
 def test_a_verdict_without_rules_is_refused(make: Make) -> None:
@@ -576,9 +581,12 @@ def test_an_unjudged_recording_does_not_hide_a_later_one(make: Make, monkeypatch
     assert isinstance(samples._find(case, [unclear, clear]), Sample)
     assert samples._find(case, [unclear]) == "1 runs, none usable: observing"
     old = truth(
-        "fault", 5, questions=recorder.QUESTIONS - 1
+        "fault", 5, questions=recorder.WITH_SETS - 1
     )  # it cannot tell where the video is in the queue
     assert samples._find(case, [old]) == "1 runs, none usable: fault"
+    silent = truth("fault", 5, questions=recorder.WITH_LOGS - 1)
+    assert isinstance(samples._find(case, [silent]), Sample)
+    assert isinstance(samples._find(replace(case, with_logs=True), [silent]), str)
 
 
 def test_a_complaint_that_was_settled_before_the_cutoff_is_no_sample(

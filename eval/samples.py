@@ -8,7 +8,7 @@ from typing import Any
 
 from eval.cases import CASES, Case
 from lab.experiment import Params, truth_dir
-from lab.recorder import QUESTIONS, arrived, metrics_end, snapshot_dir
+from lab.recorder import WITH_LOGS, WITH_SETS, arrived, metrics_end, snapshot_dir
 from rootcause.contracts.base import TimeWindow
 from rootcause.tools import snapshot
 from rootcause.tools.snapshot import Snapshot
@@ -49,6 +49,7 @@ def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
     wanted = (case.scenario, asdict(Params(**case.params, record=True)))
     # An older truth lacks the parameters that were added since. They had their default then.
     runs = [t for t in truths if (t["scenario"], asdict(Params(**t["params"]))) == wanted]
+    least = WITH_LOGS if case.with_logs else 1 if case.kind in ANSWERED else WITH_SETS
     usable = [
         truth
         for truth in runs
@@ -56,7 +57,7 @@ def _find(case: Case, truths: list[dict[str, Any]]) -> Sample | str:
         and truth["expected_verdict_at_cutoff"] in JUDGED
         # Older recordings of it name an early moment at which the like was already stored.
         and (case.scenario != "like_window" or "stored_by" in truth["recording"]["first_look"])
-        and (case.kind in ANSWERED or truth["recording"].get("questions", 1) >= QUESTIONS)
+        and truth["recording"].get("questions", 1) >= least
     ]
     if not usable:
         return f"{len(runs)} runs, none usable: {', '.join(t['reason'] for t in runs)}" if runs else "not run"

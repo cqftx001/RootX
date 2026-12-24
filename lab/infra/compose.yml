@@ -74,6 +74,13 @@ services:
       interval: 2s
       retries: 30
 
+  # Without a volume: after a start, lab/shipper.py sends the log files again from their beginning.
+  loki:
+    image: grafana/loki:3.7.11
+    command: ["-config.file=/etc/loki/lab.yml"]
+    ports: ["127.0.0.1:13100:3100"]
+    volumes: ["./loki.yml:/etc/loki/lab.yml:ro"]
+
 volumes:
   mysql-data:
     labels: &owner { rootx.checkout: "${ROOTX_CHECKOUT:?start the lab with python -m lab}" }

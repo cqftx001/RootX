@@ -23,10 +23,12 @@ from redis.retry import Retry
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import ErrorCode
 from rootcause.resources import INVENTORY, redis_keys
+from rootcause.tools import logs
 from rootcause.tools import models as m
 from rootcause.tools.errors import ToolFailure
 from rootcause.tools.history import StatementHistory
 from rootcause.tools.partitions import partition_of
+from rootcause.tools.registry import TOOLS
 from rootcause.tools.toolbox import Observation
 
 SCHEMA = "streamhub"
@@ -60,6 +62,14 @@ def promql(metric: str, target: str) -> str:
 
 def _utc(value: datetime | None) -> datetime | None:
     return value.replace(tzinfo=UTC) if value else None
+
+
+def _nanos(at: datetime) -> int:
+    return (at - datetime.fromtimestamp(0, UTC)) // timedelta(microseconds=1) * 1000
+
+
+def _from_nanos(at: str | int) -> datetime:
+    return datetime.fromtimestamp(0, UTC) + timedelta(microseconds=int(at) // 1000)
 
 
 def _from_millis(score: float) -> datetime:
@@ -102,15 +112,18 @@ class LiveBackend:
         except KafkaException as error:
             raise _kafka_failure(error) from None
         except httpx.TimeoutException:
-            raise ToolFailure(ErrorCode.TIMEOUT, "prometheus timed out") from None
+            raise ToolFailure(ErrorCode.TIMEOUT, f"{TOOLS[tool].source} timed out") from None
         except httpx.HTTPError:
-            raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "prometheus is unavailable") from None
+            raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, f"{TOOLS[tool].source} is unavailable") from None
         except (LookupError, ValueError, TypeError):  # not the documented shape
             raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "the source gave an unexpected answer") from None
         complete = True
         if isinstance(data, m.Series):
             observed_at = data.samples[-1].at
             complete = len(data.samples) == len(args.instants)
+        elif isinstance(data, m.LogLines):
+            complete = len(data.lines) < args.limit and data.collected_until == args.window.end
+            observed_at = data.collected_until
         elif isinstance(data, m.ChangeLog):
             complete = len(data.changes) < _MAX_CHANGES
         available_at = max(observed_at, datetime.now(UTC))
@@ -164,6 +177,7 @@ class _Call:
             "mysql_table_indexes": self._table_indexes,
             "change_log": self._change_log,
             "prom_query_range": self._range,
+            "loki_query_range": self._logs,
         }
         return tools[tool](args)
 
@@ -493,14 +507,56 @@ class _Call:
             "end": args.instants[-1].timestamp(),
             "step": args.step_seconds,
         }
-        url = f"{self._settings.prometheus_url}/api/v1/query_range"
+        body = self._get(f"{self._settings.prometheus_url}/api/v1/query_range", params)
+        return m.Series(metric=args.metric, target=args.target, samples=read_samples(body))
+
+    def _get(self, url: str, params: dict[str, Any]) -> Any:
         body = bytearray()
         with self._http.stream("GET", url, params=params, timeout=self.left()) as response:
             response.raise_for_status()
             for chunk in response.iter_bytes():  # httpx limits the wait for each chunk, not the whole answer
                 body += chunk
                 self.left()
-        return m.Series(metric=args.metric, target=args.target, samples=read_samples(json.loads(body)))
+        return json.loads(body)
+
+    # ---- Loki ----
+
+    def _logs(self, args: m.LogArgs) -> m.LogLines:
+        if args.window.end > datetime.now(UTC) + _CLOCK_SKEW:
+            raise ToolFailure(ErrorCode.QUERY_REJECTED, "the window ends in the future")
+        # A registered name, so it cannot close the quotes.
+        stream = f'service="{args.service}"'
+        start, end = args.window.start, args.window.end
+        # A heartbeat of the collector says from when until when every line is stored. Without it, lost lines
+        # would pass for a quiet service. Asked first: what is stored afterwards does no harm.
+        until = datetime.now(UTC) + _CLOCK_SKEW
+        after = start + timedelta(microseconds=1)
+        beats = self._lines(f'{{{stream}, collector="heartbeat"}}', after, until, 1)
+        if beats:
+            [(at, text)] = beats[0]["values"]
+            since, anchor = map(int, text.split())
+            if since <= _nanos(start):
+                reached = min(end, _from_nanos(at))
+                found = self._lines(f'{{{stream}, level=~"WARN|ERROR"}}', start, reached, args.limit)
+                # The anchor was there before all of these. Asked last: if it is there still, the store was
+                # not emptied before the heartbeat came, nor since.
+                first, tick = _from_nanos(anchor), timedelta(microseconds=1)
+                if self._lines(f'{{{stream}, collector="anchor"}}', first, first + tick, 1):
+                    return m.LogLines(service=args.service, lines=logs.read(found), collected_until=reached)
+        message = "loki has no proof that the logs of this window were collected"
+        raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, message, no_data=True)
+
+    def _lines(self, query: str, start: datetime, end: datetime, limit: int) -> list[dict[str, Any]]:
+        if not self._settings.loki_url:
+            raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, "no log store is configured")
+        params = {
+            "query": query,
+            "start": _nanos(start),
+            "end": _nanos(end),
+            "limit": limit,
+            "direction": "backward",
+        }
+        return self._get(f"{self._settings.loki_url}/loki/api/v1/query_range", params)["data"]["result"]
 
 
 def committed_offsets(partitions: list[TopicPartition], expected: int) -> dict[int, int | None]:

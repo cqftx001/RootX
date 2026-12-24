@@ -3,7 +3,7 @@ nothing about an agent: they check the oracle, which has to accept the former an
 
 import hashlib
 from collections.abc import Callable, Iterator
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import timedelta
 from typing import Any
 
@@ -18,13 +18,14 @@ from eval.facts import (
     Fact,
     Facts,
 )
-from eval.oracle import INDEX, TOLD, Submission, cited, judge, supported
+from eval.oracle import INDEX, TOLD, TOLD_LINES, Submission, cited, judge, supported
 from eval.runner import Strategy, run
 from eval.samples import Sample
 from rootcause.contracts.base import Budget, TimeWindow
 from rootcause.contracts.diagnosis import RootCauseReport
 from rootcause.contracts.evidence import Evidence
 from rootcause.contracts.incident import Incident
+from rootcause.resources import INVENTORY
 from rootcause.tools.models import METRIC_GRID
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.toolbox import Toolbox
@@ -46,7 +47,8 @@ class _Work:
             i = self.ids[name] = result.evidence_ids[0]
             if result.ok:
                 parsed = TOOLS[tool].args.model_validate(args)
-                self.facts[i] = Fact(tool, parsed, result.data, self.box.evidence[i].observed_at)
+                known = self.box.evidence[i]
+                self.facts[i] = Fact(tool, parsed, result.data, known.observed_at, complete=known.complete)
         return result.data
 
     def both(self, name: str, tool: str, **args: Any) -> list[Any]:
@@ -92,6 +94,18 @@ class _Work:
                 query["lacks_index"] = not any(columns[0] == "followee_id" for columns in indexes[-1])
             yield query | {"evidence_ids": self.cite("statements", "indexes")}
 
+    def log_patterns(self) -> dict[str, Any]:
+        known = Facts(self.facts.values(), self.incident, self.box.now(), {})
+        told = [
+            dict(zip(("service", "level", "logger", "pattern", "exception"), line, strict=True))
+            | asdict(seen)
+            | {"evidence_ids": self.cite(line[0])}
+            for line, seen in known.logged().items()
+        ]
+        # The one that the case asks for has to be among those that are listed.
+        told.sort(key=lambda p: (p["level"] != "ERROR", -p["during"]))
+        return {"log_patterns": told[:TOLD_LINES], "omitted_log_patterns": len(told[TOLD_LINES:])}
+
     def cite(self, *names: str) -> list[str]:
         return [i for name, i in self.ids.items() if name in names or name.rpartition("_")[0] in names]
 
@@ -131,6 +145,12 @@ def _report(work: _Work, evidence: list[str], **parts: Any) -> RootCauseReport:
         "cost": {"calls": 0, "heavy_calls": 0, "tokens": 0, "elapsed_ms": 0},
     }
     values["slow_queries"] = list(work.slow_queries())
+    values |= work.log_patterns()
+    cut = Facts(work.facts.values(), work.incident, work.box.now(), {}).cut_logs()
+    parts["unknowns"] = [
+        *parts.get("unknowns", []),
+        *(f"{service} 的日志没有取全" for service in sorted(cut)),
+    ]
     events = sorted([*parts.pop("timeline", []), *work.timeline()], key=lambda e: e["at"])
     return RootCauseReport.model_validate(values | {"timeline": events} | parts)
 
@@ -150,6 +170,8 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
     for found in work.both("statements", "mysql_top_digests", limit=20):
         page = next(row.digest_id for row in found.digests if row.statement == FOLLOWER_PAGE)
     work.ask("plan", "mysql_explain", digest_id=page)
+    if "loki" in sample.case.hidden:
+        work.ask("logs", "loki_query_range", service="streamhub-worker", window=_json(incident.window))
     rejected = _rejected(work, sample)
     evidence = work.cite("published", "group", "indexes", "statements", "plan")
     return _fault(
@@ -158,8 +180,8 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
         "user_follow.idx_followers",
         evidence,
         sample.case.top_confidence,
-        # With the metrics hidden, "consumed" is the evidence that they are.
-        finding_evidence_ids=[*evidence, *work.cite("consumed")],
+        # With the metrics or the logs hidden, these are the evidence that they are.
+        finding_evidence_ids=[*evidence, *work.cite("consumed", "logs")],
         ruled_out=rejected,
         unknowns=[f"{source} is not available" for source in sample.case.hidden],
     )
@@ -299,6 +321,9 @@ def _like_path(incident: Incident, box: Toolbox) -> _Work:
 def _likes(incident: Incident, box: Toolbox, sample: Sample) -> RootCauseReport:
     work = _like_path(incident, box)
     ids = list(work.ids.values())
+    if sample.case.log:
+        for service in sorted(INVENTORY.services):
+            work.both(service, "loki_query_range", service=service)
     if sample.truth.causes:
         [(kind, target)] = sample.truth.causes
         return _fault(work, kind, target, ids)

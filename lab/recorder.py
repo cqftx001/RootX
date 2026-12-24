@@ -24,7 +24,7 @@ from rootcause.contracts.snapshot import SamplingCost, SnapshotReading
 from rootcause.resources import INVENTORY
 from rootcause.tools import snapshot
 from rootcause.tools.errors import ToolFailure
-from rootcause.tools.models import METRIC_GRID, METRIC_TARGETS, DigestList
+from rootcause.tools.models import METRIC_GRID, METRIC_TARGETS, DigestList, LogLines
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Backend
@@ -40,7 +40,9 @@ TIMEOUT = 5.0
 GROUP_TOOL = "kafka_group_describe"
 FOLLOW_GROUP = "streamhub-feed-follow"
 RELATION = {"viewer_id", "author_id"}
-SERIES_TOOL = "prom_query_range"  # asked again after a failure, and checked by its answers
+SERIES_TOOL = "prom_query_range"
+LOG_TOOL = "loki_query_range"
+STRETCHES = (SERIES_TOOL, LOG_TOOL)  # asked again after a failure, and checked by their answers
 UNREACHABLE = (ErrorCode.SOURCE_UNAVAILABLE, ErrorCode.TIMEOUT)
 FOLLOWER_PAGE = (  # of the fan-out
     "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"
@@ -48,8 +50,10 @@ FOLLOWER_PAGE = (  # of the fan-out
 )
 
 # Raised when the recorder asks something new. 2: where the event of the complaint is, and whether the like of
-# its user waits to be sent. 3: the set and the follow once more, after the queue.
-QUESTIONS = 3
+# its user waits to be sent. 3: the set and the follow once more, after the queue. 5: the logs; those of 4
+# lack lines without saying so (docs/execution/T1.9.md).
+QUESTIONS = 5
+WITH_SETS, WITH_LOGS = 3, 5
 LIKE_SPAN = timedelta(seconds=10)  # what lasts longer than this is no restart
 LIKE_METRICS = (("service_up", "streamhub-worker"), ("group_lag", LIKE_GROUP), ("group_members", LIKE_GROUP))
 
@@ -110,6 +114,7 @@ STANDING: list[Call] = [
     ("mysql_top_digests", {"limit": 20}),
     ("change_log", {"minutes": 120}),
 ]
+SERVICES = sorted(INVENTORY.services)
 SERIES = [(metric, target) for metric, targets in METRIC_TARGETS.items() for target in sorted(targets)]
 
 
@@ -132,6 +137,7 @@ class Recorder:
         self._due: dict[str, float] = {}
         self._covered = on_grid(datetime.now(UTC) - timedelta(seconds=SETTLED))  # metrics are recorded up to
         self._series_from = dict.fromkeys(SERIES, self._covered)
+        self._logs_from = dict.fromkeys(SERVICES, self._covered)
         self._stop = threading.Event()
         self._thread = threading.Thread(target=self._run, daemon=True)
 
@@ -178,6 +184,7 @@ class Recorder:
             calls += [call for call in questions(subject, self._path) if call not in calls]
         jobs = [self._pool.submit(self._read, *call) for call in calls]
         jobs += [self._pool.submit(self._read_series, *series, metrics_until) for series in SERIES]
+        jobs += [self._pool.submit(self._read_logs, service, metrics_until) for service in SERVICES]
         for job in jobs:
             job.result()
         # Where an event is can only be asked once the time of it is known, so with what was just read.
@@ -234,6 +241,16 @@ class Recorder:
         else:  # also the instant before: its answer may have been "nothing", which the failure took back
             self._series_from[metric, target] = window["start"]
 
+    def _read_logs(self, service: str, until: datetime) -> None:
+        """The same for the logs, as far as they have been collected. The next stretch begins there."""
+        start = self._logs_from[service]
+        if until <= start:
+            return
+        window = {"start": start, "end": until}
+        reading = self._read(LOG_TOOL, {"service": service, "window": window})
+        if reading.data:
+            self._logs_from[service] = LogLines.model_validate(reading.data).collected_until
+
     def cut(self, complaint: Subject | None = None) -> tuple[Subject, datetime, datetime]:
         """Reads everything once more and ends the recording. Returns the object of the complaint, the end of
         the incident window and the cutoff."""
@@ -251,6 +268,8 @@ class Recorder:
         self._tick(end, everything=True)
         if behind := [name for name, start in self._series_from.items() if start <= end]:
             raise RuntimeError(f"metrics were not recorded to the end: {behind[0]}")
+        if behind := [service for service, start in self._logs_from.items() if start < end]:
+            raise RuntimeError(f"the logs were not recorded to the end: {behind[0]}")
         return complaint, end, max(datetime.now(UTC), *(r.available_at for r in self.readings))
 
     def save(
@@ -333,6 +352,11 @@ def series_calls(window: TimeWindow, series: Sequence[tuple[str, str]] = SERIES)
     ]
 
 
+def log_calls(window: TimeWindow) -> list[Call]:
+    span = window.model_dump(mode="json")
+    return [(LOG_TOOL, {"service": service, "window": span}) for service in SERVICES]
+
+
 def gaps(
     recorded: snapshot.Snapshot, fan_out: bool = True, path: str = "feed", likes_too: bool = False
 ) -> list[str]:
@@ -367,6 +391,7 @@ def gaps(
     for window in (recorded.incident.baseline, recorded.incident.window):
         calls.append(("mysql_top_digests", {"limit": 20, "window": window.model_dump(mode="json")}))
         calls += series_calls(window, needed)
+        calls += log_calls(window)
     replay = ReplayBackend(recorded)
     failed = [(call, answer) for call in calls if "error" in (answer := _answer(replay, call))]
     missing = undated + [
@@ -380,7 +405,7 @@ def gaps(
         for r in last.values()
         if r.error in UNREACHABLE
         and not r.no_data
-        and r.tool != SERIES_TOOL
+        and r.tool not in STRETCHES
         and recorded.manifest.as_of - r.observed_at <= timedelta(seconds=TOOLS[r.tool].ttl_seconds)
     }
     missing += [f"{tool}: the source was unreachable at the cutoff" for tool in sorted(lost)]
@@ -440,10 +465,10 @@ def compare(recorded: snapshot.Snapshot, live: Backend) -> list[dict[str, Any]]:
     calls = [
         (r.tool, r.args)
         for r in {(r.tool, str(r.args)): r for r in recorded.readings}.values()
-        if r.tool != "prom_query_range"
+        if r.tool not in STRETCHES
     ]
     for window in (recorded.incident.window, recorded.incident.baseline):
-        calls += series_calls(window)
+        calls += series_calls(window) + log_calls(window)
     with ThreadPoolExecutor(WORKERS) as pool:
         answers = list(pool.map(lambda call: _answer(live, call), calls))
     result = []

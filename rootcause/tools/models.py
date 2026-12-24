@@ -25,6 +25,7 @@ def _registered(names: object, label: str) -> AfterValidator:
 
 
 GroupName = Annotated[str, _registered(INVENTORY.consumer_groups, "consumer group")]
+ServiceName = Annotated[str, _registered(INVENTORY.services, "service")]
 TableName = Annotated[str, _registered(INVENTORY.tables, "table")]
 # Names in a plan come from MySQL, but they are text of the explained statement.
 PlanName = Annotated[str, StringConstraints(pattern=r"^[\w$<>,]{1,64}$")]
@@ -115,6 +116,18 @@ class ExplainArgs(ContractModel):
 
 class TableArgs(ContractModel):
     table: TableName
+
+
+LOG_LIMIT = 500
+
+
+class LogArgs(ContractModel):
+    """The warnings and errors of a service, instead of free LogQL. The window includes its start and not its
+    end, so windows side by side count nothing twice."""
+
+    service: ServiceName
+    window: TimeWindow
+    limit: int = Field(default=LOG_LIMIT, ge=1, le=LOG_LIMIT)
 
 
 Metric = Literal["produce_rate", "consume_rate", "group_lag", "group_members", "service_up"]
@@ -340,6 +353,20 @@ class Change(ContractModel):
 
 class ChangeLog(ContractModel):
     changes: list[Change]  # newest first
+
+
+class LogLine(ContractModel):
+    at: UtcDatetime
+    level: Literal["WARN", "ERROR"]
+    logger: Text
+    pattern: Text  # the message with every value masked, see ``logs``
+    exception: Text | None = None  # class of the innermost cause
+
+
+class LogLines(ContractModel):
+    service: ServiceName
+    lines: list[LogLine]  # newest first
+    collected_until: UtcDatetime  # so far the store had them all; of what came later nothing is said
 
 
 class Sample(ContractModel):

@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -20,11 +21,12 @@ from redis.cluster import RedisCluster
 from redis.exceptions import AuthenticationError, NoPermissionError
 from redis.retry import Retry
 
+from lab import __main__ as control
 from lab import experiment, faults, normal, probe, seed, services
-from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
+from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, LOGS, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
 from lab.faults import LikeDispatchPending
 from lab.probe import LIKE_GROUP
-from lab.recorder import snapshot_dir
+from lab.recorder import STRETCHES, snapshot_dir
 from lab.traffic import Client
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
@@ -32,6 +34,7 @@ from rootcause.contracts.incident import Scope
 from rootcause.diagnosis.facts import PAGE
 from rootcause.tools import snapshot
 from rootcause.tools.budget import BudgetMeter
+from rootcause.tools.errors import ToolFailure
 from rootcause.tools.live import LiveBackend, promql
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
@@ -570,6 +573,7 @@ ONE_PER_SOURCE = [
     ("check_pull_follow", {"viewer_id": VIEWER, "author_id": PULL_AUTHOR}),
     ("kafka_group_describe", {"group": GROUP}),
     ("prom_query_range", {"metric": "service_up", "target": "streamhub-api"}),
+    ("loki_query_range", {"service": "streamhub-api"}),
 ]
 
 
@@ -589,6 +593,7 @@ def pointed_at(port: int) -> ReadOnlySettings:
         redis_port=port,
         kafka_bootstrap=f"127.0.0.1:{port}",
         prometheus_url=f"http://127.0.0.1:{port}",
+        loki_url=f"http://127.0.0.1:{port}",
         timeout_seconds=1,
     )
 
@@ -596,7 +601,7 @@ def pointed_at(port: int) -> ReadOnlySettings:
 def call_with_window(box: Toolbox, tool: str, args: dict[str, Any]) -> ToolResult[Any]:
     now = datetime.now(UTC)
     window = {"start": (now - timedelta(minutes=1)).isoformat(), "end": now.isoformat()}
-    return box.call(tool, args | ({"window": window} if tool == "prom_query_range" else {}))
+    return box.call(tool, args | ({"window": window} if tool in STRETCHES else {}))
 
 
 @pytest.mark.parametrize(("tool", "args"), ONE_PER_SOURCE)
@@ -649,9 +654,92 @@ def test_a_recording_holds_the_scene_and_not_the_answer() -> None:
         assert state.members == 0 and sum(p.lag for p in state.partitions) > 0
     up = {"metric": "service_up", "target": "streamhub-worker", "window": window, "step_seconds": 5}
     assert data(box.call("prom_query_range", up)).samples[-1].value == 0
+    for part in (recorded.incident.window, recorded.incident.baseline):
+        for service in ("streamhub-api", "streamhub-worker"):
+            logs = box.call("loki_query_range", {"service": service, "window": part.model_dump(mode="json")})
+            assert logs.ok and box.evidence[logs.evidence_ids[0]].complete
     names = recorded.incident.subject.model_dump(include={"viewer_id", "video_id"})
     assert not data(box.call("check_inbox_membership", names)).present
     assert all(e.available_at <= recorded.manifest.as_of for e in box.evidence.values())
+
+
+def logged(name: str) -> tuple[list[tuple[datetime, dict[str, Any]]], datetime]:
+    """What the log file of a service holds now, and from when on every line is in there: at midnight and
+    when it is full, StreamHub begins another one."""
+    lines = (LOGS / f"streamhub-{name}.json").read_text(encoding="utf-8").splitlines()
+    entries = [(datetime.fromisoformat(e["@timestamp"]).astimezone(UTC), e) for e in map(json.loads, lines)]
+    # Threads that log at the same moment may write in another order.
+    entries.sort(key=lambda entry: entry[0])
+    return entries, entries[0][0] + timedelta(seconds=2)
+
+
+def test_the_log_store_holds_what_the_services_wrote() -> None:
+    """Against the files themselves, which is where every line comes from."""
+    end = datetime.now(UTC) - timedelta(seconds=5)
+    compared = 0
+    for name in ("api", "worker"):
+        entries, first = logged(name)
+        window = TimeWindow(start=max(first, end - timedelta(minutes=110)), end=end)
+        written = [
+            entry["logger_name"]
+            for at, entry in entries
+            if entry["level"] in ("WARN", "ERROR") and window.start <= at < window.end
+        ]
+        args = TOOLS["loki_query_range"].args(service=f"streamhub-{name}", window=window)
+        seen = LiveBackend(settings()).run("loki_query_range", args, 5)
+        assert Counter(line.logger for line in seen.data.lines) == Counter(written[-500:])
+        assert seen.complete == (len(written) < 500)
+        compared += len(written)
+    assert compared, "run an experiment first: it leaves warnings"
+
+
+def test_a_stopped_collector_does_not_pass_for_a_quiet_service() -> None:
+    def ask(start: datetime, end: datetime) -> Any:
+        args = TOOLS["loki_query_range"].args(
+            service="streamhub-api", window=TimeWindow(start=start, end=end)
+        )
+        return LiveBackend(settings()).run("loki_query_range", args, 5)
+
+    services.stop(services.SHIPPER)
+    try:
+        stopped = datetime.now(UTC)
+        time.sleep(1)
+        with pytest.raises(ToolFailure, match="no proof") as failure:
+            ask(stopped, datetime.now(UTC))
+        assert failure.value.code is ErrorCode.SOURCE_UNAVAILABLE and failure.value.no_data
+        assert not ask(stopped - timedelta(seconds=30), stopped).complete
+    finally:
+        services.start_shipper()
+    deadline = time.monotonic() + 30
+    while not (seen := ask(stopped - timedelta(seconds=30), stopped + timedelta(seconds=1))).complete:
+        assert time.monotonic() < deadline, seen.data.collected_until  # it makes up for the time in between
+        time.sleep(0.2)
+
+
+def test_a_log_store_that_lost_everything_is_filled_again() -> None:
+    """The shipper keeps running and has to notice. Until then the tool must not take the empty store for a
+    quiet service."""
+    end = datetime.now(UTC) - timedelta(seconds=5)
+    # Only from the current file: what an older one held is gone for good, and the tool says so.
+    _, first = logged("worker")
+    window = TimeWindow(start=max(first, end - timedelta(minutes=60)), end=end)
+    args = TOOLS["loki_query_range"].args(service="streamhub-worker", window=window)
+
+    def ask() -> Any:
+        try:
+            return LiveBackend(settings()).run("loki_query_range", args, 5)
+        except ToolFailure:
+            return None
+
+    before = ask()
+    assert before and before.data.collected_until == end
+    control.compose("up", "-d", "--force-recreate", "--no-deps", "loki")
+    deadline = time.monotonic() + 60
+    while not (after := ask()) or after.data.collected_until < end:
+        assert time.monotonic() < deadline
+        time.sleep(0.1)
+    # The newest 500, if there are more.
+    assert after.complete == before.complete and after.data.lines == before.data.lines
 
 
 def test_the_change_log_tool_reads_what_operators_wrote(box: Toolbox) -> None:

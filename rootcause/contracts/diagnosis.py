@@ -184,6 +184,22 @@ class SlowQuery(ContractModel):
         return self
 
 
+class LogPattern(ContractModel):
+    """Warnings or errors that are alike once their values are masked, and that are new or many more than
+    before. A hint for a person, never the reason for a conclusion."""
+
+    service: Text
+    level: Literal["WARN", "ERROR"]
+    logger: Text
+    pattern: Text
+    exception: Text | None = None
+    before: int = Field(ge=0)
+    during: int = Field(ge=1)
+    at_least: bool = False  # the lines of the incident are not all known
+    first_at: UtcDatetime  # of the known ones
+    evidence_ids: list[Text] = Field(min_length=1)
+
+
 class Impact(ContractModel):
     summary: Text
     affected: list[Text] = []
@@ -229,6 +245,8 @@ class RootCauseReport(ContractModel):
     timeline: list[TimelineEvent] = []
     omitted_changes: int = Field(default=0, ge=0)  # known, and not in the timeline
     slow_queries: list[SlowQuery] = []  # whether or not they explain the complaint
+    log_patterns: list[LogPattern] = []
+    omitted_log_patterns: int = Field(default=0, ge=0)  # known, and not listed
     impact: Impact
     remediation: list[RemediationSuggestion] = []
     unknowns: list[Text] = []

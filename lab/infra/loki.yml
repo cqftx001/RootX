@@ -1,0 +1,35 @@
+# One process, nothing kept: "down" loses the store, and lab/shipper.py fills it again from the log files.
+auth_enabled: false
+server:
+  http_listen_port: 3100
+  log_level: warn
+common:
+  path_prefix: /loki
+  replication_factor: 1
+  ring: { kvstore: { store: inmemory }, instance_addr: 127.0.0.1 }
+  storage:
+    filesystem: { chunks_directory: /loki/chunks, rules_directory: /loki/rules }
+schema_config:
+  configs:
+    - from: "2026-01-01"
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index: { prefix: index_, period: 24h }
+querier:
+  query_ingesters_within: 0  # of a chunk that is kept open for long, also what is older than the usual 3 hours
+ingester:
+  max_chunk_age: 48h  # half of it is how much older than the newest line of a stream another one may be
+limits_config:
+  discover_log_levels: false
+  discover_service_name: []
+  allow_structured_metadata: false
+  max_entries_limit_per_query: 500  # as many as the agent may ask for
+  reject_old_samples: false  # a file may go back further than a week
+  max_line_size: 2MB  # lab/shipper.py leaves out what is longer, and says so; half a line is no JSON
+  ingestion_rate_mb: 32  # after a start, whole files come at once
+  ingestion_burst_size_mb: 64
+  per_stream_rate_limit: 32MB
+  per_stream_rate_limit_burst: 64MB
+analytics:
+  reporting_enabled: false

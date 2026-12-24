@@ -30,6 +30,7 @@ class Fact:
     args: Any
     data: Any
     observed_at: datetime
+    complete: bool = True
 
 
 @dataclass(frozen=True)
@@ -129,6 +130,17 @@ class Shown:
     at: datetime
     after: datetime | None
     until: datetime | None  # None: to the end of the window
+
+
+type Line = tuple[str, str, str, str, str | None]  # service, level, logger, pattern, exception
+
+
+@dataclass(frozen=True)
+class Logged:
+    before: int
+    during: int
+    at_least: bool
+    first_at: datetime
 
 
 class Facts:
@@ -315,6 +327,42 @@ class Facts:
             if row.executions
         ]
         return {row.digest_id: row for row in sorted(seen, key=lambda r: (r.executions, r.rows_examined))}
+
+    def logged(self) -> dict[Line, Logged]:
+        """The warnings and errors that are new or came three times as often as before, by what they say.
+        Only of the services whose usual lines are all known: otherwise nobody can call one new."""
+        spans = (self._incident.baseline, self._incident.window)
+        found: dict[Line, Logged] = {}
+        for service in {f.args.service for f in self._facts if f.tool == "loki_query_range"}:
+            sides = [
+                next(
+                    (
+                        f
+                        for f in self._facts
+                        if f.tool == "loki_query_range" and (f.args.service, f.args.window) == (service, span)
+                    ),
+                    None,
+                )
+                for span in spans
+            ]
+            if None in sides or not sides[0].complete:
+                continue
+            times: list[dict[Line, list[datetime]]] = [{}, {}]
+            for side, fact in zip(times, sides, strict=True):
+                for line in fact.data.lines:
+                    key = (service, line.level, line.logger, line.pattern, line.exception)
+                    side.setdefault(key, []).append(line.at)
+            usual, now = times
+            seconds = [Fraction((span.end - span.start) / timedelta(microseconds=1)) for span in spans]
+            for key, seen in now.items():
+                before = len(usual.get(key, ()))
+                if len(seen) / seconds[1] >= 3 * before / seconds[0]:
+                    found[key] = Logged(before, len(seen), not sides[1].complete, min(seen))
+        return found
+
+    def cut_logs(self) -> set[str]:
+        """The services of which not every line is known."""
+        return {f.args.service for f in self._facts if f.tool == "loki_query_range" and not f.complete}
 
     def page_growth(self) -> Fraction | None:
         """Of one and the same statement: variants of it may differ in cost without anything being wrong."""

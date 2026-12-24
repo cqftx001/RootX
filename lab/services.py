@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import subprocess
+import sys
 import time
 import urllib.error
 import urllib.request
@@ -13,13 +14,17 @@ from pathlib import Path
 
 from lab.config import (
     KAFKA_BOOTSTRAP,
+    LOGS,
     MYSQL_PORT,
     REDIS_PASSWORD,
     REDIS_PORTS,
+    ROOT,
     SERVICE_PORTS,
     STATE,
     STREAMHUB,
 )
+
+SHIPPER = "shipper"
 
 
 def java_home() -> str:
@@ -80,6 +85,7 @@ def start(name: str) -> None:
 
 
 def _launch(name: str) -> int:
+    command = [f"{java_home()}/bin/java", "-Xmx512m", "-jar", str(jar(name))]
     # Not the whole environment: Spring reads SPRING_DATASOURCE_URL and the like from it, and those would
     # win over the addresses below.
     env = {key: os.environ[key] for key in ("PATH", "HOME", "TMPDIR", "LANG") if key in os.environ} | {
@@ -90,19 +96,23 @@ def _launch(name: str) -> int:
         "KAFKA_BOOTSTRAP": KAFKA_BOOTSTRAP,
         "REDIS_CLUSTER_NODES": ",".join(f"127.0.0.1:{port}" for port in REDIS_PORTS),
         "SPRING_DATA_REDIS_PASSWORD": REDIS_PASSWORD,
+        "LOGGING_FILE_NAME": str(LOGS / f"streamhub-{name}.json"),  # without it StreamHub writes none
         # The S3 client only needs values to be constructed; the lab has no object storage.
         "AWS_REGION": "us-east-1",
         "AWS_ACCESS_KEY_ID": "lab",
         "AWS_SECRET_ACCESS_KEY": "lab",
     }
+    return _spawn(name, command, env)
+
+
+def start_shipper() -> None:
+    if owned_pid(SHIPPER) is None:
+        _spawn(SHIPPER, [sys.executable, "-m", "lab.shipper"], os.environ | {"PYTHONPATH": str(ROOT)})
+
+
+def _spawn(name: str, command: list[str], env: dict[str, str]) -> int:
     with (STATE / f"{name}.log").open("ab") as log:
-        process = subprocess.Popen(
-            [f"{java_home()}/bin/java", "-Xmx512m", "-jar", str(jar(name))],
-            env=env,
-            stdout=log,
-            stderr=log,
-            start_new_session=True,
-        )
+        process = subprocess.Popen(command, env=env, stdout=log, stderr=log, start_new_session=True)
     record = {"pid": process.pid, "identity": process_identity(process.pid)}
     (STATE / f"{name}.json").write_text(json.dumps(record))
     return process.pid
