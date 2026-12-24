@@ -366,6 +366,102 @@
       "title": "RunCost",
       "type": "object"
     },
+    "SlowQuery": {
+      "additionalProperties": false,
+      "description": "A statement that got much more expensive. Costs are averages of one execution, before and during.",
+      "properties": {
+        "digest_id": {
+          "minLength": 1,
+          "title": "Digest Id",
+          "type": "string"
+        },
+        "statement": {
+          "minLength": 1,
+          "title": "Statement",
+          "type": "string"
+        },
+        "table": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Table"
+        },
+        "lookup_columns": {
+          "default": [],
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "title": "Lookup Columns",
+          "type": "array"
+        },
+        "lacks_index": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Lacks Index"
+        },
+        "executions": {
+          "minimum": 1,
+          "title": "Executions",
+          "type": "integer"
+        },
+        "rows_before": {
+          "minimum": 0,
+          "title": "Rows Before",
+          "type": "number"
+        },
+        "rows_during": {
+          "minimum": 0,
+          "title": "Rows During",
+          "type": "number"
+        },
+        "ms_before": {
+          "minimum": 0,
+          "title": "Ms Before",
+          "type": "number"
+        },
+        "ms_during": {
+          "minimum": 0,
+          "title": "Ms During",
+          "type": "number"
+        },
+        "evidence_ids": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Evidence Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "digest_id",
+        "statement",
+        "executions",
+        "rows_before",
+        "rows_during",
+        "ms_before",
+        "ms_during",
+        "evidence_ids"
+      ],
+      "title": "SlowQuery",
+      "type": "object"
+    },
     "TimeWindow": {
       "additionalProperties": false,
       "properties": {
@@ -622,6 +718,14 @@
       "minimum": 0,
       "title": "Omitted Changes",
       "type": "integer"
+    },
+    "slow_queries": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/SlowQuery"
+      },
+      "title": "Slow Queries",
+      "type": "array"
     },
     "impact": {
       "$ref": "#/$defs/Impact"

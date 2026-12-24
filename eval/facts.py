@@ -29,6 +29,21 @@ class Fact:
 
 
 @dataclass(frozen=True)
+class Grown:
+    """What one execution of a statement cost on average, before and during the incident."""
+
+    statement: str
+    executions: int
+    rows: tuple[float, float]
+    ms: tuple[float, float]
+
+    @property
+    def slow(self) -> bool:
+        """Ten times the rows, counting none as one, and at least twice the time."""
+        return self.rows[1] >= 10 * max(self.rows[0], 1) and self.ms[1] >= 2 * self.ms[0]
+
+
+@dataclass(frozen=True)
 class Shown:
     """An anomaly as the samples show it: first seen at ``at``, and begun after ``after``."""
 
@@ -186,6 +201,26 @@ class Facts:
         )
         return {digest: (executions, examined / executions) for executions, examined, digest in rows}
 
+    def grown(self) -> dict[str, Grown]:
+        """By digest, for what ran both before and during."""
+        before, during = (self._costs(w) for w in (self._incident.baseline, self._incident.window))
+        return {
+            digest: Grown(now.statement, now.executions, *zip(_each(before[digest]), _each(now), strict=True))
+            for digest, now in during.items()
+            if digest in before
+        }
+
+    def _costs(self, window: TimeWindow) -> dict[str, m.DigestStat]:
+        """From the evidence that saw most, if there are several."""
+        seen = [
+            row
+            for f in self._facts
+            if f.tool == "mysql_top_digests" and f.args.window and _within(f.args.window, window)
+            for row in f.data.digests
+            if row.executions
+        ]
+        return {row.digest_id: row for row in sorted(seen, key=lambda r: (r.executions, r.rows_examined))}
+
     def page_growth(self) -> float | None:
         """Of one and the same statement: variants of it may differ in cost without anything being wrong."""
         before = self.rows_per_page(self._incident.baseline)
@@ -239,6 +274,10 @@ class Facts:
         ]
 
 
+def _each(row: m.DigestStat) -> tuple[float, float]:
+    return row.rows_examined / row.executions, row.total_ms / row.executions
+
+
 def _within(inner: TimeWindow, outer: TimeWindow) -> bool:
     return outer.start <= inner.start and inner.end <= outer.end
 
@@ -254,18 +293,31 @@ def _below(value: float | None, limit: float) -> bool:
     return value is not None and value < limit
 
 
+def _followers_have_index(f: Facts) -> list[bool]:
+    """For each time that somebody looked. The name says nothing: the index has to begin with the author."""
+    found = f.of("mysql_table_indexes", table="user_follow")
+    return [any(columns[0] == "followee_id" for columns in d.indexes.values()) for d in found]
+
+
 def _index_is_gone(f: Facts) -> bool:
-    return any("idx_followers" in d.missing for d in f.of("mysql_table_indexes", table="user_follow"))
+    return not all(_followers_have_index(f))
 
 
 def _no_index_is_gone(f: Facts) -> bool:
-    found = f.of("mysql_table_indexes", table="user_follow")
-    return bool(found) and not any(d.missing for d in found)
+    found = _followers_have_index(f)
+    return bool(found) and all(found)
 
 
 def _page_avoids_index(f: Facts) -> bool:
+    """MySQL reads the table by something else than an index that begins with the author."""
     plans = f.page_plans()
-    return bool(plans) and all(access.key != "idx_followers" for access in plans)
+    good = {
+        name
+        for d in f.of("mysql_table_indexes", table="user_follow")
+        for name, columns in d.indexes.items()
+        if columns[0] == "followee_id"
+    }
+    return bool(plans) and all(access.key not in {*good, "idx_followers"} for access in plans)
 
 
 def _group_has_members(f: Facts) -> bool:
@@ -454,6 +506,18 @@ NORMAL = Rules(
 )
 
 
+# A PUSH author whose video is where it belongs, too.
+DELIVERED = Rules(
+    accepted=(
+        {
+            "get_video_state": _video_is_out,
+            "check_follow_relation": _shows("check_follow_relation", "following"),
+            "check_inbox_membership": _shows("check_inbox_membership", "present"),
+        },
+    )
+)
+
+
 def _like(**wanted: bool) -> Check:
     """Of the user who complains. A shard that is not loaded shows nothing."""
     return lambda f: any(
@@ -568,7 +632,7 @@ class Path:
 
 
 PATHS = {
-    "feed_missing": Path("B1", RULES, {"normal": NORMAL}),
+    "feed_missing": Path("B1", RULES, {"normal": Rules(accepted=NORMAL.accepted + DELIVERED.accepted)}),
     "like_gap": Path(
         "B2",
         LIKE_RULES,

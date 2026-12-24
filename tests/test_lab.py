@@ -29,6 +29,7 @@ from lab.traffic import Client
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
 from rootcause.contracts.incident import Scope
+from rootcause.diagnosis.facts import PAGE
 from rootcause.tools import snapshot
 from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.live import LiveBackend, promql
@@ -420,6 +421,23 @@ def test_missing_index_is_visible_in_the_plan_and_the_index_list(
             cursor.execute("ALTER TABLE user_follow ADD INDEX idx_followers (followee_id, follower_id)")
     assert data(indexes).missing == ["idx_followers"]
     assert box.evidence[indexes.evidence_ids[0]].anomalous
+    assert not PAGE.served(data(indexes).indexes)
+
+
+def test_a_renamed_index_still_serves_the_follower_page(box: Toolbox, mysql: pymysql.cursors.Cursor) -> None:
+    root = pymysql.connect(
+        host="127.0.0.1", port=MYSQL_PORT, user="root", password="root", database="streamhub"
+    )
+    with root, root.cursor() as cursor:
+        page = " AND follower_id > 0 ORDER BY follower_id LIMIT 500"
+        cursor.execute(f"SELECT follower_id FROM user_follow WHERE followee_id = 2000{page}")
+        cursor.execute("ALTER TABLE user_follow RENAME INDEX idx_followers TO idx_renamed")
+        try:
+            assert follower_page_plan(box, mysql).key == "idx_renamed"
+            indexes = data(box.call("mysql_table_indexes", {"table": "user_follow"}))
+        finally:
+            cursor.execute("ALTER TABLE user_follow RENAME INDEX idx_renamed TO idx_followers")
+    assert indexes.missing == ["idx_followers"] and PAGE.served(indexes.indexes)
 
 
 # ---- experiments ----

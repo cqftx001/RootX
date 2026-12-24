@@ -260,6 +260,7 @@ def test_a_claim_may_not_lean_on_unrelated_changes(make: Make, entries: str) -> 
         work.ask("log", "change_log", minutes=60)
         reference._queue(work)
         work.ask("indexes", "mysql_table_indexes", table="user_follow")
+        work.both("statements", "mysql_top_digests", limit=20)
         work.ask("plan", "mysql_explain", digest_id=PAGE)
         return reference._fault(work, *INDEX, list(work.ids.values()))
 

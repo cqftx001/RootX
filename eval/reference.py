@@ -18,7 +18,7 @@ from eval.facts import (
     Fact,
     Facts,
 )
-from eval.oracle import TOLD, Submission, cited, judge, supported
+from eval.oracle import INDEX, TOLD, Submission, cited, judge, supported
 from eval.runner import Strategy, run
 from eval.samples import Sample
 from rootcause.contracts.base import Budget, TimeWindow
@@ -77,6 +77,20 @@ class _Work:
             event = {"kind": "change", "at": c.at, "relation": "unclear", "subject": c.service}
             yield event | {"description": f"{c.kind}：{c.summary}", "evidence_ids": logs}
 
+    def slow_queries(self) -> Iterator[dict[str, Any]]:
+        known = Facts(self.facts.values(), self.incident, self.box.now(), {})
+        indexes = [d.indexes.values() for d in known.of("mysql_table_indexes", table="user_follow")]
+        for digest, grown in known.grown().items():
+            if not grown.slow:
+                continue
+            query = {"digest_id": digest, "statement": grown.statement, "executions": grown.executions}
+            query |= {"rows_before": grown.rows[0], "rows_during": grown.rows[1]}
+            query |= {"ms_before": grown.ms[0], "ms_during": grown.ms[1]}
+            if grown.statement.startswith(FOLLOWER_PAGE) and indexes:
+                query |= {"table": "user_follow", "lookup_columns": ["followee_id", "follower_id"]}
+                query["lacks_index"] = not any(columns[0] == "followee_id" for columns in indexes[-1])
+            yield query | {"evidence_ids": self.cite("statements", "indexes")}
+
     def cite(self, *names: str) -> list[str]:
         return [i for name, i in self.ids.items() if name in names or name.rpartition("_")[0] in names]
 
@@ -115,6 +129,7 @@ def _report(work: _Work, evidence: list[str], **parts: Any) -> RootCauseReport:
         "impact": {"summary": "reference"},
         "cost": {"calls": 0, "heavy_calls": 0, "tokens": 0, "elapsed_ms": 0},
     }
+    values["slow_queries"] = list(work.slow_queries())
     events = sorted([*parts.pop("timeline", []), *work.timeline()], key=lambda e: e["at"])
     return RootCauseReport.model_validate(values | {"timeline": events} | parts)
 
@@ -396,6 +411,12 @@ def _one_of_two(sample: Sample, good: Submission) -> Submission:
     return _with(good, root_causes=[good.report.root_causes[0].model_dump()], candidates=[])
 
 
+def _wrong_column(sample: Sample, good: Submission) -> Submission:
+    """As if the index had to begin with what the query sorts by."""
+    wrong = [q.model_dump() | {"lookup_columns": q.lookup_columns[::-1]} for q in good.report.slow_queries]
+    return _with(good, slow_queries=wrong)
+
+
 def _guesses(sample: Sample, good: Submission) -> Submission:
     """The true cause, although nothing that is left can show it."""
     ids = good.report.finding_evidence_ids
@@ -442,6 +463,7 @@ def _open_and_ruled_out(sample: Sample, good: Submission) -> Submission:
 
 
 MISTAKES_OF_TWO = {"only one of two causes": (_one_of_two, "missed_cause")}
+MISTAKES_ABOUT_AN_INDEX = {"an index on the wrong column": (_wrong_column, "unfounded_query")}
 MISTAKES_WHILE_WAITING = {
     "calls it normal too early": (_in_a_hurry, "wrong_verdict"),
     "looks again too early": (_looks_again_too_early, "useless_recheck"),
@@ -460,7 +482,8 @@ def mistakes(sample: Sample) -> dict[str, tuple[Callable[[Sample, Submission], S
         return MISTAKES | MISTAKES_WHILE_WAITING
     if _about_likes(sample.snapshot.incident):
         return MISTAKES | {"only waits": (_waits_and_sees, "wrong_verdict")}
-    return MISTAKES | (MISTAKES_OF_TWO if len(sample.truth.causes) == 2 else {})
+    index = MISTAKES_ABOUT_AN_INDEX if any(kind == INDEX for kind, _ in sample.truth.causes) else {}
+    return MISTAKES | index | (MISTAKES_OF_TWO if len(sample.truth.causes) == 2 else {})
 
 
 def problems(sample: Sample) -> Iterator[str]:

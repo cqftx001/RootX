@@ -160,6 +160,30 @@ class TimelineEvent(ContractModel):
         return self
 
 
+class SlowQuery(ContractModel):
+    """A statement that got much more expensive. Costs are averages of one execution, before and during."""
+
+    digest_id: Text
+    statement: Text  # as MySQL normalized it, without any values
+    table: Text | None = None  # None: the statement is not simple enough to say
+    lookup_columns: list[Text] = []  # an index made for it begins with these
+    lacks_index: bool | None = None  # whether no index of the table begins like that. None: nobody looked
+    executions: int = Field(ge=1)  # during the incident
+    rows_before: float = Field(ge=0)
+    rows_during: float = Field(ge=0)
+    ms_before: float = Field(ge=0)
+    ms_during: float = Field(ge=0)
+    evidence_ids: list[Text] = Field(min_length=1)
+
+    @model_validator(mode="after")
+    def _check(self) -> Self:
+        if self.table is None and (self.lookup_columns or self.lacks_index is not None):
+            raise ValueError("nothing is known about the index of an unknown table")
+        if self.lacks_index and not self.lookup_columns:
+            raise ValueError("a missing index needs its columns")
+        return self
+
+
 class Impact(ContractModel):
     summary: Text
     affected: list[Text] = []
@@ -204,6 +228,7 @@ class RootCauseReport(ContractModel):
     ruled_out: list[RuledOut] = []
     timeline: list[TimelineEvent] = []
     omitted_changes: int = Field(default=0, ge=0)  # known, and not in the timeline
+    slow_queries: list[SlowQuery] = []  # whether or not they explain the complaint
     impact: Impact
     remediation: list[RemediationSuggestion] = []
     unknowns: list[Text] = []

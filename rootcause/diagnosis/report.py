@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from rootcause.contracts.base import Budget
 from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
-from rootcause.diagnosis import timeline
+from rootcause.diagnosis import queries, timeline
 from rootcause.diagnosis.casebook import Casebook
 from rootcause.diagnosis.verify import hypotheses, verify
 from rootcause.tools.registry import TOOLS
@@ -163,6 +163,7 @@ def _common(
         "impact": {"summary": impact},
         "timeline": timeline.events(case, normal),
         "omitted_changes": timeline.omitted(case),
+        "slow_queries": queries.slow(case),
         "cost": {
             "calls": limit.calls - left.calls,
             "heavy_calls": limit.heavy_calls - left.heavy_calls,
