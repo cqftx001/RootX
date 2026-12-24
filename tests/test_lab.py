@@ -6,6 +6,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections import Counter
 from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -21,10 +22,10 @@ from redis.exceptions import AuthenticationError, NoPermissionError
 from redis.retry import Retry
 
 from lab import experiment, faults, normal, probe, seed, services
-from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
+from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, LOGS, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
 from lab.faults import LikeDispatchPending
 from lab.probe import LIKE_GROUP
-from lab.recorder import snapshot_dir
+from lab.recorder import STRETCHES, snapshot_dir
 from lab.traffic import Client
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
@@ -570,6 +571,7 @@ ONE_PER_SOURCE = [
     ("check_pull_follow", {"viewer_id": VIEWER, "author_id": PULL_AUTHOR}),
     ("kafka_group_describe", {"group": GROUP}),
     ("prom_query_range", {"metric": "service_up", "target": "streamhub-api"}),
+    ("loki_query_range", {"service": "streamhub-api"}),
 ]
 
 
@@ -589,6 +591,7 @@ def pointed_at(port: int) -> ReadOnlySettings:
         redis_port=port,
         kafka_bootstrap=f"127.0.0.1:{port}",
         prometheus_url=f"http://127.0.0.1:{port}",
+        loki_url=f"http://127.0.0.1:{port}",
         timeout_seconds=1,
     )
 
@@ -596,7 +599,7 @@ def pointed_at(port: int) -> ReadOnlySettings:
 def call_with_window(box: Toolbox, tool: str, args: dict[str, Any]) -> ToolResult[Any]:
     now = datetime.now(UTC)
     window = {"start": (now - timedelta(minutes=1)).isoformat(), "end": now.isoformat()}
-    return box.call(tool, args | ({"window": window} if tool == "prom_query_range" else {}))
+    return box.call(tool, args | ({"window": window} if tool in STRETCHES else {}))
 
 
 @pytest.mark.parametrize(("tool", "args"), ONE_PER_SOURCE)
@@ -649,9 +652,32 @@ def test_a_recording_holds_the_scene_and_not_the_answer() -> None:
         assert state.members == 0 and sum(p.lag for p in state.partitions) > 0
     up = {"metric": "service_up", "target": "streamhub-worker", "window": window, "step_seconds": 5}
     assert data(box.call("prom_query_range", up)).samples[-1].value == 0
+    for part in (recorded.incident.window, recorded.incident.baseline):
+        for service in ("streamhub-api", "streamhub-worker"):
+            logs = box.call("loki_query_range", {"service": service, "window": part.model_dump(mode="json")})
+            assert logs.ok and box.evidence[logs.evidence_ids[0]].complete
     names = recorded.incident.subject.model_dump(include={"viewer_id", "video_id"})
     assert not data(box.call("check_inbox_membership", names)).present
     assert all(e.available_at <= recorded.manifest.as_of for e in box.evidence.values())
+
+
+@pytest.mark.parametrize("name", ["api", "worker"])
+def test_the_log_store_holds_what_the_service_wrote(name: str) -> None:
+    """Against the file itself, which is where every line comes from."""
+    end = datetime.now(UTC) - timedelta(seconds=5)
+    window = TimeWindow(start=end - timedelta(minutes=110), end=end)
+    entries = map(json.loads, (LOGS / f"streamhub-{name}.json").read_text(encoding="utf-8").splitlines())
+    written = [
+        entry["logger_name"]
+        for entry in entries
+        if entry["level"] in ("WARN", "ERROR")
+        and window.start <= datetime.fromisoformat(entry["@timestamp"]) < window.end
+    ]
+    args = TOOLS["loki_query_range"].args(service=f"streamhub-{name}", window=window)
+    seen = LiveBackend(settings()).run("loki_query_range", args, 5)
+    assert written, "a start alone leaves a warning on macOS; elsewhere cause one first"
+    assert Counter(line.logger for line in seen.data.lines) == Counter(written[-500:])
+    assert seen.complete == (len(written) < 500)
 
 
 def test_the_change_log_tool_reads_what_operators_wrote(box: Toolbox) -> None:

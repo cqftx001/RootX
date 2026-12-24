@@ -10,7 +10,7 @@ permissions:
 
 env:
   # The StreamHub commit this project diagnoses. Keep in sync with rootcause/resources/streamhub.toml.
-  STREAMHUB_REF: 0fc214bf3c48d71e6f11aa31801dcac23f200bff
+  STREAMHUB_REF: f6ddb7ed10d2cd9fdae12bee485c8c17661aa70b
 
 jobs:
   check:

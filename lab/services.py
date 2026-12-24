@@ -91,8 +91,7 @@ def _launch(name: str) -> int:
         "KAFKA_BOOTSTRAP": KAFKA_BOOTSTRAP,
         "REDIS_CLUSTER_NODES": ",".join(f"127.0.0.1:{port}" for port in REDIS_PORTS),
         "SPRING_DATA_REDIS_PASSWORD": REDIS_PASSWORD,
-        "LOGGING_FILE_NAME": str(LOGS / f"streamhub-{name}.json"),
-        "LOGGING_STRUCTURED_FORMAT_FILE": "logstash",
+        "LOGGING_FILE_NAME": str(LOGS / f"streamhub-{name}.json"),  # without it StreamHub writes none
         # The S3 client only needs values to be constructed; the lab has no object storage.
         "AWS_REGION": "us-east-1",
         "AWS_ACCESS_KEY_ID": "lab",
