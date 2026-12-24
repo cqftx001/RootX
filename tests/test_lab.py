@@ -668,7 +668,8 @@ def test_the_log_store_holds_what_the_service_wrote(name: str) -> None:
     """Against the file itself, which is where every line comes from."""
     end = datetime.now(UTC) - timedelta(seconds=5)
     lines = (LOGS / f"streamhub-{name}.json").read_text(encoding="utf-8").splitlines()
-    entries = [json.loads(line) for line in lines]
+    # Threads that log at the same moment may write in another order.
+    entries = sorted(map(json.loads, lines), key=lambda e: datetime.fromisoformat(e["@timestamp"]))
     # Of the time before the first line the tool rightly says nothing.
     first = datetime.fromisoformat(entries[0]["@timestamp"]).astimezone(UTC) + timedelta(seconds=2)
     window = TimeWindow(start=max(first, end - timedelta(minutes=110)), end=end)
