@@ -667,8 +667,11 @@ def test_a_recording_holds_the_scene_and_not_the_answer() -> None:
 def test_the_log_store_holds_what_the_service_wrote(name: str) -> None:
     """Against the file itself, which is where every line comes from."""
     end = datetime.now(UTC) - timedelta(seconds=5)
-    window = TimeWindow(start=end - timedelta(minutes=110), end=end)
-    entries = map(json.loads, (LOGS / f"streamhub-{name}.json").read_text(encoding="utf-8").splitlines())
+    lines = (LOGS / f"streamhub-{name}.json").read_text(encoding="utf-8").splitlines()
+    entries = [json.loads(line) for line in lines]
+    # Of the time before the first line the tool rightly says nothing.
+    first = datetime.fromisoformat(entries[0]["@timestamp"]).astimezone(UTC) + timedelta(seconds=2)
+    window = TimeWindow(start=max(first, end - timedelta(minutes=110)), end=end)
     written = [
         entry["logger_name"]
         for entry in entries
@@ -677,7 +680,7 @@ def test_the_log_store_holds_what_the_service_wrote(name: str) -> None:
     ]
     args = TOOLS["loki_query_range"].args(service=f"streamhub-{name}", window=window)
     seen = LiveBackend(settings()).run("loki_query_range", args, 5)
-    assert written, "a start alone leaves a warning on macOS; elsewhere cause one first"
+    assert written, "run an experiment first: it leaves warnings"
     assert Counter(line.logger for line in seen.data.lines) == Counter(written[-500:])
     assert seen.complete == (len(written) < 500)
 
