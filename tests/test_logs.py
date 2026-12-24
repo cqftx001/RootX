@@ -656,7 +656,7 @@ def test_long_files_are_sent_in_parts(store: Store, tmp_path: Path, monkeypatch:
     monkeypatch.setattr(shipper, "BATCH", 300)
     file = tmp_path / "api.json"
     file.write_text("".join(entry(i) for i in range(20)))
-    store.answers = [204, 204, 204, 204, 400]  # first the anchor
+    store.answers = [204, 204, 204, 204, 204, 400]  # the anchor, two parts with a heartbeat each
     ship = shipped(file)
     with pytest.raises(SystemExit, match="too old"):
         ship.round()
