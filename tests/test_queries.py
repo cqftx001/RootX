@@ -7,16 +7,19 @@ import pytest
 from scenes import PAGE, Make, at, plan, reading, scene
 
 from eval import reference
-from eval.facts import Needs, needs
+from eval.facts import FOLLOWER_PAGE, Grown, Needs, needs
 from eval.oracle import judge
 from eval.queries import measure
 from eval.runner import run
 from eval.samples import Sample
 from rootcause.contracts.diagnosis import SlowQuery
+from rootcause.contracts.incident import Incident
 from rootcause.contracts.snapshot import SnapshotReading
 from rootcause.diagnosis.engine import STRATEGIES
-from rootcause.diagnosis.queries import Lookup, lookup
+from rootcause.diagnosis.queries import Change, Cost, Lookup, lookup
 from rootcause.render import as_text
+from rootcause.tools import models as m
+from rootcause.tools.toolbox import Toolbox
 
 FOLLOWERS = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ? AND `follower_id` > ?"
 VIDEOS = (
@@ -28,20 +31,25 @@ SLOW = "e" * 64
 @pytest.mark.parametrize(
     ("statement", "expected"),
     [
-        (f"{FOLLOWERS} ORDER BY `follower_id` LIMIT ?", ("user_follow", ("followee_id",), ("follower_id",))),
-        (VIDEOS, ("video_info", ("author_id",), ("published_at", "id"))),
+        (
+            f"{FOLLOWERS} ORDER BY `follower_id` LIMIT ?",
+            ("user_follow", ("followee_id",), ("follower_id",), ("follower_id",)),
+        ),
+        (VIDEOS, ("video_info", ("author_id",), (), ("published_at", "id"))),
         (
             "SELECT `a` FROM `user_follow` WHERE `follower_id` = ? AND `followee_id` IN (...)",
-            ("user_follow", ("follower_id", "followee_id"), ()),
+            ("user_follow", ("follower_id", "followee_id"), (), ()),
         ),
-        ("SELECT `id` FROM `t` WHERE STATUS = ? AND `at` <= ? LIMIT ?", ("t", ("status",), ("at",))),
-        ("SELECT MAX ( `id` ) FROM `t` WHERE `at` >= ?", ("t", (), ("at",))),
+        ("SELECT `id` FROM `t` WHERE STATUS = ? AND `at` <= ? LIMIT ?", ("t", ("status",), ("at",), ())),
+        ("SELECT MAX ( `id` ) FROM `t` WHERE `at` >= ?", ("t", (), ("at",), ())),
+        ("SELECT `a` FROM `t` WHERE `at` >= ? AND `id` > ?", ("t", (), ("at", "id"), ())),
     ],
 )
 def test_the_columns_come_from_the_statement(statement: str, expected: tuple[Any, ...]) -> None:
     found = lookup(statement)
     assert found == Lookup(*expected)
-    assert needs(statement) == Needs(found.table, found.equal, found.columns)
+    leading = frozenset(found.equal or found.ranges or found.order[:1])
+    assert needs(statement) == Needs(found.table, leading, found.columns)
 
 
 @pytest.mark.parametrize(
@@ -67,11 +75,21 @@ def test_nothing_is_claimed_about_a_statement_that_is_not_simple(statement: str)
 def test_an_index_serves_a_statement_that_compares_its_first_column() -> None:
     page = lookup(FOLLOWERS)
     assert page and page.columns == ("followee_id", "follower_id")
-    assert page.served({"any_name": ["followee_id"]})
-    assert not page.served({"PRIMARY": ["follower_id", "followee_id"]})  # everybody's followers, in order
-    assert not page.served({})
-    ranged = Lookup("t", (), ("at", "id"))
-    assert ranged.served({"x": ["at"]}) and not ranged.served({"x": ["id", "at"]})
+    assert page.lacks({"any_name": ["followee_id"]}) is False
+    assert page.lacks({"PRIMARY": ["follower_id", "followee_id"]})  # everybody's followers, in order
+    assert page.lacks({})
+    sorted_only = Lookup("t", (), (), ("at", "id"))
+    assert sorted_only.lacks({"x": ["at"]}) is False and sorted_only.lacks({"x": ["id", "at"]})
+
+
+@pytest.mark.parametrize("where", ["`at` >= ? AND `id` > ?", "`id` > ? AND `at` >= ?"])
+def test_the_order_of_two_ranges_does_not_matter(where: str) -> None:
+    for read in (lookup, needs):
+        found = read(f"SELECT `a` FROM `t` WHERE {where}")
+        as_given = (lambda x: x) if read is lookup else (lambda x: x.values())
+        assert found and found.columns == ()
+        assert found.lacks(as_given({"PRIMARY": ["id"]})) is False
+        assert found.lacks(as_given({"x": ["b"]})) is None  # one is needed, and nobody can tell which
 
 
 def indexes(**found: list[str]) -> list[SnapshotReading]:
@@ -160,6 +178,8 @@ def slower(statement: str, *others: SnapshotReading) -> list[SnapshotReading]:
         "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ? OR `follower_id` = ?",
         "SELECT COUNT ( * ) FROM `user_follow` WHERE `followee_id` = ? AND `follower_id` > ?",
         "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?",
+        f"{FOLLOWERS} ORDER BY `follower_id` DESC LIMIT ?",
+        f"{FOLLOWERS} ORDER BY `follower_id`",
     ],
 )
 def test_a_slow_query_that_the_fan_out_never_runs_delays_no_video(make: Make, statement: str) -> None:
@@ -193,6 +213,64 @@ def test_statements_that_cannot_be_compared_are_counted(make: Make) -> None:
     report = run(STRATEGIES["search"], make("missing_index", readings)).report
     assert report.slow_queries == []
     assert any("有 1 条 SQL 语句没有" in text for text in report.unknowns)
+
+
+def test_the_plan_of_one_query_and_the_cost_of_another_do_not_add_up(make: Make) -> None:
+    """Two digests of the same words: the plan is of the one that is as fast as ever."""
+    sample = make("missing_index", slower(FOLLOWER_PAGE))
+    steady: list[str] = []
+
+    def strategy(incident: Incident, tools: Toolbox) -> Any:
+        steady.extend(tools.call("mysql_explain", {"digest_id": PAGE}).evidence_ids)
+        return reference.right(sample)(incident, tools)
+
+    right = run(strategy, sample)
+    assert judge(sample, right).passed and [q.digest_id for q in right.report.slow_queries] == [SLOW]
+    costs = {e.evidence_id for e in right.evidence if e.kind == "slow_query"}
+    [claim] = right.report.root_causes
+    only_plan = [i for i in claim.evidence_ids if i not in costs]
+    for ids in ([*only_plan, *steady], [*claim.evidence_ids, *steady]):
+        mixed = claim.model_copy(update={"evidence_ids": ids})
+        report = right.report.model_copy(update={"root_causes": [mixed]})
+        found = judge(sample, replace(right, report=report))
+        assert not found.passed and "index_not_named:user_follow.idx_followers" in found.unmet
+
+
+@pytest.mark.parametrize(("before", "during", "slow"), [(37, 370, True), (37, 369, False)])
+def test_ten_times_is_ten_times(before: int, during: int, slow: bool) -> None:
+    def row(rows: int, ms: float) -> m.DigestStat:
+        return m.DigestStat(
+            digest_id=SLOW,
+            statement=VIDEOS,
+            executions=3,
+            rows_examined=rows,
+            total_ms=ms,
+            max_ms=ms,
+            rows_sent=1,
+            first_seen=at(-9),
+        )
+
+    old, new = row(before, 3), row(during, 6)
+    assert Grown(old, new).slow is slow
+    assert Change(Cost(old), Cost(new)).degraded is slow
+
+
+def test_a_list_of_indexes_from_before_the_incident_says_nothing_about_it(make: Make) -> None:
+    kept = [
+        r.model_copy(update={"observed_at": at(29.9), "available_at": at(29.9)})
+        if r.tool == "mysql_table_indexes"
+        else r
+        for r in scene("missing_index")
+    ]
+    report = run(STRATEGIES["search"], make("missing_index", kept)).report
+    assert "mysql.missing_index" not in {cause.type for cause in report.root_causes}
+    assert [query.lacks_index for query in report.slow_queries] == [None]
+
+
+def test_that_nobody_looked_for_slow_queries_is_said(make: Make) -> None:
+    kept = [r for r in slower(VIDEOS) if r.tool != "mysql_top_digests" or r.observed_at >= at(29)]
+    report = run(STRATEGIES["search"], make("missing_index", kept)).report
+    assert report.slow_queries == [] and any("SQL 语句统计" in text for text in report.unknowns)
 
 
 def test_the_same_load_without_a_fault_is_normal(make: Make) -> None:

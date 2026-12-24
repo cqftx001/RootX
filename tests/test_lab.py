@@ -421,7 +421,7 @@ def test_missing_index_is_visible_in_the_plan_and_the_index_list(
             cursor.execute("ALTER TABLE user_follow ADD INDEX idx_followers (followee_id, follower_id)")
     assert data(indexes).missing == ["idx_followers"]
     assert box.evidence[indexes.evidence_ids[0]].anomalous
-    assert not PAGE.served(data(indexes).indexes)
+    assert PAGE.lacks(data(indexes).indexes)
 
 
 def test_a_renamed_index_still_serves_the_follower_page(box: Toolbox, mysql: pymysql.cursors.Cursor) -> None:
@@ -437,7 +437,7 @@ def test_a_renamed_index_still_serves_the_follower_page(box: Toolbox, mysql: pym
             indexes = data(box.call("mysql_table_indexes", {"table": "user_follow"}))
         finally:
             cursor.execute("ALTER TABLE user_follow RENAME INDEX idx_renamed TO idx_followers")
-    assert indexes.missing == ["idx_followers"] and PAGE.served(indexes.indexes)
+    assert indexes.missing == ["idx_followers"] and PAGE.lacks(indexes.indexes) is False
 
 
 # ---- experiments ----

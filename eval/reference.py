@@ -83,10 +83,11 @@ class _Work:
         for digest, grown in known.grown().items():
             if not grown.slow:
                 continue
-            query = {"digest_id": digest, "statement": grown.statement, "executions": grown.executions}
+            now = grown.during
+            query = {"digest_id": digest, "statement": now.statement, "executions": now.executions}
             query |= {"rows_before": grown.rows[0], "rows_during": grown.rows[1]}
             query |= {"ms_before": grown.ms[0], "ms_during": grown.ms[1]}
-            if grown.statement.startswith(FOLLOWER_PAGE) and indexes:
+            if now.statement == FOLLOWER_PAGE and indexes:
                 query |= {"table": "user_follow", "lookup_columns": ["followee_id", "follower_id"]}
                 query["lacks_index"] = not any(columns[0] == "followee_id" for columns in indexes[-1])
             yield query | {"evidence_ids": self.cite("statements", "indexes")}
@@ -147,7 +148,7 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
     work.rate("consumed", "consume_rate", GROUP)
     work.ask("indexes", "mysql_table_indexes", table="user_follow")
     for found in work.both("statements", "mysql_top_digests", limit=20):
-        page = next(row.digest_id for row in found.digests if row.statement.startswith(FOLLOWER_PAGE))
+        page = next(row.digest_id for row in found.digests if row.statement == FOLLOWER_PAGE)
     work.ask("plan", "mysql_explain", digest_id=page)
     rejected = _rejected(work, sample)
     evidence = work.cite("published", "group", "indexes", "statements", "plan")
@@ -323,7 +324,7 @@ def look_at_everything(incident: Incident, box: Toolbox) -> RootCauseReport:
     page = None
     for found in work.both("statements", "mysql_top_digests", limit=20):
         rows = found.digests if found else []
-        page = next((r.digest_id for r in rows if r.statement.startswith(FOLLOWER_PAGE)), page)
+        page = next((r.digest_id for r in rows if r.statement == FOLLOWER_PAGE), page)
     if page:
         work.ask("plan", "mysql_explain", digest_id=page)
     ids = list(work.ids.values())

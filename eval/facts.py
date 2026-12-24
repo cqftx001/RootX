@@ -4,6 +4,7 @@ summaries are not used: a mistake in them must not be able to confirm itself."""
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from fractions import Fraction
 from statistics import fmean
 from typing import Any
 
@@ -17,7 +18,7 @@ LIKE_GROUP = "streamhub-like-write-behind"
 LATE = timedelta(seconds=10)  # for a like, as the lab has it
 FOLLOWER_PAGE = (  # of the fan-out
     "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"
-    " AND `follower_id` > ? ORDER BY `follower_id`"
+    " AND `follower_id` > ? ORDER BY `follower_id` LIMIT ?"
 )
 
 
@@ -36,12 +37,13 @@ class Needs:
     """What a statement asks of an index, worked out apart from the diagnosis."""
 
     table: str
-    equal: tuple[str, ...]
-    columns: tuple[str, ...]  # these first, then the first range or what it sorts by
+    leading: frozenset[str]  # an index that begins with any of these is of use
+    columns: tuple[str, ...]  # what an index made for it begins with, as far as the statement tells
 
-    def met(self, indexes: Iterable[list[str]]) -> bool:
-        leading = {columns[0] for columns in indexes}
-        return bool(leading & set(self.equal or self.columns[:1]))
+    def lacks(self, indexes: Iterable[list[str]]) -> bool | None:
+        if self.leading & {columns[0] for columns in indexes}:
+            return False
+        return True if self.columns else None
 
 
 def needs(statement: str) -> Needs | None:
@@ -71,8 +73,9 @@ def needs(statement: str) -> Needs | None:
         return None
     if not all(name.isidentifier() for name in (*equal, *ranges, *order)):
         return None
-    columns = tuple(dict.fromkeys([*equal, *(ranges[:1] or order)]))
-    return Needs(_plain(words[where - 1]), tuple(equal), columns)
+    next_one = {0: order, 1: ranges}.get(len(set(ranges)), [])  # between two ranges nobody can tell
+    columns = tuple(dict.fromkeys([*equal, *next_one]))
+    return Needs(_plain(words[where - 1]), frozenset(equal or ranges or order[:1]), columns)
 
 
 def _plain(word: str) -> str:
@@ -81,17 +84,26 @@ def _plain(word: str) -> str:
 
 @dataclass(frozen=True)
 class Grown:
-    """What one execution of a statement cost on average, before and during the incident."""
+    """One statement before and during the incident."""
 
-    statement: str
-    executions: int
-    rows: tuple[float, float]
-    ms: tuple[float, float]
+    before: m.DigestStat
+    during: m.DigestStat
+
+    @property
+    def rows(self) -> tuple[float, float]:
+        return tuple(row.rows_examined / row.executions for row in (self.before, self.during))
+
+    @property
+    def ms(self) -> tuple[float, float]:
+        return tuple(row.total_ms / row.executions for row in (self.before, self.during))
 
     @property
     def slow(self) -> bool:
-        """Ten times the rows, counting none as one, and at least twice the time."""
-        return self.rows[1] >= 10 * max(self.rows[0], 1) and self.ms[1] >= 2 * self.ms[0]
+        """Ten times the rows of each execution, counting less than one as one, and at least twice the time.
+        Rows are compared as whole numbers: a quotient may miss the limit by a hair."""
+        old, new = self.before, self.during
+        rows = max(old.rows_examined, old.executions) * new.executions
+        return new.rows_examined * old.executions >= 10 * rows and self.ms[1] >= 2 * self.ms[0]
 
 
 @dataclass(frozen=True)
@@ -241,25 +253,21 @@ class Facts:
         before, during = self.before(metric, target), self.during(metric, target)
         return fmean(during) / fmean(before) if before and during and fmean(before) else None
 
-    def rows_per_page(self, window: TimeWindow) -> dict[str, tuple[int, float]]:
+    def rows_per_page(self, window: TimeWindow) -> dict[str, tuple[int, Fraction]]:
         """By digest: executions and rows for each. From the evidence that saw most, if there are several."""
         rows = sorted(
             (row.executions, row.rows_examined, row.digest_id)
             for f in self._facts
             if f.tool == "mysql_top_digests" and f.args.window and _within(f.args.window, window)
             for row in f.data.digests
-            if row.statement.startswith(FOLLOWER_PAGE) and row.executions
+            if row.statement == FOLLOWER_PAGE and row.executions
         )
-        return {digest: (executions, examined / executions) for executions, examined, digest in rows}
+        return {digest: (executions, Fraction(examined, executions)) for executions, examined, digest in rows}
 
     def grown(self) -> dict[str, Grown]:
         """By digest, for what ran both before and during."""
         before, during = (self._costs(w) for w in (self._incident.baseline, self._incident.window))
-        return {
-            digest: Grown(now.statement, now.executions, *zip(_each(before[digest]), _each(now), strict=True))
-            for digest, now in during.items()
-            if digest in before
-        }
+        return {digest: Grown(before[digest], now) for digest, now in during.items() if digest in before}
 
     def _costs(self, window: TimeWindow) -> dict[str, m.DigestStat]:
         """From the evidence that saw most, if there are several."""
@@ -272,12 +280,12 @@ class Facts:
         ]
         return {row.digest_id: row for row in sorted(seen, key=lambda r: (r.executions, r.rows_examined))}
 
-    def page_growth(self) -> float | None:
+    def page_growth(self) -> Fraction | None:
         """Of one and the same statement: variants of it may differ in cost without anything being wrong."""
         before = self.rows_per_page(self._incident.baseline)
         during = self.rows_per_page(self._incident.window)
         busiest = max(during, key=lambda digest: (during[digest][0], digest), default="")
-        usual = before.get(busiest, (0, 0))[1]
+        usual = before.get(busiest, (0, Fraction(0)))[1]
         return during[busiest][1] / usual if usual else None
 
     def page_plans(self) -> list[m.TableAccess]:
@@ -285,7 +293,7 @@ class Facts:
         return [
             access
             for plan in self.of("mysql_explain")
-            if self._statements.get(plan.digest_id, "").startswith(FOLLOWER_PAGE)
+            if self._statements.get(plan.digest_id) == FOLLOWER_PAGE
             for access in plan.accesses
             if access.table == "user_follow"
         ]
@@ -325,10 +333,6 @@ class Facts:
         ]
 
 
-def _each(row: m.DigestStat) -> tuple[float, float]:
-    return row.rows_examined / row.executions, row.total_ms / row.executions
-
-
 def _within(inner: TimeWindow, outer: TimeWindow) -> bool:
     return outer.start <= inner.start and inner.end <= outer.end
 
@@ -336,11 +340,11 @@ def _within(inner: TimeWindow, outer: TimeWindow) -> bool:
 type Check = Callable[[Facts], bool]
 
 
-def _at_least(value: float | None, limit: float) -> bool:
+def _at_least(value: float | Fraction | None, limit: float) -> bool:
     return value is not None and value >= limit
 
 
-def _below(value: float | None, limit: float) -> bool:
+def _below(value: float | Fraction | None, limit: float) -> bool:
     return value is not None and value < limit
 
 

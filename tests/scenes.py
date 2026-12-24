@@ -62,7 +62,7 @@ def statements(seconds: float, pages: int, rows: int) -> SnapshotReading:
         return text | counters | {"rows_examined": examined}
 
     rows_seen = [
-        row(PAGE, f"{FOLLOWER_PAGE} LIMIT ?", pages, rows),
+        row(PAGE, FOLLOWER_PAGE, pages, rows),
         row(OTHER, "SELECT `followee_id` FROM `user_follow` WHERE `follower_id` = ?", 9, 9),
     ]
     return reading("mysql_top_digests", {"limit": 20}, seconds, {"digests": rows_seen})

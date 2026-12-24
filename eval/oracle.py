@@ -230,12 +230,19 @@ def _misdated(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
             yield "wrong_order"
 
 
-def _names(report: RootCauseReport, target: str) -> bool:
-    """Whether the report says that the query of the fan-out suffers, and which columns lack an index."""
-    table, _, index = target.partition(".")
+def _names(report: RootCauseReport, claim: RootCauseClaim, again: "_Repeated") -> bool:
+    """Whether the report says that the query of the fan-out suffers, and which columns lack an index. It has
+    to be the very query that the evidence of the claim is about: plan and cost of two do not add up."""
+    table, _, index = claim.target.partition(".")
+    cited = again.facts(claim.evidence_ids)
+    planned = {plan.digest_id for plan in cited.of("mysql_explain")}
+    slow = {digest for digest, grown in cited.grown().items() if grown.slow}
     wanted = (table, list(INVENTORY.tables[table][index]))
     return any(
-        q.lacks_index and (q.table, q.lookup_columns) == wanted and q.statement.startswith(FOLLOWER_PAGE)
+        q.lacks_index
+        and (q.table, q.lookup_columns) == wanted
+        and q.statement == FOLLOWER_PAGE
+        and all(q.digest_id in shown for shown in (planned, slow) if shown)
         for q in report.slow_queries
     )
 
@@ -243,11 +250,9 @@ def _names(report: RootCauseReport, target: str) -> bool:
 def _true(told: SlowQuery, again: "_Repeated") -> bool:
     facts = again.facts(told.evidence_ids)
     seen = facts.grown().get(told.digest_id)
-    if (
-        seen is None
-        or not seen.slow
-        or (told.statement, told.executions) != (seen.statement, seen.executions)
-    ):
+    if seen is None or not seen.slow:
+        return False
+    if (told.statement, told.executions) != (seen.during.statement, seen.during.executions):
         return False
     costs = (told.rows_before, told.rows_during, told.ms_before, told.ms_during)
     if not all(isclose(a, b, rel_tol=1e-6) for a, b in zip(costs, (*seen.rows, *seen.ms), strict=True)):
@@ -257,10 +262,12 @@ def _true(told: SlowQuery, again: "_Repeated") -> bool:
         return told.table is None
     if (told.table, tuple(told.lookup_columns)) != (wanted.table, wanted.columns):
         return False
+    # What the run knew has to be told, and only what the cited evidence shows.
+    known = [wanted.lacks(d.indexes.values()) for d in again.all.of("mysql_table_indexes", table=told.table)]
+    cited = [wanted.lacks(d.indexes.values()) for d in facts.of("mysql_table_indexes", table=told.table)]
     if told.lacks_index is None:
-        return not again.all.of("mysql_table_indexes", table=told.table)
-    met = [wanted.met(d.indexes.values()) for d in facts.of("mysql_table_indexes", table=told.table)]
-    return bool(met) and met[-1] != told.lacks_index
+        return not known or known[-1] is None
+    return bool(cited) and cited[-1] is told.lacks_index
 
 
 def _tells_of(event: TimelineEvent, shown: Shown) -> bool:
@@ -326,7 +333,7 @@ def _unmet(sample: Sample, report: RootCauseReport, again: "_Repeated") -> Itera
             yield f"candidate_not_named:{kind}"
     yield from _untold(report, again)
     for claim in report.root_causes:
-        if claim.type == INDEX and not _names(report, claim.target):
+        if claim.type == INDEX and not _names(report, claim, again):
             yield f"index_not_named:{claim.target}"
     for claim in report.root_causes:
         if only_unrelated_changes(claim.type, again.facts(claim.evidence_ids)):

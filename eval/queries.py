@@ -5,7 +5,7 @@ import json
 from dataclasses import dataclass
 
 from eval.cases import CASES, CONTROLS
-from eval.facts import FOLLOWER_PAGE
+from eval.facts import FOLLOWER_PAGE, Grown
 from eval.oracle import INDEX, judge
 from eval.runner import run
 from eval.samples import Sample, load
@@ -15,16 +15,30 @@ from rootcause.diagnosis import queries
 from rootcause.diagnosis.casebook import Casebook, windows
 from rootcause.diagnosis.engine import STRATEGIES
 from rootcause.resources import INVENTORY
+from rootcause.tools import models as m
 from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Toolbox
 
+type Rows = dict[str, m.DigestStat]
+
 
 @dataclass(frozen=True)
 class Measured:
-    page: queries.Change | None  # of the busiest variant of the query that reads the followers
-    executions: tuple[int | str, int] | None  # None: it is not among the statements that MySQL told of
+    before: Rows  # what MySQL told of, by digest
+    during: Rows
     slow: list[SlowQuery]
+
+    @property
+    def expected(self) -> set[str]:
+        """The slow ones, worked out apart from the diagnosis."""
+        both = self.before.keys() & self.during.keys()
+        ran = [digest for digest in both if self.before[digest].executions and self.during[digest].executions]
+        return {digest for digest in ran if Grown(self.before[digest], self.during[digest]).slow}
+
+    def page(self, rows: Rows) -> m.DigestStat | None:
+        """The query by which the fan-out reads the followers."""
+        return next((row for row in rows.values() if row.statement == FOLLOWER_PAGE), None)
 
 
 def measure(sample: Sample) -> Measured:
@@ -40,30 +54,31 @@ def measure(sample: Sample) -> Measured:
         backend=ReplayBackend(recorded),
     )
     case = Casebook(incident, box)
-    before, during = (case.ask("mysql_top_digests", limit=20, window=w) for w in windows(incident))
+    readings = [case.ask("mysql_top_digests", limit=20, window=window) for window in windows(incident)]
     for table in INVENTORY.tables:
         case.ask("mysql_table_indexes", table=table)
-    rows = [
-        {d.digest_id: d for d in r.data.digests if d.statement.startswith(FOLLOWER_PAGE)} if r.data else {}
-        for r in (before, during)
-    ]
-    page = max(rows[1].values(), key=lambda d: d.executions, default=None)
-    if page is None:
-        return Measured(None, None, queries.slow(case))
-    ran = rows[0][page.digest_id].executions if page.digest_id in rows[0] else "?"
-    return Measured(queries.change(case, page.digest_id), (ran, page.executions), queries.slow(case))
+    before, during = ({row.digest_id: row for row in r.data.digests} if r.data else {} for r in readings)
+    return Measured(before, during, queries.slow(case))
 
 
-def named(query: SlowQuery) -> str:
+def target(query: SlowQuery) -> str:
     """The canonical name of the index that is missing, as far as it is registered."""
-    if not query.lacks_index:
-        return ""
     spelled = f"{query.table}({','.join(query.lookup_columns)})"
-    return INVENTORY.root_cause_targets[INDEX].get(spelled, spelled)
+    return INVENTORY.root_cause_targets[INDEX].get(spelled, spelled) if query.lacks_index else ""
+
+
+def _cost(found: Measured) -> str:
+    before, during = found.page(found.before), found.page(found.during)
+    ran = " -> ".join(str(row.executions) if row else "?" for row in (before, during))
+    if not (before and during and before.executions and during.executions):
+        return f"{ran:<13} {'cannot be compared':<36}"
+    grown = Grown(before, during)
+    rows, ms = grown.rows, grown.ms
+    return f"{ran:<13} {f'{rows[0]:.0f} -> {rows[1]:.0f}  {ms[0]:.2f} -> {ms[1]:.2f}':<36}"
 
 
 def main() -> int:
-    print("sample  executions  rows  ms (each before -> during, of the query for followers)  indexes missing")
+    print("sample  executions  rows  ms (each before -> during, of the query for followers)  index it lacks")
     wrong = 0
     for name, sample in load((*CASES, *CONTROLS)).items():
         if isinstance(sample, str):
@@ -74,21 +89,18 @@ def main() -> int:
         truth = json.loads((folder / "truth.json").read_text(encoding="utf-8"))
         dropped = {factor["target"] for factor in truth["injected_factors"] if factor["type"] == INDEX}
         found = measure(sample)
-        missing = [name for query in found.slow if (name := named(query))]
-        cost = "not in both windows"
-        if page := found.page:
-            rows, ms = (page.before.rows, page.during.rows), (page.before.ms, page.during.ms)
-            cost = f"{rows[0]:.0f} -> {rows[1]:.0f}  {ms[0]:.2f} -> {ms[1]:.2f}"
-        right = set(missing) == dropped and len(missing) == len(dropped)
+        lacks = {target(query) for query in found.slow if query.statement == FOLLOWER_PAGE} - {""}
+        right = lacks == dropped and {query.digest_id for query in found.slow} == found.expected
         wrong += not right
-        ran = " -> ".join(map(str, found.executions)) if found.executions else "not seen"
-        print(f"{name:<7} {ran:<13} {cost:<36} {', '.join(missing) or '-'}{'' if right else '  WRONG'}")
+        print(f"{name:<7} {_cost(found)} {', '.join(lacks) or '-'}{'' if right else '  WRONG'}")
         for query in found.slow:
-            if not query.lacks_index:
-                print(f"        slow for another reason, or nobody knows: {query.statement[:80]}")
+            if query.statement != FOLLOWER_PAGE:
+                print(
+                    f"        also slow, {target(query) or 'no index known to lack'}: {query.statement[:70]}"
+                )
         if sample.case in CONTROLS:
             judged = judge(sample, run(STRATEGIES["search"], sample))
             wrong += not judged.passed
-            print(f"        the diagnosis says {judged.verdict}, {'right' if judged.passed else 'wrong'}")
+            print(f"        the diagnosis says {judged.verdict}, {'right' if judged.passed else 'WRONG'}")
     print(f"{wrong} wrong")
     return bool(wrong)

@@ -16,7 +16,12 @@ from rootcause.tools import models as m
 GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
 FOLLOW_GROUP = "streamhub-feed-follow"
 FOLLOWERS = "user_follow"
-PAGE = queries.Lookup(FOLLOWERS, ("followee_id",), ("follower_id",))  # how the fan-out finds an author's fans
+# How the fan-out finds an author's fans, word for word: a slow query that it never runs delays no video.
+FOLLOWER_PAGE = (
+    "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"
+    " AND `follower_id` > ? ORDER BY `follower_id` LIMIT ?"
+)
+PAGE = queries.Lookup(FOLLOWERS, ("followee_id",), ("follower_id",), ("follower_id",))
 
 LIMITS = RULES.limits
 DELIVERY_LIMIT = timedelta(seconds=LIMITS.delivery_seconds)
@@ -344,12 +349,8 @@ def follower_page(case: Casebook) -> str | None:
 
 
 def _pages(reading: Reading) -> dict[str, m.DigestStat]:
-    return {row.digest_id: row for row in reading.data.digests if _reads_followers(row) and row.executions}
-
-
-def _reads_followers(row: m.DigestStat) -> bool:
-    """Not just any statement about that table: a slow one that the fan-out never runs delays no video."""
-    return row.statement.startswith("SELECT `follower_id` FROM") and queries.lookup(row.statement) == PAGE
+    rows = reading.data.digests
+    return {row.digest_id: row for row in rows if row.statement == FOLLOWER_PAGE and row.executions}
 
 
 def _page_change(case: Casebook) -> tuple[queries.Change | None, tuple[str, ...]]:
@@ -371,14 +372,14 @@ def page_unchanged(case: Casebook) -> Fact:
 
 def index_missing(case: Casebook) -> Fact:
     """Whatever the indexes are called: what counts is where they begin."""
-    indexes = case.look("mysql_table_indexes", table=FOLLOWERS)
-    return Fact(not PAGE.served(indexes.data.indexes), ids_of(indexes)) if indexes else UNKNOWN
+    indexes = queries.indexes_of(case, FOLLOWERS)
+    return Fact(PAGE.lacks(indexes.data.indexes), ids_of(indexes)) if indexes else UNKNOWN
 
 
 def page_avoids_index(case: Casebook) -> Fact:
     digest = follower_page(case)
-    plan = case.look("mysql_explain", digest_id=digest) if digest else None
-    indexes = case.look("mysql_table_indexes", table=FOLLOWERS)
+    plan = queries.during(case, case.look("mysql_explain", digest_id=digest)) if digest else None
+    indexes = queries.indexes_of(case, FOLLOWERS)
     keys = [a.key for a in plan.data.accesses if a.table == FOLLOWERS] if plan else []
     if not plan or not indexes or not keys or any(key and key not in indexes.data.indexes for key in keys):
         return UNKNOWN  # of an index that is not in the list nobody knows where it begins

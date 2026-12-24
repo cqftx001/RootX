@@ -48,8 +48,7 @@ def _look_back(case: Casebook) -> list[str]:
         timeline.gather(case)
         queries.gather(case)
     known = case.look("change_log", minutes=60)
-    changes = timeline.omission(case) if known else ["没有查到变更记录，不知道故障前后改过什么"]
-    return [*changes, *queries.untold(case)]
+    return timeline.omission(case) if known else ["没有查到变更记录，不知道故障前后改过什么"]
 
 
 def conclude(
@@ -88,6 +87,8 @@ def conclude(
     ]
     without = lost(case)
     gaps += _look_back(case)
+    if case.incident.symptom == "feed_missing":  # nobody looks for slow queries when a like is missing
+        gaps += queries.untold(case)
     common = _common(case, limit, reason, tokens, route) | {"ruled_out": rejected}
     if not confirmed:
         unnamed = [kind for kind in still if verdicts[kind].status == "confirmed"]

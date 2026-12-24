@@ -4,6 +4,7 @@ statistics of MySQL and the list of indexes: no statement is expected to be the 
 import re
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
+from fractions import Fraction
 
 from rootcause.contracts.diagnosis import SlowQuery
 from rootcause.diagnosis.casebook import Casebook, Reading, windows
@@ -16,25 +17,31 @@ LIMITS = RULES.limits
 
 @dataclass(frozen=True)
 class Lookup:
-    """How a statement finds its rows: the columns it compares for equality, then the one it reads on from or
-    sorts by."""
+    """The columns by which a statement finds its rows."""
 
     table: str
     equal: tuple[str, ...]
-    then: tuple[str, ...]
+    ranges: tuple[str, ...]
+    order: tuple[str, ...]
 
     @property
     def columns(self) -> tuple[str, ...]:
-        """What an index made for it begins with."""
-        return self.equal + tuple(name for name in self.then if name not in self.equal)
+        """What an index made for it begins with. Of several ranges only one can use it, and the statement
+        does not say which."""
+        then = self.ranges or self.order
+        if len(self.ranges) > 1:
+            then = ()
+        return self.equal + tuple(name for name in then if name not in self.equal)
 
     def led_by(self, columns: Collection[str]) -> bool:
         """Whether an index of these columns takes it to its rows. One on the column that it sorts by does
         not: MySQL would still read the rows of everybody else."""
-        return next(iter(columns), None) in (self.equal or self.then[:1])
+        return next(iter(columns), None) in (self.equal or self.ranges or self.order[:1])
 
-    def served(self, indexes: Mapping[str, Collection[str]]) -> bool:
-        return any(self.led_by(columns) for columns in indexes.values())
+    def lacks(self, indexes: Mapping[str, Collection[str]]) -> bool | None:
+        if any(self.led_by(columns) for columns in indexes.values()):
+            return False
+        return True if self.columns else None
 
 
 _COLUMN = r"(?:`(\w+)`|(\w+))"
@@ -64,24 +71,20 @@ def lookup(statement: str) -> Lookup | None:
     order = [_SORTED.fullmatch(part) for part in found["order"].split(" , ")] if found["order"] else []
     if not all(order):
         return None
-    then = ranges[:1] or [_name(match) for match in order if match]
-    return Lookup(found["table"], tuple(dict.fromkeys(equal)), tuple(then))
+    sorts = [_name(match) for match in order if match]
+    return Lookup(found["table"], *(tuple(dict.fromkeys(names)) for names in (equal, ranges, sorts)))
 
 
 def _name(match: re.Match[str]) -> str:
     return match[1] or match[2].lower()  # MySQL prints a column that is also a keyword in capitals
 
 
-@dataclass(frozen=True)
 class Cost:
     """Of one execution, on average."""
 
-    rows: float
-    ms: float
-
-    @classmethod
-    def of(cls, row: m.DigestStat) -> "Cost":
-        return cls(row.rows_examined / row.executions, row.total_ms / row.executions)
+    def __init__(self, row: m.DigestStat) -> None:
+        self.rows = Fraction(row.rows_examined, row.executions)  # exact, so that ten times is ten times
+        self.ms = row.total_ms / row.executions
 
 
 @dataclass(frozen=True)
@@ -90,7 +93,7 @@ class Change:
     during: Cost
 
     @property
-    def rows(self) -> float:
+    def rows(self) -> Fraction:
         """How many times as many. Less than one row counts as one: three of them are no scan."""
         return self.during.rows / max(self.before.rows, 1)
 
@@ -109,8 +112,19 @@ def change(case: Casebook, digest_id: str) -> Change | None:
     """None: it did not run in both windows, or that is not known."""
     readings = statements(case)
     rows = [_running(reading).get(digest_id) for reading in readings] if readings else [None]
-    known = [Cost.of(row) for row in rows if row]
+    known = [Cost(row) for row in rows if row]
     return Change(*known) if len(known) == 2 else None
+
+
+def during(case: Casebook, reading: Reading | None) -> Reading | None:
+    """What was read before the incident began says nothing about it."""
+    start = case.incident.window.start
+    seen = reading and all(case.tools.evidence[i].observed_at >= start for i in reading.evidence_ids)
+    return reading if seen else None
+
+
+def indexes_of(case: Casebook, table: str) -> Reading | None:
+    return during(case, case.look("mysql_table_indexes", table=table))
 
 
 def _running(reading: Reading) -> dict[str, m.DigestStat]:
@@ -141,30 +155,34 @@ def gather(case: Casebook) -> None:
 
 
 def untold(case: Casebook) -> list[str]:
-    """MySQL only tells of the statements that take the most time, so one may be missing before or during."""
+    """What the list of slow statements leaves open. MySQL only tells of those that take the most time, so one
+    may be missing before or during. Says nothing: all that were read were compared."""
     readings = statements(case)
     if not readings:
-        return []
-    before, during = (reading.data for reading in readings)
-    lost = {row.digest_id for row in during.digests if row.executions} - {r.digest_id for r in before.digests}
-    if not (count := len(lost | {*during.unknown})):
+        if case.missing("mysql_top_digests"):  # that is said already
+            return []
+        return ["没有查到事故前后两段的 SQL 语句统计，不知道有没有查询变慢"]
+    before, now = (reading.data for reading in readings)
+    lost = {row.digest_id for row in now.digests if row.executions} - {
+        row.digest_id for row in before.digests
+    }
+    if not (count := len(lost | {*now.unknown})):
         return []
     return [f"有 {count} 条 SQL 语句没有事故前后都能比较的读数，不知道它们是否变慢"]
 
 
 def _described(case: Casebook, row: m.DigestStat, changed: Change, ids: Iterable[str]) -> SlowQuery:
     wanted = lookup(row.statement)
-    known = wanted and wanted.table in INVENTORY.tables
-    indexes = case.look("mysql_table_indexes", table=wanted.table) if wanted and known else None
+    indexes = indexes_of(case, wanted.table) if wanted and wanted.table in INVENTORY.tables else None
     return SlowQuery(
         digest_id=row.digest_id,
         statement=row.statement,
         table=wanted.table if wanted else None,
         lookup_columns=list(wanted.columns) if wanted else [],
-        lacks_index=not wanted.served(indexes.data.indexes) if wanted and indexes else None,
+        lacks_index=wanted.lacks(indexes.data.indexes) if wanted and indexes else None,
         executions=row.executions,
-        rows_before=changed.before.rows,
-        rows_during=changed.during.rows,
+        rows_before=float(changed.before.rows),
+        rows_during=float(changed.during.rows),
         ms_before=changed.before.ms,
         ms_during=changed.during.ms,
         evidence_ids=[*ids, *(indexes.evidence_ids if indexes else ())],
