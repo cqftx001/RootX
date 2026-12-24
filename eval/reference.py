@@ -47,7 +47,8 @@ class _Work:
             i = self.ids[name] = result.evidence_ids[0]
             if result.ok:
                 parsed = TOOLS[tool].args.model_validate(args)
-                self.facts[i] = Fact(tool, parsed, result.data, self.box.evidence[i].observed_at)
+                known = self.box.evidence[i]
+                self.facts[i] = Fact(tool, parsed, result.data, known.observed_at, complete=known.complete)
         return result.data
 
     def both(self, name: str, tool: str, **args: Any) -> list[Any]:
@@ -164,6 +165,8 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
     for found in work.both("statements", "mysql_top_digests", limit=20):
         page = next(row.digest_id for row in found.digests if row.statement == FOLLOWER_PAGE)
     work.ask("plan", "mysql_explain", digest_id=page)
+    if "loki" in sample.case.hidden:
+        work.ask("logs", "loki_query_range", service="streamhub-worker", window=_json(incident.window))
     rejected = _rejected(work, sample)
     evidence = work.cite("published", "group", "indexes", "statements", "plan")
     return _fault(
@@ -172,8 +175,8 @@ def _missing_index(incident: Incident, box: Toolbox, sample: Sample) -> RootCaus
         "user_follow.idx_followers",
         evidence,
         sample.case.top_confidence,
-        # With the metrics hidden, "consumed" is the evidence that they are.
-        finding_evidence_ids=[*evidence, *work.cite("consumed")],
+        # With the metrics or the logs hidden, these are the evidence that they are.
+        finding_evidence_ids=[*evidence, *work.cite("consumed", "logs")],
         ruled_out=rejected,
         unknowns=[f"{source} is not available" for source in sample.case.hidden],
     )
