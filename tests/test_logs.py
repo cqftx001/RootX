@@ -275,6 +275,11 @@ def test_nothing_is_called_new_if_the_lines_of_before_are_not_all_known(make: Ma
 def test_a_count_with_holes_is_a_lower_bound(make: Make) -> None:
     report, text, verdict = solved(make("missing_index", logged(API, (45, "ERROR", "new"), end=50)))
     assert verdict.passed and report.log_patterns[0].at_least and "事故期间至少 1 条" in text
+    note = "streamhub-api 事故期间的日志没有取全，可能还有没列出的告警"
+    assert note in report.unknowns
+    # Above all where nothing was found: that must not read as if there had been nothing.
+    report, _, verdict = solved(make("missing_index", logged(API, end=50)))
+    assert verdict.passed and not report.log_patterns and note in report.unknowns
 
 
 def test_the_rest_is_counted(make: Make) -> None:

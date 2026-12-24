@@ -85,12 +85,13 @@ def untold(case: Casebook) -> list[str]:
     """What nobody can tell from the logs. Says nothing: both windows of all services were compared."""
     if case.missing(TOOL):
         return ["日志库 loki 不可用，没有核对日志"]
-    unasked, absent, partial = [], [], []
+    unasked, absent, partial, cut = [], [], [], []
     failed = {r.args.service for r in _asked(case) if r.error not in (None, ErrorCode.BUDGET_EXCEEDED)}
     for service in SERVICES:
         before, during = _both(case, service)
         if before and during:
             partial += [] if _whole(case, before) else [service]
+            cut += [] if _whole(case, during) else [service]
         elif service in failed:
             absent.append(service)
         else:
@@ -99,6 +100,7 @@ def untold(case: Casebook) -> list[str]:
         (unasked, "查询次数或时间用完，没有核对 {} 的日志"),
         (absent, "没有查到 {} 在事故前后两段的日志"),
         (partial, "{} 事故前的日志没有取全，不知道哪些告警是新出现的"),
+        (cut, "{} 事故期间的日志没有取全，可能还有没列出的告警"),
     )
     return [text.format("、".join(names)) for names, text in texts if names]
 
