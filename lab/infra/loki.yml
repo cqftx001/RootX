@@ -16,6 +16,8 @@ schema_config:
       object_store: filesystem
       schema: v13
       index: { prefix: index_, period: 24h }
+querier:
+  query_ingesters_within: 0  # of a chunk that is kept open for long, also what is older than the usual 3 hours
 ingester:
   max_chunk_age: 48h  # half of it is how much older than the newest line of a stream another one may be
 limits_config:

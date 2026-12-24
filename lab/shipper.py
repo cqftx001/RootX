@@ -5,6 +5,9 @@ of the machine adds to a file that it keeps open, so a collector in there finds 
 
 After everything up to the end of a file has been stored, a heartbeat is stored, too. It says from when on
 nothing is missing. Only that tells a service that logged nothing from one whose lines are lost.
+
+A store that was emptied takes the next heartbeat, too. So each one names an anchor, which was stored before
+all it speaks for and is never sent again. Without its anchor a heartbeat counts for nothing.
 """
 
 import json
@@ -91,8 +94,11 @@ class Shipper:
         self._tail = Tail(self._path)
         self._since: int | None = None  # from here on every line is stored
         # What an earlier shipper was sure of: nothing is missing between the two.
-        self._sure_since, self._stored = self._last_heartbeat()
-        self._first = self._last = self._stored  # heartbeats
+        self._sure_since, self._stored, self._anchor = self._last_heartbeat() or (0, 0, 0)
+        self._last = self._stored  # heartbeat
+        if not self._anchor:
+            self._anchor = nanos(time.time())
+            self._send([({"collector": "anchor"}, [(str(self._anchor), "")])])
 
     def round(self) -> None:
         try:
@@ -147,19 +153,24 @@ class Shipper:
     def _beat(self, at: int) -> None:
         if self._since is None or at <= max(self._since, self._last):
             return
-        # A store that was emptied would take this one, too, and it would speak for the lines that are gone.
-        if self._first and not self._heartbeats(start=self._first, end=self._first + 1):
+        if not self._holds(self._anchor):
             raise Emptied
-        self._send([({"collector": "heartbeat"}, [(str(at), str(self._since))])])
-        self._first, self._last = self._first or at, at
+        self._send([({"collector": "heartbeat"}, [(str(at), f"{self._since} {self._anchor}")])])
+        self._last = at
 
-    def _last_heartbeat(self) -> tuple[int, int]:
-        """From when and until when. Zeros: there is none."""
-        found = self._heartbeats(since="168h")
-        return (int(found[0][1]), int(found[0][0])) if found else (0, 0)
+    def _last_heartbeat(self) -> tuple[int, int, int] | None:
+        """From when, until when, and its anchor. None: there is none that counts."""
+        for at, text in self._find("heartbeat", since="168h"):
+            since, anchor = map(int, text.split())
+            if self._holds(anchor):
+                return since, int(at), anchor
+        return None
 
-    def _heartbeats(self, **span: Any) -> list[tuple[str, str]]:
-        params = {"query": f'{{service="{self._service}", collector="heartbeat"}}', "limit": 1} | span
+    def _holds(self, anchor: int) -> bool:
+        return bool(self._find("anchor", start=anchor, end=anchor + 1000))
+
+    def _find(self, collector: str, **span: Any) -> list[tuple[str, str]]:
+        params = {"query": f'{{service="{self._service}", collector="{collector}"}}', "limit": 1} | span
         answer = self._ask("GET", "query_range", params=params)
         return [value for stream in answer.json()["data"]["result"] for value in stream["values"]]
 

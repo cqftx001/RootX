@@ -68,6 +68,10 @@ def _nanos(at: datetime) -> int:
     return (at - datetime.fromtimestamp(0, UTC)) // timedelta(microseconds=1) * 1000
 
 
+def _from_nanos(at: str | int) -> datetime:
+    return datetime.fromtimestamp(0, UTC) + timedelta(microseconds=int(at) // 1000)
+
+
 def _from_millis(score: float) -> datetime:
     return datetime.fromtimestamp(score / 1000, UTC)
 
@@ -523,18 +527,24 @@ class _Call:
         # A registered name, so it cannot close the quotes.
         stream = f'service="{args.service}"'
         start, end = args.window.start, args.window.end
-        # A heartbeat of the collector says from when until when every line is stored. Asked first: what is
-        # stored afterwards does no harm. Without it, lost lines would pass for a quiet service.
+        # A heartbeat of the collector says from when until when every line is stored. Without it, lost lines
+        # would pass for a quiet service. Asked first: what is stored afterwards does no harm.
         until = datetime.now(UTC) + _CLOCK_SKEW
         after = start + timedelta(microseconds=1)
         beats = self._lines(f'{{{stream}, collector="heartbeat"}}', after, until, 1)
-        if not beats or int(beats[0]["values"][0][1]) > int(_nanos(start)):
-            message = "loki has no proof that the logs of this window were collected"
-            raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, message, no_data=True)
-        [(nanos, _)] = beats[0]["values"]
-        reached = min(end, datetime.fromtimestamp(int(nanos) // 1000 / 1e6, UTC))
-        found = self._lines(f'{{{stream}, level=~"WARN|ERROR"}}', start, reached, args.limit)
-        return m.LogLines(service=args.service, lines=logs.read(found), collected_until=reached)
+        if beats:
+            [(at, text)] = beats[0]["values"]
+            since, anchor = map(int, text.split())
+            if since <= _nanos(start):
+                reached = min(end, _from_nanos(at))
+                found = self._lines(f'{{{stream}, level=~"WARN|ERROR"}}', start, reached, args.limit)
+                # The anchor was there before all of these. Asked last: if it is there still, the store was
+                # not emptied before the heartbeat came, nor since.
+                first, tick = _from_nanos(anchor), timedelta(microseconds=1)
+                if self._lines(f'{{{stream}, collector="anchor"}}', first, first + tick, 1):
+                    return m.LogLines(service=args.service, lines=logs.read(found), collected_until=reached)
+        message = "loki has no proof that the logs of this window were collected"
+        raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, message, no_data=True)
 
     def _lines(self, query: str, start: datetime, end: datetime, limit: int) -> list[dict[str, Any]]:
         if not self._settings.loki_url:

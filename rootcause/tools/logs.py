@@ -30,7 +30,7 @@ _CLASS = re.compile(r"(?:Caused by: )?((?:[a-z_][\w$]*\.)+[A-Z][\w$]*)(?=:|\s|$)
 def pattern(message: str) -> str:
     [text] = message.strip().splitlines()[:1] or [""]
     if len(text) > 10 * LENGTH:  # not within a word: half an address is not recognized as one
-        text = text[: 10 * LENGTH].rpartition(" ")[0]
+        text = text[: 10 * LENGTH].rpartition(" ")[0] or "<text>"
     text = "".join(c if c.isprintable() else " " for c in text)
     for expression, mask in _MASKS:
         text = expression.sub(mask, text)

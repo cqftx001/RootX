@@ -97,7 +97,12 @@ def loki(
     """Answers like Loki does: the newest lines from start on and before end. ``beat``: until when the
     collector had stored everything, and ``since`` when."""
     asked: list[dict[str, str]] = []
-    beats = [line(beat or datetime.now(UTC), "", "heartbeat", since=_ns(since or START - timedelta(days=1)))]
+    text = f"{_ns(since or START - timedelta(days=1))} {_ns(NOW)}"
+    kinds = {
+        "heartbeat": [line(beat or datetime.now(UTC), text=text)],
+        "anchor": [line(NOW, text=" ")],
+        "level": lines,
+    }
 
     class Loki(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -105,11 +110,11 @@ def loki(
             asked.append(query)
             found = [
                 line
-                for line in (beats if "heartbeat" in query["query"] else lines)
+                for line in next(rows for kind, rows in kinds.items() if kind in query["query"])
                 if int(query["start"]) <= int(line["ns"]) < int(query["end"])
             ]
             found = sorted(found, key=lambda line: -int(line["ns"]))[: int(query["limit"])]
-            values = [[line["ns"], line.get("since") or json.dumps(line)] for line in found]
+            values = [[line["ns"], line.get("text") or json.dumps(line)] for line in found]
             streams = [{"stream": {}, "values": [value]} for value in values]
             self.send_response(status)
             self.end_headers()
@@ -188,6 +193,7 @@ def test_nothing_but_registered_names_reaches_the_query() -> None:
     assert [query["query"] for query in asked] == [
         '{service="streamhub-api", collector="heartbeat"}',
         '{service="streamhub-api", level=~"WARN|ERROR"}',
+        '{service="streamhub-api", collector="anchor"}',
     ]
     with pytest.raises(ValueError, match="resource list"):
         m.LogArgs(service='x"} or {a="b', window=TimeWindow(start=START, end=END))
@@ -351,10 +357,14 @@ def test_the_judge_wants_to_know_what_is_missing(make: Make) -> None:
     def silent(incident: Any, box: Any) -> RootCauseReport:
         return diagnose(incident, box, search).model_copy(update={"unknowns": []})
 
+    def vague(incident: Any, box: Any) -> RootCauseReport:
+        return diagnose(incident, box, search).model_copy(update={"unknowns": ["日志没有取全"]})
+
     for lines in (logged(API, end=50), logged(API, start=10)):
         sample = make("missing_index", lines)
         assert solved(sample)[2].passed
         assert judge(sample, run(silent, sample)).unmet == (f"untold_log_gap:{API}",)
+        assert judge(sample, run(vague, sample)).unmet == (f"untold_log_gap:{API}",)
 
 
 @pytest.mark.parametrize(
@@ -389,13 +399,16 @@ class Store:
     def __init__(self) -> None:
         self.held: dict[tuple[str, str, str], None] = {}  # when, label and text; the same line counts once
         self.answers: list[int] = []  # to the next pushes; after that all are taken
+        self.emptied_before = ""  # the next request that has to do with this
         store = self
 
         class Loki(BaseHTTPRequestHandler):
             def do_GET(self) -> None:
                 query = {name: values[0] for name, values in parse_qs(urlparse(self.path).query).items()}
                 start, end = int(query.get("start", 0)), int(query.get("end", 1 << 62))
-                wanted = ("heartbeat",) if "heartbeat" in query["query"] else ("WARN", "ERROR")
+                store.empty(query["query"])
+                kinds = {"heartbeat": ("heartbeat",), "anchor": ("anchor",), "level": ("WARN", "ERROR")}
+                wanted = next(labels for kind, labels in kinds.items() if kind in query["query"])
                 found = [(at, text) for at, label, text in store.held if label in wanted]
                 found = sorted((v for v in found if start <= int(v[0]) < end), key=lambda v: -int(v[0]))
                 streams = [{"values": [value]} for value in found[: int(query["limit"])]]
@@ -405,6 +418,7 @@ class Store:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 if store.answers and (status := store.answers.pop(0)) != 204:
                     return self.answer(status, "too old")
+                store.empty(json.dumps(body))
                 for stream in body["streams"]:
                     labels = stream["stream"]
                     assert labels["service"] == API
@@ -422,9 +436,21 @@ class Store:
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), Loki)
 
+    def empty(self, request: str) -> None:
+        if self.emptied_before and self.emptied_before in request:
+            self.emptied_before = ""
+            self.held.clear()
+
+    def hold(self, until: float, since: float) -> None:
+        """What another shipper left: it was sure of these seconds after START."""
+        anchor = _ns(START - timedelta(minutes=1))
+        self.held[anchor, "anchor", ""] = None
+        text = f"{_ns(START + timedelta(seconds=since))} {anchor}"
+        self.held[_ns(START + timedelta(seconds=until)), "heartbeat", text] = None
+
     @property
     def lines(self) -> list[str]:
-        return [json.loads(text)["message"] for _, label, text in self.held if label != "heartbeat"]
+        return [json.loads(t)["message"] for _, label, t in self.held if label not in ("heartbeat", "anchor")]
 
     @property
     def beats(self) -> list[int]:
@@ -473,7 +499,7 @@ def test_a_heartbeat_follows_what_was_stored(store: Store, tmp_path: Path) -> No
     file = tmp_path / "api.json"
     ship = shipped(file)
     ship.round()
-    assert not store.held  # there is no file yet, so nothing can be said about it
+    assert not store.beats  # there is no file yet, so nothing can be said about it
     with file.open("a") as held:  # as the service does
         held.write(entry(1) + entry(2, "INFO") + entry(5)[:20])
         held.flush()
@@ -530,10 +556,21 @@ def test_a_rollover_that_nobody_watched_is_a_gap(
     assert told(3) is None and told(11) == []
 
 
+def test_half_a_line_at_the_end_of_the_old_file_is_a_gap(store: Store, tmp_path: Path) -> None:
+    file = tmp_path / "api.json"
+    file.write_text(entry(1) + entry(5)[:20])
+    ship = shipped(file)
+    ship.round()
+    file.rename(tmp_path / "old")
+    file.write_text(entry(9))
+    ship.round()
+    assert told(3) is None and told(11) == []
+
+
 def test_a_rollover_without_a_shipper_is_a_gap(store: Store, tmp_path: Path) -> None:
     file = tmp_path / "api.json"
     file.write_text(entry(1) + entry(3))
-    store.held[_ns(START + timedelta(seconds=4)), "heartbeat", _ns(START)] = None  # of the first shipper
+    store.hold(until=4, since=0)
     file.write_text(entry(8))  # what was written at 6 went away with the old file
     shipped(file).round()
     assert told(2) is None and told(5) is None and told(10) == []
@@ -542,7 +579,7 @@ def test_a_rollover_without_a_shipper_is_a_gap(store: Store, tmp_path: Path) -> 
 def test_a_new_shipper_goes_on_where_the_last_one_was_sure(store: Store, tmp_path: Path) -> None:
     file = tmp_path / "api.json"
     file.write_text(entry(1) + entry(3) + entry(6))
-    store.held[_ns(START + timedelta(seconds=4)), "heartbeat", _ns(START)] = None
+    store.hold(until=4, since=0)
     shipped(file).round()
     assert store.lines == ["at 6"] and told(0) == when(6)  # the first two had been stored by the other one
 
@@ -560,9 +597,44 @@ def test_a_store_that_lost_its_lines_gets_them_again(store: Store, tmp_path: Pat
     assert told(3) == when(5)
 
 
+@pytest.mark.parametrize("rounds", [0, 1])
+@pytest.mark.parametrize("moment", ['"collector": "heartbeat"', '"level"'])
+def test_a_store_that_is_emptied_in_the_middle_of_a_round(
+    store: Store, tmp_path: Path, rounds: int, moment: str
+) -> None:
+    """The heartbeat lands in the empty store and speaks for lines that are no longer there."""
+    file = tmp_path / "api.json"
+    file.write_text(entry(1) + entry(5))
+    ship = shipped(file)
+    for _ in range(rounds):
+        ship.round()
+    with file.open("a") as held:
+        held.write(entry(9))
+    store.emptied_before = moment
+    ship.round()
+    assert not store.emptied_before
+    assert told(3) is None
+    # Neither this shipper nor the next one believes it.
+    for other in (ship, shipped(file)):
+        other.round()
+        other.round()
+        assert told(3) == when(9, 5)
+
+
+def test_a_store_that_is_emptied_while_it_is_asked(store: Store, tmp_path: Path) -> None:
+    file = tmp_path / "api.json"
+    file.write_text(entry(1) + entry(5))
+    for moment in ('level=~"', 'collector="anchor"'):
+        shipped(file).round()
+        assert told(3) == when(5)
+        store.emptied_before = moment
+        assert told(3) is None
+
+
 def test_a_line_that_cannot_be_read_is_a_gap(store: Store, tmp_path: Path) -> None:
     file = tmp_path / "api.json"
-    for bad in ("half a li" + entry(5), "7\n", '{"level": null}\n', f'"{"x" * shipper.BATCH}"\n'):
+    long = entry(5).replace("at 5", "x" * shipper.BATCH)
+    for bad in ("half a li" + entry(5), "7\n", '{"level": null}\n', long):
         store.held.clear()
         file.write_text(entry(1) + bad + entry(9))
         shipped(file).round()
@@ -584,13 +656,15 @@ def test_long_files_are_sent_in_parts(store: Store, tmp_path: Path, monkeypatch:
     monkeypatch.setattr(shipper, "BATCH", 300)
     file = tmp_path / "api.json"
     file.write_text("".join(entry(i) for i in range(20)))
-    store.answers = [204, 204, 204, 400]
+    store.answers = [204, 204, 204, 204, 400]  # first the anchor
     ship = shipped(file)
     with pytest.raises(SystemExit, match="too old"):
         ship.round()
     # The next shipper goes on after the parts of the first one, and does not begin with older lines.
     before = len(store.lines)
     assert 0 < before < 20 and store.beats
+    # The next line may be a little older than the last one that was read.
+    assert max(store.beats) <= shipper.nanos((START + timedelta(seconds=before - 1)).timestamp()) - 10**9
     shipped(file).round()
     assert len(store.lines) == 20 and told(3) == when(*reversed(range(3, 20)))
 
@@ -598,7 +672,7 @@ def test_long_files_are_sent_in_parts(store: Store, tmp_path: Path, monkeypatch:
 def test_no_heartbeat_without_storage(store: Store, tmp_path: Path) -> None:
     file = tmp_path / "api.json"
     file.write_text(entry(1))
-    store.answers = [503, 429, 204, 400]
+    store.answers = [204, 503, 429, 204, 400]  # first the anchor
     with pytest.raises(SystemExit, match="too old"):
         shipped(file).round()
     assert store.lines == ["at 1"] and not store.beats
