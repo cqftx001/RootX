@@ -4,6 +4,7 @@ summaries are not used: a mistake in them must not be able to confirm itself."""
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from fractions import Fraction
 from statistics import fmean
 from typing import Any
 
@@ -15,7 +16,10 @@ GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-wo
 FOLLOW_GROUP = "streamhub-feed-follow"
 LIKE_GROUP = "streamhub-like-write-behind"
 LATE = timedelta(seconds=10)  # for a like, as the lab has it
-FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
+FOLLOWER_PAGE = (  # of the fan-out
+    "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"
+    " AND `follower_id` > ? ORDER BY `follower_id` LIMIT ?"
+)
 
 
 @dataclass(frozen=True)
@@ -26,6 +30,94 @@ class Fact:
     args: Any
     data: Any
     observed_at: datetime
+
+
+@dataclass(frozen=True)
+class Needs:
+    """What a statement asks of an index, worked out apart from the diagnosis."""
+
+    table: str
+    leading: frozenset[str]  # an index that begins with any of these is of use
+    columns: tuple[str, ...]  # what an index made for it begins with, as far as the statement tells
+
+    def lacks(self, indexes: Iterable[list[str]]) -> bool | None:
+        if self.leading & {columns[0] for columns in indexes}:
+            return False
+        return True if self.columns else None
+
+
+def needs(statement: str) -> Needs | None:
+    """Read word by word. None: not one table and conditions that all have to hold."""
+    words = statement.split()
+    if words.count("SELECT") != 1 or "WHERE" not in words:
+        return None
+    where = words.index("WHERE")
+    if words[0] != "SELECT" or words[where - 2] != "FROM":
+        return None
+    equal, ranges, order = [], [], []
+    rest = ["AND", *words[where + 1 :]]
+    while rest and rest[0] == "AND":
+        column, sign, value = (*rest[1:4], "", "", "")[:3]
+        if (sign, value) in (("=", "?"), ("IN", "(...)")):
+            equal.append(_plain(column))
+        elif sign in ("<", "<=", ">", ">=") and value == "?":
+            ranges.append(_plain(column))
+        else:
+            return None
+        rest = rest[4:]
+    if rest[:2] == ["ORDER", "BY"]:
+        end = rest.index("LIMIT") if "LIMIT" in rest else len(rest)
+        for item in " ".join(rest[2:end]).split(" , "):
+            column, *direction = item.split()
+            if direction not in ([], ["ASC"], ["DESC"]):
+                return None
+            order.append(_plain(column))
+        rest = rest[end:]
+        # A name given in the list of what is read hides the column of that name.
+        named = [
+            words[i - 1] for i in range(3, where - 1) if words[i] in (",", "FROM") and words[i - 2] != ","
+        ]
+        if {_plain(n).lower() for n in named} & {n.lower() for n in order}:
+            return None
+    if rest and (rest[0] != "LIMIT" or set("".join(rest[1:])) - set("?,")):
+        return None
+    if not all(name.isidentifier() for name in (*equal, *ranges, *order)):
+        return None
+    next_one = {0: order, 1: ranges}.get(len(set(ranges)), [])  # between two ranges nobody can tell
+    columns = tuple(dict.fromkeys([*equal, *next_one]))
+    return Needs(_plain(words[where - 1]), frozenset(equal or ranges or order[:1]), columns)
+
+
+def _plain(word: str) -> str:
+    return word.strip("`") if word.startswith("`") else word.lower()
+
+
+@dataclass(frozen=True)
+class Grown:
+    """One statement before and during the incident."""
+
+    before: m.DigestStat
+    during: m.DigestStat
+
+    @property
+    def rows(self) -> tuple[float, float]:
+        return tuple(row.rows_examined / row.executions for row in (self.before, self.during))
+
+    @property
+    def ms(self) -> tuple[float, float]:
+        return tuple(row.total_ms / row.executions for row in (self.before, self.during))
+
+    @property
+    def slow(self) -> bool:
+        """Ten times the rows of each execution, counting less than one as one, and at least twice the time.
+        Rows are compared as whole numbers: a quotient may miss the limit by a hair."""
+        old, new = self.before, self.during
+        rows = max(old.rows_examined, old.executions) * new.executions
+        return (
+            new.rows_examined * old.executions >= 10 * rows
+            and self.ms[1] >= 2 * self.ms[0]
+            and self.ms[1] > 0
+        )
 
 
 @dataclass(frozen=True)
@@ -175,23 +267,39 @@ class Facts:
         before, during = self.before(metric, target), self.during(metric, target)
         return fmean(during) / fmean(before) if before and during and fmean(before) else None
 
-    def rows_per_page(self, window: TimeWindow) -> dict[str, tuple[int, float]]:
+    def rows_per_page(self, window: TimeWindow) -> dict[str, tuple[int, Fraction]]:
         """By digest: executions and rows for each. From the evidence that saw most, if there are several."""
         rows = sorted(
             (row.executions, row.rows_examined, row.digest_id)
             for f in self._facts
             if f.tool == "mysql_top_digests" and f.args.window and _within(f.args.window, window)
             for row in f.data.digests
-            if row.statement.startswith(FOLLOWER_PAGE) and row.executions
+            if row.statement == FOLLOWER_PAGE and row.executions
         )
-        return {digest: (executions, examined / executions) for executions, examined, digest in rows}
+        return {digest: (executions, Fraction(examined, executions)) for executions, examined, digest in rows}
 
-    def page_growth(self) -> float | None:
+    def grown(self) -> dict[str, Grown]:
+        """By digest, for what ran both before and during."""
+        before, during = (self._costs(w) for w in (self._incident.baseline, self._incident.window))
+        return {digest: Grown(before[digest], now) for digest, now in during.items() if digest in before}
+
+    def _costs(self, window: TimeWindow) -> dict[str, m.DigestStat]:
+        """From the evidence that saw most, if there are several."""
+        seen = [
+            row
+            for f in self._facts
+            if f.tool == "mysql_top_digests" and f.args.window and _within(f.args.window, window)
+            for row in f.data.digests
+            if row.executions
+        ]
+        return {row.digest_id: row for row in sorted(seen, key=lambda r: (r.executions, r.rows_examined))}
+
+    def page_growth(self) -> Fraction | None:
         """Of one and the same statement: variants of it may differ in cost without anything being wrong."""
         before = self.rows_per_page(self._incident.baseline)
         during = self.rows_per_page(self._incident.window)
         busiest = max(during, key=lambda digest: (during[digest][0], digest), default="")
-        usual = before.get(busiest, (0, 0))[1]
+        usual = before.get(busiest, (0, Fraction(0)))[1]
         return during[busiest][1] / usual if usual else None
 
     def page_plans(self) -> list[m.TableAccess]:
@@ -199,7 +307,7 @@ class Facts:
         return [
             access
             for plan in self.of("mysql_explain")
-            if self._statements.get(plan.digest_id, "").startswith(FOLLOWER_PAGE)
+            if self._statements.get(plan.digest_id) == FOLLOWER_PAGE
             for access in plan.accesses
             if access.table == "user_follow"
         ]
@@ -246,26 +354,39 @@ def _within(inner: TimeWindow, outer: TimeWindow) -> bool:
 type Check = Callable[[Facts], bool]
 
 
-def _at_least(value: float | None, limit: float) -> bool:
+def _at_least(value: float | Fraction | None, limit: float) -> bool:
     return value is not None and value >= limit
 
 
-def _below(value: float | None, limit: float) -> bool:
+def _below(value: float | Fraction | None, limit: float) -> bool:
     return value is not None and value < limit
 
 
+def _followers_have_index(f: Facts) -> list[bool]:
+    """For each time that somebody looked. The name says nothing: the index has to begin with the author."""
+    found = f.of("mysql_table_indexes", table="user_follow")
+    return [any(columns[0] == "followee_id" for columns in d.indexes.values()) for d in found]
+
+
 def _index_is_gone(f: Facts) -> bool:
-    return any("idx_followers" in d.missing for d in f.of("mysql_table_indexes", table="user_follow"))
+    return not all(_followers_have_index(f))
 
 
 def _no_index_is_gone(f: Facts) -> bool:
-    found = f.of("mysql_table_indexes", table="user_follow")
-    return bool(found) and not any(d.missing for d in found)
+    found = _followers_have_index(f)
+    return bool(found) and all(found)
 
 
 def _page_avoids_index(f: Facts) -> bool:
+    """MySQL reads the table by something else than an index that begins with the author."""
     plans = f.page_plans()
-    return bool(plans) and all(access.key != "idx_followers" for access in plans)
+    good = {
+        name
+        for d in f.of("mysql_table_indexes", table="user_follow")
+        for name, columns in d.indexes.items()
+        if columns[0] == "followee_id"
+    }
+    return bool(plans) and all(access.key not in {*good, "idx_followers"} for access in plans)
 
 
 def _group_has_members(f: Facts) -> bool:
@@ -454,6 +575,18 @@ NORMAL = Rules(
 )
 
 
+# A PUSH author whose video is where it belongs, too.
+DELIVERED = Rules(
+    accepted=(
+        {
+            "get_video_state": _video_is_out,
+            "check_follow_relation": _shows("check_follow_relation", "following"),
+            "check_inbox_membership": _shows("check_inbox_membership", "present"),
+        },
+    )
+)
+
+
 def _like(**wanted: bool) -> Check:
     """Of the user who complains. A shard that is not loaded shows nothing."""
     return lambda f: any(
@@ -568,7 +701,7 @@ class Path:
 
 
 PATHS = {
-    "feed_missing": Path("B1", RULES, {"normal": NORMAL}),
+    "feed_missing": Path("B1", RULES, {"normal": Rules(accepted=NORMAL.accepted + DELIVERED.accepted)}),
     "like_gap": Path(
         "B2",
         LIKE_RULES,

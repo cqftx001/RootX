@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from rootcause.contracts.base import Budget
 from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
-from rootcause.diagnosis import timeline
+from rootcause.diagnosis import queries, timeline
 from rootcause.diagnosis.casebook import Casebook
 from rootcause.diagnosis.verify import hypotheses, verify
 from rootcause.tools.registry import TOOLS
@@ -18,6 +18,7 @@ PATHS = {
 }
 
 
+EXTRA_MS = 5000  # for all that is asked after the conclusion
 REFUTED = "被证据推翻："
 
 
@@ -40,10 +41,17 @@ def write(
 
 
 def _look_back(case: Casebook) -> list[str]:
-    """The conclusion stands. What is asked from here on only shows how it came about."""
-    timeline.gather(case)
+    """The conclusion stands. What is asked from here on only shows how it came about. The report must not be
+    late for it, so it gets little time."""
+    left = case.tools.budget.left().wall_ms
+    with case.tools.budget.at_most(min(EXTRA_MS, left // 2)):
+        timeline.gather(case)
+        queries.gather(case)
     known = case.look("change_log", minutes=60)
-    return timeline.omission(case) if known else ["没有查到变更记录，不知道故障前后改过什么"]
+    gaps = timeline.omission(case) if known else ["没有查到变更记录，不知道故障前后改过什么"]
+    if case.incident.symptom == "feed_missing":  # nobody looks for slow queries when a like is missing
+        gaps += queries.untold(case)
+    return gaps
 
 
 def conclude(
@@ -163,6 +171,7 @@ def _common(
         "impact": {"summary": impact},
         "timeline": timeline.events(case, normal),
         "omitted_changes": timeline.omitted(case),
+        "slow_queries": queries.slow(case),
         "cost": {
             "calls": limit.calls - left.calls,
             "heavy_calls": limit.heavy_calls - left.heavy_calls,

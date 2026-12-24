@@ -42,7 +42,10 @@ FOLLOW_GROUP = "streamhub-feed-follow"
 RELATION = {"viewer_id", "author_id"}
 SERIES_TOOL = "prom_query_range"  # asked again after a failure, and checked by its answers
 UNREACHABLE = (ErrorCode.SOURCE_UNAVAILABLE, ErrorCode.TIMEOUT)
-FOLLOWER_PAGE = "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"  # of the fan-out
+FOLLOWER_PAGE = (  # of the fan-out
+    "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"
+    " AND `follower_id` > ? ORDER BY `follower_id` LIMIT ?"
+)
 
 # Raised when the recorder asks something new. 2: where the event of the complaint is, and whether the like of
 # its user waits to be sent. 3: the set and the follow once more, after the queue.
@@ -379,7 +382,7 @@ def gaps(recorded: snapshot.Snapshot, fan_out: bool = True, path: str = "feed") 
         spans = [w.model_dump(mode="json") for w in (recorded.incident.baseline, recorded.incident.window)]
         before, during = (_answer(replay, ("mysql_top_digests", {"limit": 20, "window": w})) for w in spans)
         rows = before.get("digests", [])
-        page = [r["digest_id"] for r in rows if r["statement"].startswith(FOLLOWER_PAGE) and r["executions"]]
+        page = [r["digest_id"] for r in rows if r["statement"] == FOLLOWER_PAGE and r["executions"]]
         if not page:
             return [*missing, "mysql_top_digests: no follower query in the baseline"]
         if page[0] not in {r["digest_id"] for r in during.get("digests", [])}:  # zero executions are fine

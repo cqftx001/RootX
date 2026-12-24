@@ -290,7 +290,7 @@ def test_the_busiest_variant_of_the_query_decides(make: Make) -> None:
     def two(seconds: float, runs: int, dear: int) -> SnapshotReading:
         shown = statements(seconds, runs, runs * 500)
         page, other = shown.data["digests"]
-        slower = page | {"digest_id": "c" * 64, "rows_examined": dear}
+        slower = page | {"digest_id": "c" * 64, "rows_examined": dear, "total_ms": dear / 1000}
         return shown.model_copy(update={"data": {"digests": [page, slower, other]}})
 
     kept = [r for r in scene("missing_index") if r.tool not in ("mysql_top_digests", "mysql_explain")]

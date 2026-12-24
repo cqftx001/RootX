@@ -470,9 +470,7 @@ def test_a_recording_of_a_dead_source_is_noticed(record: Record) -> None:
 
 
 def test_a_follower_query_without_a_history_is_noticed(record: Record) -> None:
-    page = digests(0, (DIGESTS[0], 9, 9, -9)).data["digests"][0] | {
-        "statement": f"{rec.FOLLOWER_PAGE} LIMIT ?"
-    }
+    page = digests(0, (DIGESTS[0], 9, 9, -9)).data["digests"][0] | {"statement": rec.FOLLOWER_PAGE}
     totals = ((0, 9, -9), (29, 20, -9), (59, 1, 40))  # reset at 40
     rows = [
         reading(

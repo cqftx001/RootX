@@ -8,13 +8,20 @@ from datetime import datetime, timedelta
 from statistics import fmean
 
 from rootcause.contracts.base import TimeWindow
+from rootcause.diagnosis import queries
 from rootcause.diagnosis.casebook import Casebook, Reading, windows
 from rootcause.diagnosis.table import RULES
 from rootcause.tools import models as m
 
 GROUP, TOPIC, WORKER = "streamhub-feed-fanout", "video.published", "streamhub-worker"
 FOLLOW_GROUP = "streamhub-feed-follow"
-FOLLOWERS, FOLLOWERS_INDEX = "user_follow", "idx_followers"
+FOLLOWERS = "user_follow"
+# How the fan-out finds an author's fans, word for word: a slow query that it never runs delays no video.
+FOLLOWER_PAGE = (
+    "SELECT `follower_id` FROM `user_follow` WHERE `followee_id` = ?"
+    " AND `follower_id` > ? ORDER BY `follower_id` LIMIT ?"
+)
+PAGE = queries.Lookup(FOLLOWERS, ("followee_id",), ("follower_id",), ("follower_id",))
 
 LIMITS = RULES.limits
 DELIVERY_LIMIT = timedelta(seconds=LIMITS.delivery_seconds)
@@ -336,53 +343,45 @@ def backlog_grew(case: Casebook) -> Fact:
 
 def follower_page(case: Casebook) -> str | None:
     """The digest of the query that reads an author's followers: the busiest one, if it comes in variants."""
-    pages = _pages(_statements(case)[1])
+    readings = queries.statements(case)
+    pages = _pages(readings[1]) if readings else {}
     return max(pages.values(), key=lambda row: (row.executions, row.digest_id)).digest_id if pages else None
 
 
-def _pages(reading: Reading | None) -> dict[str, m.DigestStat]:
-    rows = reading.data.digests if reading else []
-    return {row.digest_id: row for row in rows if _reads_followers(row) and row.executions}
+def _pages(reading: Reading) -> dict[str, m.DigestStat]:
+    rows = reading.data.digests
+    return {row.digest_id: row for row in rows if row.statement == FOLLOWER_PAGE and row.executions}
 
 
-def _reads_followers(row: m.DigestStat) -> bool:
-    return f"FROM `{FOLLOWERS}` WHERE `followee_id` = ?" in row.statement
-
-
-def _statements(case: Casebook) -> tuple[Reading | None, Reading | None]:
-    before, during = (
-        case.look("mysql_top_digests", limit=20, window=window) for window in windows(case.incident)
-    )
-    return before, during
-
-
-def _page_growth(case: Casebook) -> tuple[float | None, tuple[str, ...]]:
-    before, during = _statements(case)
-    digest = follower_page(case)
-    usual, now = _pages(before).get(digest or ""), _pages(during).get(digest or "")
-    if before is None or during is None or usual is None or now is None or not usual.rows_examined:
-        return None, ()  # two variants of the query differ in cost without anything being wrong
-    growth = (now.rows_examined / now.executions) / (usual.rows_examined / usual.executions)
-    return growth, ids_of(before, during)
+def _page_change(case: Casebook) -> tuple[queries.Change | None, tuple[str, ...]]:
+    """Of one and the same variant: two of them differ in cost without anything being wrong."""
+    readings, digest = queries.statements(case), follower_page(case)
+    changed = queries.change(case, digest) if digest else None
+    return changed, ids_of(*readings) if readings and changed else ()
 
 
 def page_degraded(case: Casebook) -> Fact:
-    growth, ids = _page_growth(case)
-    return UNKNOWN if growth is None else Fact(growth >= LIMITS.degraded, ids)
+    changed, ids = _page_change(case)
+    return Fact(changed.degraded, ids) if changed else UNKNOWN
 
 
 def page_unchanged(case: Casebook) -> Fact:
-    growth, ids = _page_growth(case)
-    return UNKNOWN if growth is None else Fact(growth < LIMITS.similar, ids)
+    changed, ids = _page_change(case)
+    return Fact(changed.rows < LIMITS.similar, ids) if changed else UNKNOWN
 
 
 def index_missing(case: Casebook) -> Fact:
-    indexes = case.look("mysql_table_indexes", table=FOLLOWERS)
-    return Fact(FOLLOWERS_INDEX in indexes.data.missing, ids_of(indexes)) if indexes else UNKNOWN
+    """Whatever the indexes are called: what counts is where they begin."""
+    indexes = queries.indexes_of(case, FOLLOWERS)
+    return Fact(PAGE.lacks(indexes.data.indexes), ids_of(indexes)) if indexes else UNKNOWN
 
 
 def page_avoids_index(case: Casebook) -> Fact:
     digest = follower_page(case)
-    plan = case.look("mysql_explain", digest_id=digest) if digest else None
-    used = [a.key for a in plan.data.accesses if a.table == FOLLOWERS] if plan else []
-    return Fact(FOLLOWERS_INDEX not in used, ids_of(plan)) if plan and used else UNKNOWN
+    plan = queries.during(case, case.look("mysql_explain", digest_id=digest)) if digest else None
+    indexes = queries.indexes_of(case, FOLLOWERS)
+    keys = [a.key for a in plan.data.accesses if a.table == FOLLOWERS] if plan else []
+    if not plan or not indexes or not keys or any(key and key not in indexes.data.indexes for key in keys):
+        return UNKNOWN  # of an index that is not in the list nobody knows where it begins
+    helped = any(key and PAGE.led_by(indexes.data.indexes[key]) for key in keys)
+    return Fact(not helped, ids_of(plan, indexes))

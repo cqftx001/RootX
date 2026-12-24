@@ -56,13 +56,13 @@ def series(metric: str, target: str, before: float, after: float) -> SnapshotRea
 
 def statements(seconds: float, pages: int, rows: int) -> SnapshotReading:
     def row(digest: str, statement: str, executions: int, examined: int) -> dict[str, Any]:
-        counters = {"executions": executions, "total_ms": executions, "max_ms": 1, "rows_sent": 1}
+        counters = {"executions": executions, "total_ms": examined / 1000, "max_ms": 1, "rows_sent": 1}
         first = at(-900).isoformat()
         text = {"digest_id": digest, "statement": statement, "first_seen": first}
         return text | counters | {"rows_examined": examined}
 
     rows_seen = [
-        row(PAGE, f"{FOLLOWER_PAGE} LIMIT ?", pages, rows),
+        row(PAGE, FOLLOWER_PAGE, pages, rows),
         row(OTHER, "SELECT `followee_id` FROM `user_follow` WHERE `follower_id` = ?", 9, 9),
     ]
     return reading("mysql_top_digests", {"limit": 20}, seconds, {"digests": rows_seen})
@@ -120,6 +120,7 @@ def scene(scenario: str) -> list[SnapshotReading]:
     lost = scenario == "pull_relation_gap"
     surge, pull = scenario == "publish_surge", lost or scenario == "pull_author"
     who = WHO
+    primary = {"PRIMARY": ["follower_id", "followee_id"]}
     indexes = {"idx_followers": ["followee_id", "follower_id"]}
     late = gone or down or surge
     there = not (late or pull)
@@ -149,11 +150,11 @@ def scene(scenario: str) -> list[SnapshotReading]:
             60,
             {
                 "table": "user_follow",
-                "indexes": {} if gone else indexes,
+                "indexes": primary if gone else primary | indexes,
                 "missing": ["idx_followers"] if gone else [],
             },
         ),
-        plan(PAGE, None if gone else "idx_followers"),
+        plan(PAGE, "PRIMARY" if gone else "idx_followers"),
         plan(OTHER, "PRIMARY"),
         statements(-1, 100, 50_000),
         statements(29, 200, 100_000),

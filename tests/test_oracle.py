@@ -35,6 +35,7 @@ from lab import recorder
 from lab.experiment import EVIDENCE, SCENARIOS, Params, evidence_of
 from rootcause.contracts.incident import Incident
 from rootcause.contracts.snapshot import SnapshotReading
+from rootcause.diagnosis import facts as diagnosis
 from rootcause.diagnosis.engine import diagnose
 from rootcause.diagnosis.search import search
 
@@ -260,6 +261,7 @@ def test_a_claim_may_not_lean_on_unrelated_changes(make: Make, entries: str) -> 
         work.ask("log", "change_log", minutes=60)
         reference._queue(work)
         work.ask("indexes", "mysql_table_indexes", table="user_follow")
+        work.both("statements", "mysql_top_digests", limit=20)
         work.ask("plan", "mysql_explain", digest_id=PAGE)
         return reference._fault(work, *INDEX, list(work.ids.values()))
 
@@ -552,8 +554,8 @@ def test_a_truth_of_another_recording_is_refused(make: Make) -> None:
         pair(sample.case, truth, sample.snapshot)
 
 
-def test_the_oracle_and_the_recorder_mean_the_same_statement() -> None:
-    assert FOLLOWER_PAGE == recorder.FOLLOWER_PAGE
+def test_the_oracle_the_recorder_and_the_diagnosis_mean_the_same_statement() -> None:
+    assert FOLLOWER_PAGE == recorder.FOLLOWER_PAGE == diagnosis.FOLLOWER_PAGE
 
 
 def test_a_wrong_cause_without_evidence_is_also_a_claim_without_evidence(make: Make) -> None:

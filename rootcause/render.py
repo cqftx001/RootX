@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Mapping
 
-from rootcause.contracts.diagnosis import RootCauseReport, TimelineEvent
+from rootcause.contracts.diagnosis import RootCauseReport, SlowQuery, TimelineEvent
 from rootcause.contracts.evidence import Evidence
 from rootcause.diagnosis.report import REFUTED
 
@@ -29,6 +29,23 @@ def _told(event: TimelineEvent) -> str:
     return f"{when} {what}" + (f"（{RELATION[event.relation]}）" if event.relation else "")
 
 
+def _explained(query: SlowQuery, evidence: Mapping[str, Evidence]) -> list[str]:
+    grew = f"每次执行扫描的行数从 {query.rows_before:,.0f} 增加到 {query.rows_during:,.0f}"
+    slowed = f"平均耗时从 {query.ms_before:.2f} 毫秒增加到 {query.ms_during:.2f} 毫秒"
+    lines = [f"  - {query.statement}", f"    {grew}，{slowed}，期间执行 {query.executions} 次"]
+    costs = [evidence[i].window for i in query.evidence_ids if evidence[i].kind == "slow_query"]
+    spans = [f"{w.start:%H:%M:%S} 到 {w.end:%H:%M:%S}" for w in sorted(costs, key=lambda w: w.start)]
+    lines.append(f"    比较的时段：{'，'.join(spans)}")
+    columns = f"{query.table}（{'，'.join(query.lookup_columns)}）"
+    if query.lacks_index:
+        lines.append(f"    没有索引能直接找到这些行，缺少的索引：{columns}")
+    elif query.lacks_index is False:
+        lines.append(f"    {query.table} 已有能用上查询条件的索引，但没有判断它是否足够好")
+    else:
+        lines.append("    不知道它是否缺少索引")
+    return lines
+
+
 def as_text(report: RootCauseReport, evidence: Mapping[str, Evidence]) -> str:
     def cited(ids: Iterable[str]) -> list[str]:
         known = sorted((evidence[i] for i in dict.fromkeys(ids)), key=lambda e: e.observed_at)
@@ -52,6 +69,12 @@ def as_text(report: RootCauseReport, evidence: Mapping[str, Evidence]) -> str:
         lines += ["", "其他依据：" if told else "依据：", *cited(rest)]
     if report.timeline:
         lines += ["", "经过：", *(f"  - {_told(event)}" for event in report.timeline)]
+    if report.slow_queries:
+        lines += [
+            "",
+            "变慢的查询：",
+            *(line for query in report.slow_queries for line in _explained(query, evidence)),
+        ]
     if report.ruled_out:
         lines += ["", "已排除："]
         shown = {*told, *report.finding_evidence_ids}
