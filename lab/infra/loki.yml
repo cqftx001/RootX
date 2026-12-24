@@ -1,0 +1,29 @@
+# One process, nothing kept: "down" loses the store, and Alloy fills it again from the log files.
+auth_enabled: false
+server:
+  http_listen_port: 3100
+  log_level: warn
+common:
+  path_prefix: /loki
+  replication_factor: 1
+  ring: { kvstore: { store: inmemory }, instance_addr: 127.0.0.1 }
+  storage:
+    filesystem: { chunks_directory: /loki/chunks, rules_directory: /loki/rules }
+schema_config:
+  configs:
+    - from: "2026-01-01"
+      store: tsdb
+      object_store: filesystem
+      schema: v13
+      index: { prefix: index_, period: 24h }
+limits_config:
+  discover_log_levels: false
+  discover_service_name: []
+  allow_structured_metadata: false
+  max_entries_limit_per_query: 500  # as many as the agent may ask for
+  ingestion_rate_mb: 32  # after a start, Alloy sends whole files at once
+  ingestion_burst_size_mb: 64
+  per_stream_rate_limit: 32MB
+  per_stream_rate_limit_burst: 64MB
+analytics:
+  reporting_enabled: false

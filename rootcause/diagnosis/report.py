@@ -6,7 +6,7 @@ from typing import Any, Literal
 
 from rootcause.contracts.base import Budget
 from rootcause.contracts.diagnosis import EscalationReason, RootCauseReport
-from rootcause.diagnosis import facts, queries, spread, timeline
+from rootcause.diagnosis import facts, logs, queries, spread, timeline
 from rootcause.diagnosis.casebook import Casebook
 from rootcause.diagnosis.verify import hypotheses, verify
 from rootcause.tools.registry import TOOLS
@@ -35,7 +35,7 @@ def write(
     unknowns = [*parts.pop("unknowns", []), *_look_back(case)]
     return RootCauseReport.model_validate(
         _common(case, limit, None, 0, "rules", verdict == "normal")
-        | {"verdict": verdict, "finding": finding, "finding_evidence_ids": list(evidence_ids)}
+        | {"verdict": verdict, "finding": finding, "finding_evidence_ids": _with_lost(evidence_ids, case)}
         | {"unknowns": unknowns}
         | parts
     )
@@ -51,10 +51,12 @@ def _look_back(case: Casebook, stopped: bool = False) -> list[str]:
         facts.ask_restarts(case)
         if stopped:
             spread.gather(case)
+        logs.gather(case)
     known = case.look("change_log", minutes=60)
     gaps = timeline.omission(case) if known else ["没有查到变更记录，不知道故障前后改过什么"]
     if case.incident.symptom == "feed_missing":  # nobody looks for slow queries when a like is missing
         gaps += queries.untold(case)
+    gaps += logs.untold(case)
     if stopped:
         other, queue = spread.OTHERS[case.incident.symptom], spread.queue(case)
         if queue is None:
@@ -117,6 +119,7 @@ def conclude(
                 f"消费跟得上发布，积压不到 {facts.BACKLOG_SECONDS} 秒的发布量；事故窗口里消费没有变慢"
             )
             entry["evidence_ids"] = list(dict.fromkeys([*entry["evidence_ids"], *ids]))
+    without = _with_lost(without, case)
     common = _common(case, limit, reason, tokens, route) | {"ruled_out": rejected}
     if not confirmed:
         unnamed = [kind for kind in still if verdicts[kind].status == "confirmed"]
@@ -188,6 +191,11 @@ def stuck(case: Casebook, note: str, candidates: Iterable[str] = ()) -> Escalati
     return EscalationReason(kind="no_rule", candidates=list(candidates), note=note)
 
 
+def _with_lost(ids: Iterable[str], case: Casebook) -> list[str]:
+    """The logs are only asked for after the conclusion, so that they were out of reach is added here."""
+    return list(dict.fromkeys([*ids, *logs.lost(case)]))
+
+
 def lost(case: Casebook) -> list[str]:
     """Evidence of the questions that got no answer."""
     return [i for reading in case.readings if reading.data is None for i in reading.evidence_ids]
@@ -205,6 +213,7 @@ def _common(
     path, impact = PATHS[case.incident.symptom]
     if case.incident.symptom == "like_gap" and case.incident.subject.viewer_id is None:
         impact = "这个作品的点赞数据可能不一致"
+    lines = logs.notable(case)
     return {
         "incident_id": case.incident.incident_id,
         "route": route,
@@ -214,6 +223,8 @@ def _common(
         "timeline": timeline.events(case, normal),
         "omitted_changes": timeline.omitted(case),
         "slow_queries": queries.slow(case),
+        "log_patterns": lines[: logs.TOLD],
+        "omitted_log_patterns": len(lines[logs.TOLD :]),
         "cost": {
             "calls": limit.calls - left.calls,
             "heavy_calls": limit.heavy_calls - left.heavy_calls,

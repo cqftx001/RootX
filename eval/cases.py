@@ -27,6 +27,9 @@ class Case:
     rule_out: tuple[tuple[str, str], ...] = ()  # tempting explanations the report has to reject explicitly
     also: tuple[str, ...] = ()  # other business paths on which the same cause shows; the report has to say so
 
+    with_logs: bool = False  # only a recording that holds the logs will do
+    log: tuple[str, str, str] | None = None  # service, logger and words of a line that the report has to show
+
     @property
     def escalates(self) -> bool:
         """The rules alone did not solve it when the model was compared, and that comparison is over. S5 and
@@ -38,11 +41,17 @@ class Case:
         return self.name.partition("-")[0]
 
 
-# There are no logs in the lab, so the missing source of S8a is the metrics (docs/execution/T0.7.md).
+# When S8a was recorded there were no logs in the lab, so its missing source is the metrics
+# (docs/execution/T0.7.md). S8l is the one the plan describes.
 _NO_METRICS: dict[str, Any] = {"hidden": ("prometheus",), "top_confidence": "medium"}
 _PEAK: dict[str, Any] = {"rule_out": (("traffic.surge", "video.published"),)}
 _NO_MYSQL: dict[str, Any] = {"hidden": ("mysql",), "undecidable": True} | _PEAK
+_NO_LOGS: dict[str, Any] = {"hidden": ("loki",), "with_logs": True}
 _LIKES: dict[str, Any] = {"path": "likes", "mode": "PULL"}
+_UNCONFIRMED: dict[str, Any] = {
+    "with_logs": True,
+    "log": ("streamhub-api", "com.streamhub.interaction.service.LikeService", "Like delivery unconfirmed"),
+}
 _RESTARTED: dict[str, Any] = {"rule_out": (("kafka.consumer_down", "streamhub-worker"),)}
 _BOTH_PATHS: dict[str, Any] = {"also": ("B2",)}
 _TIGHT: dict[str, Any] = {"budget": TIGHT, "partial": True}
@@ -107,10 +116,25 @@ CASES = (
     Case("S13a-1", "worker_down", {"seed": 141, "likes_too": 2}, **_BOTH_PATHS),
     Case("S13a-2", "worker_down", {"seed": 142, "likes_too": 4, "publish_rate": 6}, **_BOTH_PATHS),
     Case("S13a-3", "worker_down", {"seed": 143, "likes_too": 2, "unrelated_changes": 3}, **_BOTH_PATHS),
+    # Recorded with the logs. StreamHub says there itself that Kafka did not take a like.
+    Case("F15-4", "like_dispatch_pending", {"seed": 104} | _LIKES, **_UNCONFIRMED),
+    Case("F15-5", "like_dispatch_pending", {"seed": 105, "like_rate": 4} | _LIKES, **_UNCONFIRMED),
+    Case("F15-6", "like_dispatch_pending", {"seed": 106, "unrelated_changes": 3} | _LIKES, **_UNCONFIRMED),
+    # Nothing in the logs tells of a missing index. Whatever else is new there must not mislead.
+    Case("F01-4", "missing_index", {"seed": 14}, with_logs=True),
+    Case("F01-5", "missing_index", {"seed": 15, "publish_rate": 6}, with_logs=True),
+    Case("F01-6", "missing_index", {"seed": 16, "unrelated_changes": 3}, with_logs=True),
+    # The same three recordings without the logs, as S8a of the plan has it. No cause is read from them, so
+    # it has to be found with the same confidence.
+    Case("S8l-1", "missing_index", {"seed": 14}, **_NO_LOGS),
+    Case("S8l-2", "missing_index", {"seed": 15, "publish_rate": 6}, **_NO_LOGS),
+    Case("S8l-3", "missing_index", {"seed": 16, "unrelated_changes": 3}, **_NO_LOGS),
 )
 
 # The load of F01-1 to F01-3 to the letter, with nothing broken (docs/execution/T1.4.md). They show what the
 # queries cost under that load, and are not part of the set above.
 CONTROLS = tuple(
-    Case(case.name.replace("F01", "N00"), "no_fault", case.params) for case in CASES if case.kind == "F01"
+    Case(case.name.replace("F01", "N00"), "no_fault", case.params)
+    for case in CASES
+    if case.kind == "F01" and not case.with_logs
 )

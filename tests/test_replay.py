@@ -290,6 +290,7 @@ ARGS: dict[str, dict[str, Any]] = {
     "mysql_table_indexes": {"table": "user_follow"},
     "change_log": {},
     "prom_query_range": lag(30, 60)[1],
+    "loki_query_range": {"service": "streamhub-api", "window": span(30, 60)},
 }
 
 
@@ -316,8 +317,8 @@ def test_a_source_can_be_masked_without_touching_the_recording(record: Record) -
     assert toolbox(ReplayBackend(snapshot)).call("prom_query_range", ARGS["prom_query_range"]).ok
     redis = ReplayBackend(snapshot, unavailable={"redis"})  # one of the two sources of the fan-out mode
     assert refused(redis, "get_fanout_mode", {"author_id": "2"}).code is ErrorCode.SOURCE_UNAVAILABLE
-    with pytest.raises(ValueError, match="unknown sources: loki"):
-        ReplayBackend(snapshot, unavailable={"loki"})
+    with pytest.raises(ValueError, match="unknown sources: tempo"):
+        ReplayBackend(snapshot, unavailable={"tempo"})
 
 
 def test_the_same_question_gives_the_same_evidence(record: Record) -> None:
@@ -386,6 +387,8 @@ class FakeLive:
             return Observation(
                 m.Series(metric=args.metric, target=args.target, samples=samples), instants[-1], seen
             )
+        if tool == "loki_query_range":
+            return Observation(m.LogLines(service=args.service, lines=[]), args.window.end, seen)
         if tool == "kafka_group_describe":
             data: Any = m.GroupState(state="STABLE", members=1, partitions=[])
         elif tool == "mysql_top_digests":
@@ -610,5 +613,5 @@ def test_the_recorder_asks_the_same_in_every_scenario() -> None:
     """Every tool is covered, and nothing depends on what was injected."""
     own = [call for path in ("feed", "likes") for call in rec.questions(INCIDENT.subject, path)]
     asked = {tool for tool, _ in [*rec.STANDING, *own]}
-    assert asked | {"mysql_explain", "prom_query_range"} == TOOLS.keys()
+    assert asked | {"mysql_explain", *rec.STRETCHES} == TOOLS.keys()
     assert json.loads(json.dumps(rec.STANDING))  # plain values only

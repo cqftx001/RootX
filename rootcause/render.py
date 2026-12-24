@@ -2,7 +2,7 @@
 
 from collections.abc import Iterable, Mapping
 
-from rootcause.contracts.diagnosis import RootCauseReport, SlowQuery, TimelineEvent
+from rootcause.contracts.diagnosis import LogPattern, RootCauseReport, SlowQuery, TimelineEvent
 from rootcause.contracts.evidence import Evidence
 from rootcause.diagnosis.report import REFUTED
 
@@ -56,6 +56,14 @@ def _explained(query: SlowQuery, evidence: Mapping[str, Evidence]) -> list[str]:
     return lines
 
 
+def _logged(found: LogPattern) -> list[str]:
+    what = f"{found.level} {found.logger.rpartition('.')[2]}：{found.pattern}"
+    if found.exception:
+        what += f"（{found.exception}）"
+    count = f"事故前 {found.before} 条，事故期间{'至少' if found.at_least else ''} {found.during} 条"
+    return [f"  - [{found.service}] {what}", f"    {count}，最早看到 {found.first_at:%H:%M:%S}"]
+
+
 def as_text(report: RootCauseReport, evidence: Mapping[str, Evidence]) -> str:
     def cited(ids: Iterable[str]) -> list[str]:
         known = sorted((evidence[i] for i in dict.fromkeys(ids)), key=lambda e: e.observed_at)
@@ -89,6 +97,14 @@ def as_text(report: RootCauseReport, evidence: Mapping[str, Evidence]) -> str:
             "变慢的查询：",
             *(line for query in report.slow_queries for line in _explained(query, evidence)),
         ]
+    if report.log_patterns:
+        lines += [
+            "",
+            "日志里新出现或明显增多的告警（只供参考，不是得出结论的依据）：",
+            *(line for found in report.log_patterns for line in _logged(found)),
+        ]
+        if report.omitted_log_patterns:
+            lines.append(f"  - 另有 {report.omitted_log_patterns} 种没有列出")
     if report.ruled_out:
         lines += ["", "已排除："]
         shown = {*told, *report.finding_evidence_ids}

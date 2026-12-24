@@ -22,6 +22,7 @@ class Limits(ContractModel):
     slowed: float = Field(gt=0, lt=1)
     degraded: float = Field(gt=1)
     slower: float = Field(gt=1)
+    multiplied: float = Field(gt=1)
     similar: float = Field(gt=1)
 
 

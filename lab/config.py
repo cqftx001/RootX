@@ -5,6 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 STREAMHUB = ROOT / ".streamhub"  # checkout of the pinned commit
 STATE = ROOT / ".lab"  # process ids and logs
+LOGS = STATE / "logs"  # one JSON file per service, read by lab/infra/alloy.alloy
 COMPOSE_FILE = ROOT / "lab" / "infra" / "compose.yml"
 PROJECT = "rootx-lab"
 # Shared by all checkouts, like the project itself. Not under TMPDIR, which can differ per shell.
@@ -28,5 +29,6 @@ AGENT_ENV = {
     "ROOTCAUSE_REDIS_PASSWORD": "rootcause_ro",
     "ROOTCAUSE_KAFKA_BOOTSTRAP": KAFKA_BOOTSTRAP,
     "ROOTCAUSE_PROMETHEUS_URL": "http://127.0.0.1:19090",
+    "ROOTCAUSE_LOKI_URL": "http://127.0.0.1:13100",
     "ROOTCAUSE_STATEMENT_HISTORY": str(STATE / "statement-history.jsonl"),
 }

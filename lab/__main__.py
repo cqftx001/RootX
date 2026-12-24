@@ -28,6 +28,7 @@ from lab.config import (
     AGENT_ENV,
     COMPOSE_FILE,
     LOCK_FILE,
+    LOGS,
     MYSQL_PORT,
     PROJECT,
     ROOT,
@@ -133,6 +134,7 @@ def create_accounts() -> None:
 
 def up() -> None:
     build_streamhub()
+    LOGS.mkdir(exist_ok=True)  # otherwise Docker creates it, and may own it
     compose("up", "-d", "--wait")
     guard()  # the first write is the schema, by the api
     for name in SERVICE_PORTS:  # the api first: it runs Flyway and declares the Kafka topics

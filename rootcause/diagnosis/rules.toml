@@ -17,6 +17,7 @@ surged = 2.0            # enough to explain a backlog
 slowed = 0.8            # consumption against before
 degraded = 10.0         # rows examined by one execution of a statement, against before,
 slower = 2.0            # and its time, too: a longer list of authors took 9.7 times the rows and 1.5 times the time
+multiplied = 3.0        # lines of one pattern in the log, against before; only shown, never a reason
 similar = 2.0           # rows again: below that, a page of followers costs what it always did
 
 # ---- a video is missing from the following feed ----

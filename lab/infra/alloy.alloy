@@ -1,0 +1,42 @@
+// Sends the JSON log files of the StreamHub services to Loki. The time of a line is the one StreamHub wrote.
+local.file_match "streamhub" {
+	path_targets = [
+		{ __path__ = "/logs/streamhub-api.json", service = "streamhub-api" },
+		{ __path__ = "/logs/streamhub-worker.json", service = "streamhub-worker" },
+		{ __path__ = "/logs/streamhub-transcoder.json", service = "streamhub-transcoder" },
+	]
+	sync_period = "1s" // a service writes its first line after Alloy has started
+}
+
+loki.source.file "streamhub" {
+	targets = local.file_match.streamhub.targets
+	file_watch {
+		min_poll_frequency = "250ms"
+		max_poll_frequency = "250ms"
+	}
+	forward_to = [loki.process.json.receiver]
+}
+
+loki.process "json" {
+	stage.json {
+		expressions = { level = "level", at = "\"@timestamp\"" }
+	}
+	stage.timestamp {
+		source = "at"
+		format = "RFC3339Nano"
+	}
+	stage.labels {
+		values = { level = "" }
+	}
+	stage.label_drop {
+		values = ["filename"]
+	}
+	forward_to = [loki.write.lab.receiver]
+}
+
+loki.write "lab" {
+	endpoint {
+		url        = "http://loki:3100/loki/api/v1/push"
+		batch_wait = "250ms"
+	}
+}

@@ -149,6 +149,89 @@
       "title": "Impact",
       "type": "object"
     },
+    "LogPattern": {
+      "additionalProperties": false,
+      "description": "Warnings or errors that are alike once their values are masked, and that are new or many more than\nbefore. A hint for a person, never the reason for a conclusion.",
+      "properties": {
+        "service": {
+          "minLength": 1,
+          "title": "Service",
+          "type": "string"
+        },
+        "level": {
+          "enum": [
+            "WARN",
+            "ERROR"
+          ],
+          "title": "Level",
+          "type": "string"
+        },
+        "logger": {
+          "minLength": 1,
+          "title": "Logger",
+          "type": "string"
+        },
+        "pattern": {
+          "minLength": 1,
+          "title": "Pattern",
+          "type": "string"
+        },
+        "exception": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Exception"
+        },
+        "before": {
+          "minimum": 0,
+          "title": "Before",
+          "type": "integer"
+        },
+        "during": {
+          "minimum": 1,
+          "title": "During",
+          "type": "integer"
+        },
+        "at_least": {
+          "default": false,
+          "title": "At Least",
+          "type": "boolean"
+        },
+        "first_at": {
+          "format": "date-time",
+          "title": "First At",
+          "type": "string"
+        },
+        "evidence_ids": {
+          "items": {
+            "minLength": 1,
+            "type": "string"
+          },
+          "minItems": 1,
+          "title": "Evidence Ids",
+          "type": "array"
+        }
+      },
+      "required": [
+        "service",
+        "level",
+        "logger",
+        "pattern",
+        "before",
+        "during",
+        "first_at",
+        "evidence_ids"
+      ],
+      "title": "LogPattern",
+      "type": "object"
+    },
     "RemediationSuggestion": {
       "additionalProperties": false,
       "properties": {
@@ -726,6 +809,20 @@
       },
       "title": "Slow Queries",
       "type": "array"
+    },
+    "log_patterns": {
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/LogPattern"
+      },
+      "title": "Log Patterns",
+      "type": "array"
+    },
+    "omitted_log_patterns": {
+      "default": 0,
+      "minimum": 0,
+      "title": "Omitted Log Patterns",
+      "type": "integer"
     },
     "impact": {
       "$ref": "#/$defs/Impact"

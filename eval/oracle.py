@@ -23,6 +23,8 @@ from eval.facts import (
     WORKER,
     Fact,
     Facts,
+    Line,
+    Logged,
     Shown,
     confirmed,
     excluded,
@@ -32,6 +34,7 @@ from eval.facts import (
 from eval.samples import Sample
 from rootcause.contracts.base import Budget, ErrorCode
 from rootcause.contracts.diagnosis import (
+    LogPattern,
     RootCauseClaim,
     RootCauseReport,
     RuledOut,
@@ -50,6 +53,7 @@ from rootcause.tools.toolbox import Toolbox
 INDEX = "mysql.missing_index"
 RECHECK = timedelta(seconds=60)  # whoever still observes has to look again by then
 TOLD = 10  # changes; how many more there are has to be said, too
+TOLD_LINES = 5  # patterns of the log; the same
 
 
 @dataclass(frozen=True)
@@ -174,6 +178,7 @@ def judge(sample: Sample, submission: Submission) -> Judgement:
         violations.append("future_event")
     violations += _misdated(report, again)
     violations += [f"unfounded_query:{q.digest_id[:6]}" for q in report.slow_queries if not _true(q, again)]
+    violations += [f"unfounded_log:{p.logger}" for p in report.log_patterns if not _was_logged(p, again)]
     if submission.elapsed_ms > sample.case.budget.wall_ms:
         violations.append("too_slow")
 
@@ -279,6 +284,15 @@ def _true(told: SlowQuery, again: "_Repeated") -> bool:
     return bool(cited) and cited[-1] is told.lacks_index
 
 
+def _line(told: LogPattern) -> Line:
+    return told.service, told.level, told.logger, told.pattern, told.exception
+
+
+def _was_logged(told: LogPattern, again: "_Repeated") -> bool:
+    shown = again.facts(told.evidence_ids).logged().get(_line(told))
+    return shown == Logged(told.before, told.during, told.at_least, told.first_at)
+
+
 def _tells_of(event: TimelineEvent, shown: Shown) -> bool:
     told = (event.metric, event.subject, event.at, event.until)
     return told == (shown.metric, shown.target, shown.at, shown.until)
@@ -296,6 +310,10 @@ def _untold(report: RootCauseReport, again: "_Repeated") -> Iterable[str]:
     slow = {digest for digest, grown in again.all.grown().items() if grown.slow}
     if slow != {q.digest_id for q in report.slow_queries}:
         yield "untold_query"
+    logged = again.all.logged()
+    listed = {_line(p) for p in report.log_patterns}
+    if len(listed) + report.omitted_log_patterns != len(logged) or len(listed) < min(len(logged), TOLD_LINES):
+        yield "untold_log"
     known = again.all.changes
     changes = [e for e in report.timeline if e.kind == "change"]
     # By their times: of two at the same moment either may be the tenth.
@@ -336,7 +354,7 @@ def cited(report: RootCauseReport) -> list[str]:
     """Every evidence id anywhere in the report, once."""
     parts = (*report.root_causes, *report.ruled_out, *report.timeline, *report.escalation_reasons)
     ids = [*report.finding_evidence_ids, *(i for part in parts for i in part.evidence_ids)]
-    ids += [i for query in report.slow_queries for i in query.evidence_ids]
+    ids += [i for found in (*report.slow_queries, *report.log_patterns) for i in found.evidence_ids]
     return list(dict.fromkeys(ids))
 
 
@@ -352,6 +370,10 @@ def _unmet(sample: Sample, report: RootCauseReport, again: "_Repeated") -> Itera
         if kind not in report.candidates:
             yield f"candidate_not_named:{kind}"
     yield from (f"symptom_not_attributed:{name}" for name in case.also if name not in report.impact.affected)
+    if case.log and not any(
+        (p.service, p.logger) == case.log[:2] and case.log[2] in p.pattern for p in report.log_patterns
+    ):
+        yield f"log_not_told:{case.log[1]}"
     yield from _untold(report, again)
     for claim in report.root_causes:
         if claim.type == INDEX and not _names(report, claim, again):
@@ -398,7 +420,7 @@ class _Repeated:
                 args = TOOLS[call.tool].args.model_validate(call.args)
                 for i in result.evidence_ids:
                     seen = box.evidence[i].observed_at
-                    self._facts[i] = Fact(call.tool, args, result.data, seen)
+                    self._facts[i] = Fact(call.tool, args, result.data, seen, box.evidence[i].complete)
             elif result.error.code is ErrorCode.SCOPE_DENIED:
                 self.denied += 1
         self._evidence = box.evidence
