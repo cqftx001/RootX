@@ -388,7 +388,11 @@ class FakeLive:
                 m.Series(metric=args.metric, target=args.target, samples=samples), instants[-1], seen
             )
         if tool == "loki_query_range":
-            return Observation(m.LogLines(service=args.service, lines=[]), args.window.end, seen)
+            return Observation(
+                m.LogLines(service=args.service, lines=[], collected_until=args.window.end),
+                args.window.end,
+                seen,
+            )
         if tool == "kafka_group_describe":
             data: Any = m.GroupState(state="STABLE", members=1, partitions=[])
         elif tool == "mysql_top_digests":

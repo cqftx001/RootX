@@ -98,24 +98,30 @@ class ReplayBackend:
             query = m.LogArgs.model_validate(reading.args)
             if query.service == args.service and overlap(query.window, asked):
                 wanted.append((query.window, reading))
-        good = sorted(((w, r) for w, r in wanted if r.error is None), key=lambda pair: pair[0].start)
+        good = [r for _, r in sorted(wanted, key=lambda pair: pair[0].start) if r.error is None]
         if not good:
             if failed := [r for _, r in wanted]:
                 last = max(failed, key=later)
                 raise ToolFailure(last.error, last.message, no_data=last.no_data)
             raise ToolFailure(ErrorCode.NOT_IN_SNAPSHOT, "the logs of this window were not recorded")
         lines: list[m.LogLine] = []
-        reached, complete = asked.start, True
-        for window, reading in good:
-            complete &= reading.complete and window.start <= reached
-            recorded = m.LogLines.model_validate(reading.data).lines
-            lines += [line for line in recorded if max(reached, asked.start) <= line.at < asked.end]
-            reached = max(reached, window.end)
-        complete &= reached >= asked.end and len(lines) < args.limit
+        reached, whole = asked.start, True
+        for reading in good:
+            query, recorded = m.LogArgs.model_validate(reading.args), m.LogLines.model_validate(reading.data)
+            if recorded.collected_until <= reached:
+                continue
+            # One that was only collected in part goes on in the next stretch.
+            holes = not reading.complete and recorded.collected_until >= query.window.end
+            whole &= query.window.start <= reached and len(recorded.lines) < query.limit and not holes
+            until = min(recorded.collected_until, asked.end)
+            lines += [line for line in recorded.lines if reached <= line.at < until]
+            reached = until
+        if reached == asked.start:
+            raise ToolFailure(ErrorCode.NOT_IN_SNAPSHOT, "the logs of this window were not recorded")
+        complete = whole and reached == asked.end and len(lines) < args.limit
         lines.sort(key=lambda line: line.at, reverse=True)
-        data = m.LogLines(service=args.service, lines=lines[: args.limit])
-        available_at = max(reading.available_at for _, reading in good)
-        return Observation(data, min(reached, asked.end), available_at, complete=complete)
+        data = m.LogLines(service=args.service, lines=lines[: args.limit], collected_until=reached)
+        return Observation(data, reached, max(r.available_at for r in good), complete=complete)
 
     def _series(self, args: m.RangeArgs) -> Observation:
         """Three kinds of missing: the source had no sample, the source did not answer, nobody asked."""

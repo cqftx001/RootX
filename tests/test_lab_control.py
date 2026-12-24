@@ -165,7 +165,7 @@ def test_one_failed_step_does_not_stop_the_cleanup(monkeypatch: pytest.MonkeyPat
     monkeypatch.setattr(control, "compose", compose)
     with pytest.raises(SystemExit, match=r"worker did not stop\n.*docker"):
         control.down("--volumes")
-    assert done == ["transcoder", "worker", "api", ("down", "--volumes")]
+    assert done == ["transcoder", "worker", "api", "shipper", ("down", "--remove-orphans", "--volumes")]
 
 
 def test_commands_do_not_overlap(state: Path, monkeypatch: pytest.MonkeyPatch) -> None:

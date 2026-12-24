@@ -12,12 +12,14 @@ down     stop everything, keep the data
 destroy  stop everything and delete the lab's own volumes
 """
 
+import contextlib
 import fcntl
 import os
 import shlex
 import subprocess
 import sys
 import time
+from datetime import UTC, datetime, timedelta
 from functools import partial
 
 import httpx
@@ -36,8 +38,11 @@ from lab.config import (
     STATE,
     STREAMHUB,
 )
+from rootcause.contracts.base import TimeWindow
 from rootcause.resources import INVENTORY
-from rootcause.tools.live import promql
+from rootcause.tools.errors import ToolFailure
+from rootcause.tools.live import LiveBackend, promql
+from rootcause.tools.models import LogArgs
 
 
 def docker(*args: str) -> str:
@@ -134,15 +139,17 @@ def create_accounts() -> None:
 
 def up() -> None:
     build_streamhub()
-    LOGS.mkdir(exist_ok=True)  # otherwise Docker creates it, and may own it
+    LOGS.mkdir(exist_ok=True)
     compose("up", "-d", "--wait")
     guard()  # the first write is the schema, by the api
     for name in SERVICE_PORTS:  # the api first: it runs Flyway and declares the Kafka topics
         services.start(name)
+    services.start_shipper()
     create_accounts()
     experiment.recover_leftover(guard)
     seed.seed()
     wait_for_metrics()
+    wait_for_logs()
     status()
 
 
@@ -194,10 +201,29 @@ def wait_for_metrics(timeout: float = 60) -> None:
     raise SystemExit("Prometheus did not collect the consumer metrics in time")
 
 
+def wait_for_logs(timeout: float = 60) -> None:
+    """The agent's own question: whether the lines up to this moment have been collected."""
+    end = datetime.now(UTC)
+    window = TimeWindow(start=end - timedelta(seconds=5), end=end)
+    backend = LiveBackend(experiment.agent_settings())
+    missing = [LogArgs(service=service, window=window) for service in sorted(INVENTORY.services)]
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        with contextlib.suppress(ToolFailure):
+            if backend.run("loki_query_range", missing[0], 5).complete:
+                missing.pop(0)
+                if not missing:
+                    return
+                continue
+        time.sleep(0.5)
+    raise SystemExit(f"Loki did not get the logs in time, see {STATE / 'shipper.log'}")
+
+
 def status() -> None:
     compose("ps", "--format", "table {{.Service}}\t{{.Status}}")
     for name in SERVICE_PORTS:
         print(f"{name}: pid={services.owned_pid(name)} healthy={services.healthy(name)}")
+    print(f"{services.SHIPPER}: pid={services.owned_pid(services.SHIPPER)}")
 
 
 def env() -> None:
@@ -212,8 +238,8 @@ def env() -> None:
 
 def down(*args: str) -> None:
     failures = []
-    stops = [partial(services.stop, name) for name in reversed(SERVICE_PORTS)]
-    for step in (*stops, partial(compose, "down", *args)):
+    stops = [partial(services.stop, name) for name in (*reversed(SERVICE_PORTS), services.SHIPPER)]
+    for step in (*stops, partial(compose, "down", "--remove-orphans", *args)):
         try:
             step()
         except (SystemExit, subprocess.CalledProcessError) as error:  # still clean up the rest

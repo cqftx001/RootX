@@ -5,7 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 STREAMHUB = ROOT / ".streamhub"  # checkout of the pinned commit
 STATE = ROOT / ".lab"  # process ids and logs
-LOGS = STATE / "logs"  # one JSON file per service, read by lab/infra/alloy.alloy
+LOGS = STATE / "logs"  # one JSON file per service, read by lab/shipper.py
 COMPOSE_FILE = ROOT / "lab" / "infra" / "compose.yml"
 PROJECT = "rootx-lab"
 # Shared by all checkouts, like the project itself. Not under TMPDIR, which can differ per shell.

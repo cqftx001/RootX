@@ -365,7 +365,8 @@ class LogLine(ContractModel):
 
 class LogLines(ContractModel):
     service: ServiceName
-    lines: list[LogLine]  # newest first. None: the store knows the service, and nothing of that kind
+    lines: list[LogLine]  # newest first
+    collected_until: UtcDatetime  # so far the store had them all; of what came later nothing is said
 
 
 class Sample(ContractModel):

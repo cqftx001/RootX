@@ -224,7 +224,7 @@ def logged(
         {"at": at(t).isoformat(), "level": level, "logger": "com.streamhub.Any", "pattern": pattern}
         for t, level, pattern in lines
     ]
-    data = {"service": service, "lines": entries[::-1]}
+    data = {"service": service, "lines": entries[::-1], "collected_until": at(end).isoformat()}
     return reading("loki_query_range", {"service": service, "window": window}, 61, data).model_copy(
         update=more
     )

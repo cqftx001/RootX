@@ -34,8 +34,6 @@ from rootcause.tools.toolbox import Observation
 SCHEMA = "streamhub"
 _CLOCK_SKEW = timedelta(seconds=5)
 _MAX_CHANGES = 50
-_LOG_DELAY = timedelta(seconds=2)  # until a line is certainly in the store; half a second was measured
-_LOG_AGE = timedelta(days=1)  # so far back is looked for any line at all
 
 # Offsets are gauges that can go back (an offset reset, a recreated topic). rate() would read that as traffic
 # and delta() as negative traffic, so a window with a step back has no rate at all: a gap, not a number.
@@ -120,8 +118,8 @@ class LiveBackend:
             observed_at = data.samples[-1].at
             complete = len(data.samples) == len(args.instants)
         elif isinstance(data, m.LogLines):
-            complete = len(data.lines) < args.limit and args.window.end <= observed_at - _LOG_DELAY
-            observed_at = min(observed_at, args.window.end)
+            complete = len(data.lines) < args.limit and data.collected_until == args.window.end
+            observed_at = data.collected_until
         elif isinstance(data, m.ChangeLog):
             complete = len(data.changes) < _MAX_CHANGES
         available_at = max(observed_at, datetime.now(UTC))
@@ -525,13 +523,18 @@ class _Call:
         # A registered name, so it cannot close the quotes.
         stream = f'service="{args.service}"'
         start, end = args.window.start, args.window.end
-        found = self._lines(f'{{{stream}, level=~"WARN|ERROR"}}', start, end, args.limit)
-        # Every service writes when it starts. Without any line of it nothing was collected, and that must not
-        # pass for a service without warnings.
-        if not found and not self._lines(f"{{{stream}}}", end - _LOG_AGE, end, 1):
-            message = "loki has no line of this service up to the end of this window"
+        # A heartbeat of the collector says that everything up to then is stored. Asked first: what is stored
+        # afterwards does no harm. Without it, lines that never arrived would pass for a quiet service.
+        until = datetime.now(UTC) + _CLOCK_SKEW
+        after = start + timedelta(microseconds=1)
+        beats = self._lines(f'{{{stream}, collector="heartbeat"}}', after, until, 1)
+        if not beats:
+            message = "loki has no proof that the logs of this window were collected"
             raise ToolFailure(ErrorCode.SOURCE_UNAVAILABLE, message, no_data=True)
-        return m.LogLines(service=args.service, lines=logs.read(found))
+        [(nanos, _)] = beats[0]["values"]
+        reached = min(end, datetime.fromtimestamp(int(nanos) // 1000 / 1e6, UTC))
+        found = self._lines(f'{{{stream}, level=~"WARN|ERROR"}}', start, reached, args.limit)
+        return m.LogLines(service=args.service, lines=logs.read(found), collected_until=reached)
 
     def _lines(self, query: str, start: datetime, end: datetime, limit: int) -> list[dict[str, Any]]:
         if not self._settings.loki_url:

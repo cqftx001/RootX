@@ -10,11 +10,13 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+import httpx
 import pytest
 from scenes import Make, at, logged, record, record_like, scene
 
 from eval.oracle import judge
 from eval.runner import run
+from lab import shipper
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow
 from rootcause.contracts.diagnosis import RootCauseReport
@@ -47,7 +49,7 @@ def make(tmp_path: Path) -> Make:
         ("saving event afd1c191-8296-455c-b9c6-a71fbbf19203 for retry", "saving event <id> for retry"),
         ("Video refresh failed for 7312345678901234567", "Video refresh failed for <n>"),
         ("Can't assign requested address: /127.0.0.1:17003", "Can't assign requested address: /<n>"),
-        ("Duplicate entry 'kevin' for key \"user.name\"", "Duplicate entry <text> for key <text>"),
+        ("Duplicate entry 'someone' for key \"user.name\"", "Duplicate entry <text> for key <text>"),
         ("no user a.b@example.com here", "no user <mail> here"),
         ("connection ConnectionImpl@1a2b3c is closed", "connection ConnectionImpl@<id> is closed"),
         ("channel [id: 0x3fc1a7be, L:/1]", "channel [id: <id>, L:/<n>]"),
@@ -77,9 +79,13 @@ def test_only_the_class_of_the_innermost_cause_is_kept() -> None:
 
 
 @contextmanager
-def loki(*lines: dict[str, Any], status: int = 200) -> Iterator[tuple[LiveBackend, list[dict[str, str]]]]:
-    """Answers like Loki does: the newest lines from start on and before end."""
+def loki(
+    *lines: dict[str, Any], status: int = 200, beat: datetime | None = None
+) -> Iterator[tuple[LiveBackend, list[dict[str, str]]]]:
+    """Answers like Loki does: the newest lines from start on and before end. ``beat``: when the collector
+    had stored everything."""
     asked: list[dict[str, str]] = []
+    beats = [line(beat or datetime.now(UTC), "read to the end", "heartbeat")]
 
     class Loki(BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -87,9 +93,8 @@ def loki(*lines: dict[str, Any], status: int = 200) -> Iterator[tuple[LiveBacken
             asked.append(query)
             found = [
                 line
-                for line in lines
+                for line in (beats if "heartbeat" in query["query"] else lines)
                 if int(query["start"]) <= int(line["ns"]) < int(query["end"])
-                and (line["level"] in ("WARN", "ERROR") or "level" not in query["query"])
             ]
             found = sorted(found, key=lambda line: -int(line["ns"]))[: int(query["limit"])]
             streams = [{"stream": {}, "values": [[line["ns"], json.dumps(line)]]} for line in found]
@@ -130,30 +135,38 @@ def test_the_window_holds_its_start_and_not_its_end() -> None:
     assert seen.complete and seen.observed_at == END
 
 
-def test_a_quiet_service_is_not_one_that_nobody_collects() -> None:
-    with loki(line(START - timedelta(hours=1), level="INFO")) as (live, _):
-        assert ask(live, START, END).data.lines == []
-    with loki() as (live, _), pytest.raises(ToolFailure) as failure:
-        ask(live, START, END)
-    assert failure.value.code is ErrorCode.SOURCE_UNAVAILABLE and failure.value.no_data
-    # What came only after the window is no proof that anything was collected then.
-    with loki(line(END, level="INFO")) as (live, _), pytest.raises(ToolFailure):
-        ask(live, START, END)
+def test_a_quiet_service_is_not_one_whose_lines_are_missing() -> None:
+    """The collector once stopped without a word, and every service looked healthy."""
+    with loki(beat=END) as (live, _):
+        seen = ask(live, START, END)
+    assert seen.data.lines == [] and seen.complete
+    for beat in (START - timedelta(hours=1), START):
+        with loki(beat=beat) as (live, _), pytest.raises(ToolFailure, match="no proof") as failure:
+            ask(live, START, END)
+        assert failure.value.code is ErrorCode.SOURCE_UNAVAILABLE and failure.value.no_data
 
 
 def test_what_may_be_missing_makes_it_incomplete() -> None:
-    rows = [line(START + timedelta(seconds=i)) for i in range(4)]
+    second = timedelta(seconds=1)
+    rows = [line(START + second * i) for i in range(4)]
     with loki(*rows) as (live, _):
         assert not ask(live, START, END, limit=4).complete and ask(live, START, END, limit=5).complete
-        assert not ask(live, START, datetime.now(UTC)).complete  # the last lines are still on their way
         with pytest.raises(ToolFailure, match="future"):
             ask(live, START, NOW + timedelta(minutes=5))
+    with loki(*rows, beat=START + 2 * second) as (live, _):
+        seen = ask(live, START, END)
+    # What came after the heartbeat is left for the next question.
+    assert not seen.complete and seen.observed_at == seen.data.collected_until == START + 2 * second
+    assert len(seen.data.lines) == 2
 
 
 def test_nothing_but_registered_names_reaches_the_query() -> None:
     with loki(line(START)) as (live, asked):
         ask(live, START, END)
-    assert [query["query"] for query in asked] == ['{service="streamhub-api", level=~"WARN|ERROR"}']
+    assert [query["query"] for query in asked] == [
+        '{service="streamhub-api", collector="heartbeat"}',
+        '{service="streamhub-api", level=~"WARN|ERROR"}',
+    ]
     with pytest.raises(ValueError, match="resource list"):
         m.LogArgs(service='x"} or {a="b', window=TimeWindow(start=START, end=END))
     with pytest.raises(ValueError, match="500"):
@@ -214,6 +227,11 @@ def test_a_missing_stretch_is_a_gap(tmp_path: Path) -> None:
         replay(30, 40)
     assert failure.value.code is ErrorCode.NOT_IN_SNAPSHOT
     assert not replayed(tmp_path, first, cut, last)(0, 20).complete
+    late = logged(API, (11, "WARN", "x"), start=10, end=20)  # asked up to 20, and collected up to 12
+    late.data["collected_until"] = at(12).isoformat()
+    seen = replayed(tmp_path, first, late)(0, 20)
+    assert not seen.complete and seen.data.collected_until == at(12)
+    assert replayed(tmp_path, first, late, logged(API, start=12, end=20))(0, 20).complete
     # A second attempt closes the gap.
     assert replayed(tmp_path, first, failed, logged(API, start=10, end=15), last)(0, 20).complete
 
@@ -313,3 +331,87 @@ def test_the_judge_counts_for_itself(make: Make, change: dict[str, Any] | None, 
     sample = make("missing_index", logged(API, (40, "WARN", "new")))
     verdict = judge(sample, run(altered, sample))
     assert not verdict.passed and wrong in str((*verdict.violations, *verdict.unmet))
+
+
+# ---- the shipper ----
+
+
+class Store(httpx.MockTransport):
+    """What Loki was sent, and the answers it gives."""
+
+    def __init__(self, *answers: int, beat: float = 0) -> None:
+        self.sent: list[tuple[str, str]] = []
+        self.answers = list(answers)
+        self.beat = beat
+        super().__init__(self._handle)
+
+    def _handle(self, request: httpx.Request) -> httpx.Response:
+        if request.method == "GET":
+            values = [[str(shipper.nanos(self.beat)), "x"]] if self.beat else []
+            return httpx.Response(200, json={"data": {"result": [{"values": values}]}})
+        if self.answers:
+            return httpx.Response(self.answers.pop(0), text="too old")
+        for stream in json.loads(request.content)["streams"]:
+            labels = stream["stream"]
+            assert labels["service"] == API
+            for _, text in stream["values"]:
+                self.sent.append(("beat", "") if "collector" in labels else (labels["level"], text))
+        return httpx.Response(204)
+
+
+def shipped(store: Store, file: Path) -> shipper.Shipper:
+    return shipper.Shipper(API, file, httpx.Client(transport=store))
+
+
+def entry(seconds: float, level: str = "WARN") -> str:
+    return json.dumps({"@timestamp": at(seconds).isoformat(), "level": level, "message": f"at {seconds}"})
+
+
+def test_a_heartbeat_follows_what_was_stored(tmp_path: Path) -> None:
+    file, store = tmp_path / "api.json", Store()
+    ship = shipped(store, file)
+    ship.round()
+    assert store.sent == []  # there is no file yet, so nothing can be said about it
+    with file.open("a") as held:  # as the service does
+        held.write(f"{entry(1)}\n{entry(2, 'INFO')}\n{entry(3)[:20]}")
+        held.flush()
+        ship.round()
+        assert store.sent == [("WARN", entry(1)), ("INFO", entry(2, "INFO")), ("beat", "")]
+        held.write(f"{entry(3)[20:]}\n")
+        held.flush()
+        ship.round()
+        assert store.sent[3:] == [("WARN", entry(3)), ("beat", "")]
+
+
+def test_nothing_is_lost_when_the_file_rolls_over(tmp_path: Path) -> None:
+    file, store = tmp_path / "api.json", Store()
+    ship = shipped(store, file)
+    file.write_text(f"{entry(1)}\n")
+    ship.round()
+    with file.open("a") as held:
+        held.write(f"{entry(2)}\n")
+    file.rename(tmp_path / "old")
+    file.write_text(f"{entry(3)}\n")
+    ship.round()
+    assert [text for level, text in store.sent if level != "beat"] == [entry(1), entry(2), entry(3)]
+
+
+def test_no_heartbeat_without_storage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(shipper, "PERIOD", 0)
+    file = tmp_path / "api.json"
+    file.write_text(f"{entry(1)}\nhalf a li\n{entry(2)}\n")
+    store = Store(503, 429)
+    shipped(store, file).round()
+    assert store.sent == [("WARN", entry(1)), ("WARN", entry(2)), ("beat", "")]
+    refusing = Store(400)
+    with pytest.raises(SystemExit, match="too old"):
+        shipped(refusing, file).round()
+    assert refusing.sent == []
+
+
+def test_a_new_shipper_goes_on_where_the_last_one_was_sure(tmp_path: Path) -> None:
+    file = tmp_path / "api.json"
+    file.write_text(f"{entry(1)}\n{entry(2)}\n")
+    store = Store(beat=at(2).timestamp())
+    shipped(store, file).round()
+    assert store.sent == [("WARN", entry(2)), ("beat", "")]

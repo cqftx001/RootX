@@ -24,7 +24,7 @@ from rootcause.contracts.snapshot import SamplingCost, SnapshotReading
 from rootcause.resources import INVENTORY
 from rootcause.tools import snapshot
 from rootcause.tools.errors import ToolFailure
-from rootcause.tools.models import METRIC_GRID, METRIC_TARGETS, DigestList
+from rootcause.tools.models import METRIC_GRID, METRIC_TARGETS, DigestList, LogLines
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Backend
@@ -50,9 +50,10 @@ FOLLOWER_PAGE = (  # of the fan-out
 )
 
 # Raised when the recorder asks something new. 2: where the event of the complaint is, and whether the like of
-# its user waits to be sent. 3: the set and the follow once more, after the queue. 4: the logs.
-QUESTIONS = 4
-WITH_SETS, WITH_LOGS = 3, 4
+# its user waits to be sent. 3: the set and the follow once more, after the queue. 5: the logs; those of 4
+# lack lines without saying so (docs/execution/T1.9.md).
+QUESTIONS = 5
+WITH_SETS, WITH_LOGS = 3, 5
 LIKE_SPAN = timedelta(seconds=10)  # what lasts longer than this is no restart
 LIKE_METRICS = (("service_up", "streamhub-worker"), ("group_lag", LIKE_GROUP), ("group_members", LIKE_GROUP))
 
@@ -241,13 +242,14 @@ class Recorder:
             self._series_from[metric, target] = window["start"]
 
     def _read_logs(self, service: str, until: datetime) -> None:
-        """The same for the logs. The end of a stretch belongs to the next one."""
+        """The same for the logs, as far as they have been collected. The next stretch begins there."""
         start = self._logs_from[service]
         if until <= start:
             return
         window = {"start": start, "end": until}
-        if self._read(LOG_TOOL, {"service": service, "window": window}).error is None:
-            self._logs_from[service] = until
+        reading = self._read(LOG_TOOL, {"service": service, "window": window})
+        if reading.data:
+            self._logs_from[service] = LogLines.model_validate(reading.data).collected_until
 
     def cut(self, complaint: Subject | None = None) -> tuple[Subject, datetime, datetime]:
         """Reads everything once more and ends the recording. Returns the object of the complaint, the end of
