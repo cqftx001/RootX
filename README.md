@@ -36,7 +36,7 @@
 | 1 | 最小观测、故障注入、录制回放、独立判定 | 完成，见 [T0.3](docs/execution/T0.3.md)、[T0.4](docs/execution/T0.4.md)、[T0.6](docs/execution/T0.6.md)、[T0.7](docs/execution/T0.7.md) |
 | 2 | 原型：规则与模型在升级事件上的可行性比较 | 完成，结论是收缩：模型不参与选择检查，见 [T1.0](docs/execution/T1.0.md)、[T1.0 续](docs/execution/T1.0b.md) |
 | 3 | 只读工具、诊断技能、规则基线 | 完成：关注流和点赞两条链路都能诊断，有独立运行的命令，能确认投诉的作品是否还在消息队列里，报告附有事故时间线，慢查询能定位到表和缺少的列，一个根因造成的两处症状会写在一起，无关的重启会被排除，新出现的告警日志会列在报告里，见 [T0.4b](docs/execution/T0.4b.md)、[T1.5](docs/execution/T1.5.md)、[T1.7](docs/execution/T1.7.md)、[T1.1](docs/execution/T1.1.md)、[T1.3](docs/execution/T1.3.md)、[T1.4](docs/execution/T1.4.md)、[T1.8](docs/execution/T1.8.md)、[T1.9](docs/execution/T1.9.md)；链路追踪没有做 |
-| 4 | MCP Server、规则优先路由、规划与重规划、报告 | 进行中：路由和只读的 MCP 服务完成，见 [T3.9](docs/execution/T3.9.md)、[T2.1](docs/execution/T2.1.md) |
+| 4 | MCP Server、规则优先路由、规划与重规划、报告 | 进行中：路由、只读的 MCP 服务、投诉和告警的接入完成，见 [T3.9](docs/execution/T3.9.md)、[T2.1](docs/execution/T2.1.md)、[T3.1](docs/execution/T3.1.md) |
 | 5 | 恢复测试、冻结测试集评测、演示 | 未开始 |
 
 ## 本地运行
@@ -80,6 +80,15 @@ uv run python -m rootcause rules                # 规则表和它的哈希
 
 `diagnose` 和 `replay` 加上 `--mcp`，就不输出报告，而是作为 stdio 服务，把这次事故的只读查询工具开放给 MCP 客户端。能看的对象和查询次数在启动时定下，客户端改不了，见 [T2.1](docs/execution/T2.1.md)。
 
+把投诉和告警记成事故的常驻服务，同一件事只记一次。目前只接收和记录，还不会自动诊断，用法和接口见 [T3.1](docs/execution/T3.1.md)：
+
+```bash
+uv run python -m lab db                         # RootX 自己的 PostgreSQL，lab up 也会启动它
+uv run pytest -m db                             # 需要这个数据库的测试
+uv run python -m rootcause token oncall         # 生成一个调用者的令牌
+uv run python -m rootcause serve
+```
+
 核对资源清单与 StreamHub 源码是否一致（需要 JDK，StreamHub 切到清单里锁定的提交）：
 
 ```bash
@@ -96,6 +105,7 @@ uv run python scripts/verify_streamhub.py ../StreamHub
 | `rootcause/diagnosis/` | 规则表 `rules.toml`、程序搜索、固定顺序的对照、模型规划，以及它们共用的证据核验 |
 | `rootcause/cli.py` | 命令行入口 |
 | `rootcause/mcp_server.py` | 把一次事故的只读工具开放给 MCP 客户端 |
+| `rootcause/api.py`、`alerts.py`、`store.py` | 接收投诉、读取告警、保存事故，接触不到 StreamHub 的数据 |
 | `lab/` | 实验环境、故障注入与录制，`rootcause` 不允许导入 |
 | `eval/` | 样本清单、判分程序、参考报告和策略比较，`rootcause` 不允许导入 |
 | `docs/schemas/` | 导出的 JSON Schema |
@@ -103,4 +113,4 @@ uv run python scripts/verify_streamhub.py ../StreamHub
 
 ## English summary
 
-A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; cases the rules cannot settle go to a model-free search over read-only checks. Work in progress: the project foundation, data contracts, read-only queries for the following feed and likes, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, a command line that turns one complaint into a report (checked against real injected faults), rules that tell a stuck like from one that is merely on its way, a check of whether the very event behind a complaint is still in the Kafka queue, an incident timeline that states how exactly each onset is known and which changes came before or after it, the slow statement with its table and the columns that lack an index (nothing reported under the same load without a fault), one cause for the two symptoms of a stopped worker, the ruling out of a harmless restart shortly before a surge, warnings in the logs that are new during the incident (shown to a person, never used as proof, and never called absent unless their collection is proven), and a comparison with a model planner (Qwen) are done. On 18 escalated development recordings the search and the model both passed all 18 by majority of three replays (54/54 and 52/54 single runs), so the model does not choose the checks.
+A read-only, rules-first diagnosis agent for the StreamHub short-video backend. Business rules resolve known faults and normal behaviour without a model; cases the rules cannot settle go to a model-free search over read-only checks. Work in progress: the project foundation, data contracts, read-only queries for the following feed and likes, judged fault-injection experiments in an isolated lab, recording incidents for offline replay as of a fixed cutoff, an oracle that scores reports against the ground truth, a first diagnosis by rules and a model-free search, a command line that turns one complaint into a report (checked against real injected faults), rules that tell a stuck like from one that is merely on its way, a check of whether the very event behind a complaint is still in the Kafka queue, an incident timeline that states how exactly each onset is known and which changes came before or after it, the slow statement with its table and the columns that lack an index (nothing reported under the same load without a fault), one cause for the two symptoms of a stopped worker, the ruling out of a harmless restart shortly before a surge, warnings in the logs that are new during the incident (shown to a person, never used as proof, and never called absent unless their collection is proven), a comparison with a model planner (Qwen), the read-only tools over MCP for one incident at a time, and a service that files complaints and Prometheus alerts as incidents, each once, are done. On 18 escalated development recordings the search and the model both passed all 18 by majority of three replays (54/54 and 52/54 single runs), so the model does not choose the checks.
