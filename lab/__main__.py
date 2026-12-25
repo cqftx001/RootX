@@ -1,6 +1,7 @@
-"""python -m lab up | seed | status | env | experiment | runs | down | destroy
+"""python -m lab up | db | seed | status | env | experiment | runs | down | destroy
 
 up       start the infrastructure and StreamHub, create the read-only accounts, load the seed data
+db       start only the agent's own database, for pytest -m db
 seed     reload the seed data
 status   show what is running
 env      print the read-only connection settings for the agent
@@ -34,6 +35,7 @@ from lab.config import (
     MYSQL_PORT,
     PROJECT,
     ROOT,
+    SERVICE_ENV,
     SERVICE_PORTS,
     STATE,
     STREAMHUB,
@@ -153,6 +155,10 @@ def up() -> None:
     status()
 
 
+def database() -> None:
+    compose("up", "-d", "--wait", "agent-db")
+
+
 def guard() -> None:
     """Before anything is changed: these are this checkout's volumes, behind this lab's ports."""
     check_owner()
@@ -232,7 +238,7 @@ def env() -> None:
         raise SystemExit("the lab is quarantined; run destroy and up")
     if experiment.active_file().exists() and not experiment.observable():
         raise SystemExit("an experiment left its fault behind, or is undoing it; if none runs, use seed")
-    for key, value in AGENT_ENV.items():
+    for key, value in (AGENT_ENV | SERVICE_ENV).items():
         print(f"export {key}={shlex.quote(value)}")
 
 
@@ -256,6 +262,7 @@ def destroy() -> None:
 
 COMMANDS = {
     "up": up,
+    "db": database,
     "seed": load_seed,
     "status": status,
     "env": env,

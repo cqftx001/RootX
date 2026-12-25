@@ -6,12 +6,15 @@ requires-python = ">=3.13,<3.14"
 dependencies = [
     "confluent-kafka==2.16.2",
     "cryptography==51.0.1",
+    "fastapi==0.168.4",
     "httpx==0.29.0",
     "mcp==2.4.0",
+    "psycopg[binary,pool]==3.3.11",
     "pydantic==2.14.4",
     "pydantic-settings==2.16.4",
     "pymysql==1.2.4",
     "redis==8.2.1",
+    "uvicorn==0.58.0",
 ]
 
 [dependency-groups]
@@ -31,8 +34,11 @@ packages = ["rootcause"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = "--strict-markers --strict-config -m 'not lab'"
-markers = ["lab: needs the running lab (python -m lab up); select with -m lab"]
+addopts = "--strict-markers --strict-config -m 'not lab and not db'"
+markers = [
+    "lab: needs the running lab (python -m lab up); select with -m lab",
+    "db: needs the agent's PostgreSQL (python -m lab db); select with -m db",
+]
 
 [tool.ruff]
 line-length = 110
@@ -68,6 +74,13 @@ name = "The MCP server never imports a live source"
 type = "forbidden"
 source_modules = ["rootcause.mcp_server"]
 forbidden_modules = ["rootcause.tools.live", "confluent_kafka", "httpx", "pymysql", "redis"]
+
+# It takes in what anybody claims, so it must not be able to look anything up in StreamHub.
+[[tool.importlinter.contracts]]
+name = "The intake never reaches the data of StreamHub"
+type = "forbidden"
+source_modules = ["rootcause.api", "rootcause.alerts", "rootcause.store", "rootcause.incidents"]
+forbidden_modules = ["rootcause.tools.live", "confluent_kafka", "pymysql", "redis"]
 
 [[tool.importlinter.contracts]]
 name = "The resource inventory never imports the contracts"

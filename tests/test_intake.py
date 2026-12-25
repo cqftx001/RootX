@@ -1,0 +1,526 @@
+"""Complaints and alerts on their way in. What needs PostgreSQL is marked: python -m lab db, pytest -m db."""
+
+import json
+import os
+import threading
+import uuid
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+import psycopg
+import pytest
+from fastapi.testclient import TestClient
+from psycopg import sql
+from pydantic import ValidationError
+
+from lab.config import AGENT_DB, ROOT
+from rootcause import cli
+from rootcause.alerts import AlertWatch, firing
+from rootcause.api import MAX_BODY, Principals, build, hashed, load_principals
+from rootcause.contracts.incident import IncidentRequest
+from rootcause.incidents import Refused, of_complaint
+from rootcause.store import Store
+
+NOW = datetime(2026, 12, 25, 9, 0, 3, tzinfo=UTC)
+FANOUT, LIKES = "streamhub-feed-fanout", "streamhub-like-write-behind"
+WHO = Principals.model_validate(
+    {
+        "principal": [
+            {"name": "oncall", "token_sha256": hashed("t-oncall"), "viewers": "*"},
+            {"name": "ann", "token_sha256": hashed("t-ann"), "viewers": ["101"]},
+            {"name": "bob", "token_sha256": hashed("t-bob"), "viewers": ["102"]},
+        ]
+    }
+)
+
+
+def complaint(**changes: Any) -> dict[str, Any]:
+    return {
+        "entry": "complaint",
+        "symptom": "feed_missing",
+        "observed_at": NOW.isoformat(),
+        "subject": {"viewer_id": "101", "author_id": "202", "video_id": "303"},
+    } | changes
+
+
+def reported(name: str, since: datetime, state: str = "firing", **labels: str) -> dict[str, Any]:
+    at = since.strftime("%Y-%m-%dT%H:%M:%S.123456789Z")  # Prometheus gives nanoseconds
+    return {"labels": {"alertname": name, **labels}, "state": state, "activeAt": at, "value": "1e+02"}
+
+
+def answer(*alerts: dict[str, Any]) -> dict[str, Any]:
+    return {"status": "success", "data": {"alerts": list(alerts)}}
+
+
+# ---- without a database ----
+
+
+def test_an_incident_sees_the_objects_of_its_complaint_and_the_time_before_it() -> None:
+    request = IncidentRequest.model_validate(complaint(observed_at=(NOW - timedelta(minutes=3)).isoformat()))
+    incident, scope = of_complaint("i", request, NOW)
+    assert (scope.viewer_ids, scope.author_ids, scope.video_ids) == ({"101"}, {"202"}, {"303"})
+    assert incident.window.start == NOW - timedelta(minutes=8) == incident.baseline.end
+    assert NOW - timedelta(seconds=10) < incident.window.end < NOW
+
+
+@pytest.mark.parametrize("ago", [timedelta(minutes=-2), timedelta(minutes=56)])
+def test_what_is_too_old_or_yet_to_come_is_refused(ago: timedelta) -> None:
+    request = IncidentRequest.model_validate(complaint(observed_at=(NOW - ago).isoformat()))
+    with pytest.raises(Refused, match="observed_at"):
+        of_complaint("i", request, NOW)
+
+
+def test_only_firing_alerts_about_registered_components_count() -> None:
+    found = firing(
+        answer(
+            reported("Lagging", NOW, consumergroup=FANOUT),
+            reported("Lagging", NOW, "pending", consumergroup=LIKES),
+            reported("Lagging", NOW, consumergroup="someone-else"),
+            reported("ServiceDown", NOW, service="streamhub-transcoder"),
+            reported("ServiceDown", NOW, service="streamhub-worker", job="streamhub"),
+            # Named by both, and one of them is unknown: not a guess at the other.
+            reported("Odd", NOW, service="streamhub-worker", consumergroup="someone-else"),
+            reported("Watchdog", NOW),
+        )
+    )
+    assert [(one.alert.name, one.target) for one in found] == [
+        ("Lagging", FANOUT),
+        ("ServiceDown", "streamhub-worker"),
+    ]
+
+
+def test_an_alert_is_told_apart_by_labels_target_and_start() -> None:
+    later = NOW + timedelta(minutes=1)
+    alerts = [
+        reported("Lagging", NOW, consumergroup=FANOUT),
+        reported("Lagging", NOW, consumergroup=LIKES),
+        reported("Empty", NOW, consumergroup=FANOUT),
+        reported("Lagging", later, consumergroup=FANOUT),
+        reported("Lagging", NOW, consumergroup=FANOUT, severity="critical"),
+    ]
+    assert len({one.key for one in firing(answer(*alerts))}) == 5
+    again = reported("Lagging", NOW, consumergroup=FANOUT) | {"value": "7"}
+    assert firing(answer(again))[0].key == firing(answer(alerts[0]))[0].key
+
+
+@pytest.mark.parametrize("bad", [{}, {"status": "error"}, [], {"status": "success", "data": {}}, None])
+def test_an_answer_that_is_none_is_not_an_empty_one(bad: Any) -> None:
+    with pytest.raises(ValueError):
+        firing(bad)
+
+
+def test_callers_have_to_be_told_apart(tmp_path: Path) -> None:
+    one = WHO.principal[0].model_dump(mode="json")
+    for wrong in ([], [one, one | {"name": "other"}], [one, one | {"token_sha256": "0" * 64}]):
+        with pytest.raises(ValidationError):
+            Principals.model_validate({"principal": wrong})
+    with pytest.raises(ValidationError):  # else its complaints would be taken for alerts
+        Principals.model_validate({"principal": [one | {"name": "prometheus"}]})
+    file = tmp_path / "who.toml"
+    file.write_text('[[principal]]\nname = "x"\ntoken_sha256 = "secret-by-mistake"\n')
+    with pytest.raises(Refused) as caught:
+        load_principals(file)
+    assert "secret-by-mistake" not in str(caught.value)
+
+
+def test_a_new_token_fits_into_the_list(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    assert cli.main(["token", "oncall"]) == 0
+    first, _, rest = capsys.readouterr().out.partition("\n")
+    token = first.rpartition(" ")[2]
+    file = tmp_path / "who.toml"
+    file.write_text(rest)
+    assert load_principals(file).by_token()[hashed(token)].on_call and token not in rest
+
+
+def test_serve_names_what_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    for name in list(os.environ):
+        if name.startswith("ROOTCAUSE_"):
+            monkeypatch.delenv(name)
+    assert cli.main(["serve"]) == 1
+    assert "ROOTCAUSE_DATABASE_URL, ROOTCAUSE_PRINCIPALS" in capsys.readouterr().err
+
+
+# ---- with one ----
+
+db = pytest.mark.db
+type Call = Callable[..., httpx.Response]
+
+
+@pytest.fixture(scope="module")
+def database() -> Iterator[str]:
+    """A database of its own, next to the one that somebody may be using."""
+    server = os.environ.get("ROOTCAUSE_TEST_DATABASE", AGENT_DB)
+    name = f"test_{uuid.uuid4().hex}"
+    with psycopg.connect(server, autocommit=True) as connection:
+        connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
+        yield server.rpartition("/")[0] + "/" + name
+        connection.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+@pytest.fixture
+def store(database: str) -> Iterator[Store]:
+    found = Store(database)
+    found.prepare()
+    with psycopg.connect(database, autocommit=True) as connection:
+        connection.execute("TRUNCATE incident, incident_link")
+    yield found
+    found.close()
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.at = NOW
+
+    def __call__(self) -> datetime:
+        return self.at
+
+
+@pytest.fixture
+def clock() -> Clock:
+    return Clock()
+
+
+@pytest.fixture
+def client(store: Store, clock: Clock) -> Iterator[TestClient]:
+    with TestClient(build(store, WHO, now=clock)) as found:
+        yield found
+
+
+def headers(who: str, key: str | None = None) -> dict[str, str]:
+    return {"Authorization": f"Bearer t-{who}"} | ({"Idempotency-Key": key} if key else {})
+
+
+def file(client: TestClient, who: str = "oncall", key: str | None = None, **changes: Any) -> httpx.Response:
+    return client.post("/incidents", json=complaint(**changes), headers=headers(who, key))
+
+
+def count(store: Store) -> int:
+    return len(store.latest(100))
+
+
+@db
+def test_a_complaint_becomes_an_incident(client: TestClient) -> None:
+    reply = file(client)
+    assert reply.status_code == 201 and not reply.json()["duplicate"]
+    shown = client.get(f"/incidents/{reply.json()['incident_id']}", headers=headers("oncall")).json()
+    filed = shown["filed"]
+    assert filed["status"] == "RECEIVED" and filed["reported_by"] == "oncall" and shown["links"] == []
+    assert filed["incident"]["subject"]["video_id"] == "303"  # ids stay text
+    assert filed["scope"]["video_ids"] == ["303"]
+    assert filed["received_at"] == "2026-12-25T09:00:03Z"
+
+
+@db
+def test_the_same_request_twice_is_one_incident(client: TestClient, clock: Clock, store: Store) -> None:
+    first = file(client, key="k-1")
+    clock.at += timedelta(hours=3)  # by now it would be too old for a new one
+    second = file(client, key="k-1")
+    assert (first.status_code, second.status_code) == (201, 200)
+    assert second.json() == first.json() | {"duplicate": True}
+    assert count(store) == 1
+
+
+@db
+def test_a_key_stands_for_one_request_of_one_caller(client: TestClient, store: Store) -> None:
+    file(client, "ann", "k-1")
+    other = file(client, "ann", "k-1", question="and now?")
+    assert other.status_code == 409 and "incident_id" not in other.json()
+    mine = file(client, "oncall", "k-1")
+    assert mine.status_code == 201 and count(store) == 2
+
+
+@db
+def test_without_a_key_nothing_is_taken_for_the_same(client: TestClient, store: Store) -> None:
+    ids = {file(client).json()["incident_id"] for _ in range(2)}
+    assert len(ids) == count(store) == 2
+
+
+@db
+def test_the_same_request_many_times_at_once_is_one_incident(client: TestClient, store: Store) -> None:
+    with ThreadPoolExecutor(12) as pool:
+        replies = list(pool.map(lambda _: file(client, key="k-1"), range(24)))
+    assert sorted(reply.status_code for reply in replies) == [200] * 23 + [201]
+    assert len({reply.json()["incident_id"] for reply in replies}) == count(store) == 1
+
+
+@db
+def test_nobody_gets_in_without_a_token(client: TestClient, store: Store) -> None:
+    for sent in ({}, {"Authorization": "Bearer wrong"}, {"Authorization": "Basic t-oncall"}):
+        for method, path in (
+            ("POST", "/incidents"),
+            ("GET", "/incidents"),
+            ("GET", f"/incidents/{uuid.uuid4()}"),
+            ("POST", f"/incidents/{uuid.uuid4()}/links"),
+            ("POST", f"/incidents/{uuid.uuid4()}/links/{uuid.uuid4()}/split"),
+        ):
+            assert client.request(method, path, headers=sent, content=b"{").status_code == 401
+    assert count(store) == 0
+
+
+@db
+def test_a_caller_reports_and_sees_only_what_is_granted(client: TestClient, store: Store) -> None:
+    refused = file(client, "bob")  # for viewer 101
+    assert refused.status_code == 403 and "101" not in refused.text
+    unnamed = file(client, "bob", symptom="like_gap", subject={"video_id": "303"})
+    assert unnamed.status_code == 403 and count(store) == 0
+
+    ann = file(client, "ann").json()["incident_id"]
+    path = f"/incidents/{ann}"
+    assert client.get(path, headers=headers("ann")).status_code == 200
+    hidden, absent = (
+        client.get(where, headers=headers("bob")) for where in (path, f"/incidents/{uuid.uuid4()}")
+    )
+    assert hidden.status_code == absent.status_code == 404 and hidden.json() == absent.json()
+    assert client.get("/incidents", headers=headers("bob")).json() == []
+    assert len(client.get("/incidents", headers=headers("ann")).json()) == 1
+    linked = client.post(f"{path}/links", json={"incident_id": ann, "reason": "x"}, headers=headers("ann"))
+    assert linked.status_code == 403
+
+
+@db
+def test_what_is_missing_is_named(client: TestClient, store: Store) -> None:
+    reply = file(client, subject={"video_id": "303"})
+    assert reply.status_code == 422 and reply.json()["missing"] == ["subject.viewer_id", "subject.author_id"]
+    assert count(store) == 0
+
+
+@db
+@pytest.mark.parametrize(
+    ("changes", "status"),
+    [
+        ({"entry": "alert", "symptom": "component_alert"}, 422),  # those come from Prometheus only
+        ({"entry": "alert"}, 422),
+        ({"entry": "regression", "symptom": "regression"}, 422),
+        ({"symptom": "detail_slow"}, 422),
+        ({"subject": {"viewer_id": "1 OR 1=1", "author_id": "202", "video_id": "303"}}, 422),
+        ({"subject": {"viewer_id": 101, "author_id": "202", "video_id": "303"}}, 422),
+        ({"scope": {"viewer_ids": ["DROP"]}}, 422),
+        ({"question": "a\u0000DROP"}, 422),
+        ({"question": "DROP" * MAX_BODY}, 413),
+        ({"observed_at": "2026-12-25T09:00:03"}, 422),
+        ({"observed_at": "2026-12-25T07:00:03Z"}, 422),
+    ],
+)
+def test_a_bad_request_is_refused_and_not_repeated(
+    client: TestClient, store: Store, changes: dict[str, Any], status: int
+) -> None:
+    reply = file(client, **changes)
+    assert reply.status_code == status and count(store) == 0
+    assert "OR 1=1" not in reply.text and "DROP" not in reply.text and "2026" not in reply.text
+
+
+@db
+def test_other_nonsense_is_refused_too(client: TestClient, store: Store) -> None:
+    for content in (b"", b"[]", b"null", b"{", b"\xff", b"[" * 5000):
+        reply = client.post("/incidents", content=content, headers=headers("oncall"))
+        assert reply.status_code == 422, content[:10]
+    assert file(client, key="k 1").status_code == file(client, key="k" * 201).status_code == 422
+    for path in ("/incidents/DROP", "/incidents?limit=DROP", "/incidents/%00"):
+        reply = client.get(path, headers=headers("oncall"))
+        assert reply.status_code == 422 and "DROP" not in reply.text
+    assert count(store) == 0
+
+
+@db
+def test_incidents_are_put_together_and_taken_apart_by_people(client: TestClient) -> None:
+    one, two, three = (file(client).json()["incident_id"] for _ in range(3))
+    who = headers("oncall")
+
+    def links(incident: str) -> list[dict[str, Any]]:
+        return client.get(f"/incidents/{incident}", headers=who).json()["links"]
+
+    assert links(one) == []  # at the same moment, and still nobody has said that they belong together
+    body = {"incident_id": two, "reason": "same worker"}
+    assert client.post(f"/incidents/{one}/links", json=body, headers=who).status_code == 201
+    back = {"incident_id": one, "reason": "again"}
+    assert client.post(f"/incidents/{two}/links", json=back, headers=who).status_code == 200
+    [link], [reverse] = links(one), links(two)
+    assert link["incident_id"] == two and reverse["incident_id"] == one
+    assert link["reason"] == "same worker" and link["linked_by"] == "oncall" and link["split_at"] is None
+    assert links(three) == []
+
+    apart = f"/incidents/{two}/links/{one}/split"
+    assert client.post(apart, json={"reason": "two causes"}, headers=who).status_code == 200
+    assert client.post(apart, json={"reason": "two causes"}, headers=who).status_code == 404
+    [ended] = links(one)
+    assert ended["split_reason"] == "two causes" and ended["split_by"] == "oncall" and ended["split_at"]
+    assert client.post(f"/incidents/{one}/links", json=body, headers=who).status_code == 201
+    assert [entry["split_at"] is None for entry in links(one)] == [False, True]
+
+
+@db
+def test_a_link_needs_two_incidents_and_a_reason(client: TestClient) -> None:
+    one = file(client).json()["incident_id"]
+    for body, status in (
+        ({"incident_id": one, "reason": "itself"}, 422),
+        ({"incident_id": str(uuid.uuid4()), "reason": "x"}, 404),
+        ({"incident_id": str(uuid.uuid4()), "reason": " "}, 422),
+        ({"incident_id": str(uuid.uuid4())}, 422),
+    ):
+        reply = client.post(f"/incidents/{one}/links", json=body, headers=headers("oncall"))
+        assert reply.status_code == status
+
+
+# ---- alerts ----
+
+
+class Prometheus:
+    """Answers with what is set, or fails."""
+
+    def __init__(self) -> None:
+        self.alerts: list[dict[str, Any]] = []
+        self.broken: str | None = None
+
+    def __call__(self, request: httpx.Request) -> httpx.Response:
+        assert request.url.path == "/api/v1/alerts"
+        if self.broken == "down":
+            raise httpx.ConnectError("no")
+        if self.broken:
+            return httpx.Response(200, text=self.broken)
+        return httpx.Response(200, json=answer(*self.alerts))
+
+
+@pytest.fixture
+def prometheus() -> Prometheus:
+    return Prometheus()
+
+
+@pytest.fixture
+def watch(store: Store, prometheus: Prometheus, clock: Clock) -> AlertWatch:
+    http = httpx.Client(transport=httpx.MockTransport(prometheus))
+    return AlertWatch(store, "http://prometheus/", 0.01, http, clock)
+
+
+@db
+def test_one_firing_is_one_incident(
+    watch: AlertWatch, prometheus: Prometheus, clock: Clock, store: Store
+) -> None:
+    began = NOW - timedelta(seconds=40)
+    prometheus.alerts = [reported("Lagging", began, consumergroup=FANOUT)]
+    assert watch.poll() == 1
+    clock.at += timedelta(seconds=15)
+    assert watch.poll() == 0
+    [filed] = store.latest(10)
+    assert filed.seen == 2 and filed.last_seen_at == clock.at and filed.resolved_at is None
+    incident = filed.incident
+    assert incident.entry == "alert" and incident.symptom == "component_alert"
+    assert incident.window.start == incident.alerts[0].starts_at - timedelta(minutes=1)
+    # Nobody has said whom it concerns.
+    assert incident.subject.model_dump(exclude_none=True) == {}
+    assert not (filed.scope.viewer_ids or filed.scope.author_ids or filed.scope.video_ids)
+
+    prometheus.alerts = []
+    clock.at += timedelta(seconds=15)
+    watch.poll()
+    assert store.latest(10)[0].resolved_at == clock.at
+
+    # The next firing of the same alert is another incident.
+    prometheus.alerts = [reported("Lagging", clock.at, consumergroup=FANOUT)]
+    clock.at += timedelta(seconds=30)
+    assert watch.poll() == 1
+    assert [one.resolved_at is None for one in store.latest(10)] == [True, False]
+
+
+@db
+def test_alerts_at_the_same_time_stay_apart(watch: AlertWatch, prometheus: Prometheus, store: Store) -> None:
+    prometheus.alerts = [
+        reported("Empty", NOW, consumergroup=FANOUT),
+        reported("Empty", NOW, consumergroup=LIKES),
+        reported("ServiceDown", NOW, service="streamhub-worker"),
+    ]
+    assert watch.poll() == 3
+    assert all(store.links(one.incident.incident_id) == [] for one in store.latest(10))
+
+
+@db
+@pytest.mark.parametrize("broken", ["down", "<html>", '{"status": "error"}'])
+def test_no_answer_does_not_end_an_alert(
+    watch: AlertWatch, prometheus: Prometheus, store: Store, clock: Clock, broken: str
+) -> None:
+    prometheus.alerts = [reported("Lagging", NOW, consumergroup=FANOUT)]
+    watch.poll()
+    prometheus.broken = broken
+    clock.at += timedelta(minutes=5)
+    thread = threading.Thread(target=watch.run)
+    thread.start()
+    thread.join(0.2)
+    assert thread.is_alive()  # it goes on asking
+    assert store.latest(10)[0].resolved_at is None and watch.answered_at == NOW
+    prometheus.broken, prometheus.alerts = None, []
+    for _ in range(100):
+        if store.latest(10)[0].resolved_at:
+            break
+        thread.join(0.02)
+    watch.stop()
+    thread.join(5)
+    assert store.latest(10)[0].resolved_at == clock.at and not thread.is_alive()
+
+
+@db
+def test_a_gap_in_the_answers_is_not_a_new_firing(
+    watch: AlertWatch, prometheus: Prometheus, store: Store
+) -> None:
+    """After a restart Prometheus takes a moment to know again since when an alert has been active."""
+    alert = reported("Lagging", NOW, consumergroup=FANOUT)
+    for alerts in ([alert], [], [alert]):
+        prometheus.alerts = alerts
+        watch.poll()
+    [filed] = store.latest(10)
+    assert filed.resolved_at is None and filed.seen == 2
+
+
+@db
+def test_two_processes_see_the_same_alert_once(store: Store, prometheus: Prometheus, clock: Clock) -> None:
+    prometheus.alerts = [reported("Lagging", NOW, consumergroup=group) for group in (FANOUT, LIKES)]
+    watches = [
+        AlertWatch(store, "http://p", 1, httpx.Client(transport=httpx.MockTransport(prometheus)), clock)
+        for _ in range(6)
+    ]
+    with ThreadPoolExecutor(6) as pool:
+        new = list(pool.map(lambda watch: watch.poll(), watches))
+    assert sum(new) == count(store) == 2
+
+
+# ---- as a service ----
+
+
+@db
+def test_health_tells_how_old_the_alerts_are(store: Store, watch: AlertWatch, prometheus: Prometheus) -> None:
+    with TestClient(build(store, WHO, watch)) as client:
+        for _ in range(200):
+            if (seen := client.get("/healthz").json()["alerts_read_at"]) is not None:
+                break
+        assert seen == "2026-12-25T09:00:03Z"
+
+
+@db
+def test_without_the_database_nothing_is_accepted(database: str, clock: Clock) -> None:
+    gone = Store(database, timeout=0.2)
+    gone.prepare()
+    gone.close()
+    with TestClient(build(gone, WHO, now=clock)) as client:
+        assert client.get("/healthz").status_code == 503
+        reply = file(client)
+    assert reply.status_code == 503 and "postgres" not in reply.text
+
+
+@db
+def test_the_schema_can_be_prepared_by_many_at_once(database: str) -> None:
+    stores = [Store(database) for _ in range(4)]
+    with ThreadPoolExecutor(4) as pool:
+        list(pool.map(lambda one: one.prepare(), stores * 3))
+    for one in stores:
+        one.close()
+
+
+def test_the_rules_of_the_lab_name_components_that_are_known() -> None:
+    """The labels that the expressions keep are those that ``target_of`` reads."""
+    text = (ROOT / "lab" / "infra" / "alerts.yml").read_text(encoding="utf-8")
+    assert text.count("- alert:") == 3 and text.count("by (consumergroup)") == 2
+    assert json.dumps("job") not in text

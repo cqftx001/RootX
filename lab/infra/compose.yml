@@ -68,7 +68,9 @@ services:
     image: prom/prometheus:v3.5.0
     ports: ["127.0.0.1:19090:9090"]
     extra_hosts: ["host.docker.internal:host-gateway"]
-    volumes: ["./prometheus.yml:/etc/prometheus/prometheus.yml:ro"]
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - ./alerts.yml:/etc/prometheus/alerts.yml:ro
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://localhost:9090/-/ready"]
       interval: 2s
@@ -81,10 +83,26 @@ services:
     ports: ["127.0.0.1:13100:3100"]
     volumes: ["./loki.yml:/etc/loki/lab.yml:ro"]
 
+  # The agent's own. Nothing of StreamHub is in there.
+  agent-db:
+    image: postgres:18-alpine
+    environment:
+      POSTGRES_USER: rootcause
+      POSTGRES_PASSWORD: rootcause
+      POSTGRES_DB: rootcause
+    ports: ["127.0.0.1:15432:5432"]
+    volumes: ["agent-data:/var/lib/postgresql"]
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "rootcause"]
+      interval: 2s
+      retries: 30
+
 volumes:
   mysql-data:
     labels: &owner { rootx.checkout: "${ROOTX_CHECKOUT:?start the lab with python -m lab}" }
   redis-data:
     labels: *owner
   kafka-data:
+    labels: *owner
+  agent-data:
     labels: *owner

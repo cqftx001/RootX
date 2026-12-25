@@ -8,11 +8,15 @@ import socket
 import subprocess
 import sys
 import time
+import uuid
 from collections import Counter
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
+import httpx
+import psycopg
 import pymysql
 import pytest
 from confluent_kafka import Consumer, TopicPartition
@@ -27,11 +31,12 @@ from redis.retry import Retry
 
 from lab import __main__ as control
 from lab import experiment, faults, normal, probe, seed, services
-from lab.config import AGENT_ENV, KAFKA_BOOTSTRAP, LOGS, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
+from lab.config import AGENT_DB, AGENT_ENV, KAFKA_BOOTSTRAP, LOGS, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
 from lab.faults import LikeDispatchPending
 from lab.probe import LIKE_GROUP
 from lab.recorder import STRETCHES, snapshot_dir
 from lab.traffic import Client
+from rootcause.api import hashed
 from rootcause.config import ReadOnlySettings
 from rootcause.contracts.base import Budget, ErrorCode, TimeWindow, ToolResult
 from rootcause.contracts.incident import Scope
@@ -600,6 +605,93 @@ def test_an_mcp_client_asks_the_running_system() -> None:
     assert stranger.structured_content["result"]["error"]["code"] == ErrorCode.SCOPE_DENIED
     assert told.structured_content["report"]["verdict"] == "normal"
     assert told.structured_content["budget_left"]["calls"] < 20 - len(answers)
+
+
+@pytest.fixture
+def intake(tmp_path: Path) -> Iterator[httpx.Client]:
+    """``python -m rootcause serve`` with a database of its own, and somebody on call who asks it."""
+    name = f"test_{uuid.uuid4().hex}"
+    with socket.create_server(("127.0.0.1", 0)) as free:
+        port = free.getsockname()[1]
+    who = tmp_path / "who.toml"
+    who.write_text(f'[[principal]]\nname = "oncall"\ntoken_sha256 = "{hashed("t")}"\nviewers = "*"\n')
+    env = {  # and nothing that opens StreamHub's data
+        "PATH": os.environ["PATH"],
+        "ROOTCAUSE_DATABASE_URL": f"{AGENT_DB.rpartition('/')[0]}/{name}",
+        "ROOTCAUSE_PRINCIPALS": str(who),
+        "ROOTCAUSE_PROMETHEUS_URL": AGENT_ENV["ROOTCAUSE_PROMETHEUS_URL"],
+        "ROOTCAUSE_ALERT_SECONDS": "2",
+    }
+    command = [sys.executable, "-m", "rootcause", "serve", "--port", str(port)]
+    with psycopg.connect(AGENT_DB, autocommit=True) as connection:
+        connection.execute(f"CREATE DATABASE {name}")
+        with (tmp_path / "serve.log").open("wb") as log:
+            process = subprocess.Popen(command, cwd=ROOT, env=env, stdout=log, stderr=log)
+        try:
+            sent = {"Authorization": "Bearer t"}
+            with httpx.Client(base_url=f"http://127.0.0.1:{port}", headers=sent) as client:
+                deadline = time.monotonic() + 20
+                while True:
+                    try:
+                        if client.get("/healthz").json()["alerts_read_at"]:
+                            break
+                    except httpx.TransportError:
+                        pass
+                    assert time.monotonic() < deadline, (tmp_path / "serve.log").read_text()
+                    time.sleep(0.1)
+                yield client
+        finally:
+            process.terminate()
+            process.wait(15)
+            connection.execute(f"DROP DATABASE {name} WITH (FORCE)")
+
+
+def test_a_stopped_worker_is_reported_by_alerts_and_by_a_user(intake: httpx.Client) -> None:
+    def alerts() -> dict[tuple[str, str], Any]:
+        """By alert and component."""
+        found = {}
+        for filed in intake.get("/incidents", params={"limit": 100}).json():
+            for alert in filed["incident"]["alerts"]:
+                labels = alert["labels"]
+                key = (alert["name"], labels.get("consumergroup") or labels["service"])
+                assert key not in found  # one firing, however often it is asked for
+                found[key] = filed
+        return found
+
+    def wait(until: Callable[[dict[tuple[str, str], Any]], bool]) -> dict[tuple[str, str], Any]:
+        deadline = time.monotonic() + 120
+        while not until(found := alerts()):
+            assert time.monotonic() < deadline, {k: v["resolved_at"] for k, v in found.items()}
+            time.sleep(1)
+        return found
+
+    assert alerts() == {}
+    fault = faults.WorkerDown()
+    down = ("ServiceDown", "streamhub-worker")
+    empty = {("ConsumerGroupEmpty", group) for group in (GROUP, LIKE_GROUP)}
+    with experiment.uninterrupted():
+        services.stop("worker")
+        try:
+            found = wait(lambda found: {down, *empty} <= found.keys())
+            assert all(not filed["scope"]["viewer_ids"] for filed in found.values())
+            complaint = {
+                "entry": "complaint",
+                "symptom": "feed_missing",
+                "observed_at": datetime.now(UTC).isoformat(),
+                "subject": {"viewer_id": VIEWER, "author_id": PUSH_AUTHOR, "video_id": PUSH_VIDEO},
+            }
+            replies = [
+                intake.post("/incidents", json=complaint, headers={"Idempotency-Key": "k"}) for _ in range(2)
+            ]
+            assert [reply.status_code for reply in replies] == [201, 200]
+        finally:
+            fault.recover()
+            fault.verify_recovered()
+    ended = wait(lambda found: all(filed["resolved_at"] for filed in found.values()))
+    assert {key: filed["incident"]["incident_id"] for key, filed in found.items()}.items() <= {
+        key: filed["incident"]["incident_id"] for key, filed in ended.items()
+    }.items()
+    print("alerts:", sorted(ended))
 
 
 def test_the_normal_pull_path() -> None:

@@ -4,40 +4,36 @@ import argparse
 import json
 import logging
 import re
+import secrets
 import sys
 import uuid
 from collections.abc import Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from psycopg import Error as DatabaseError
+from psycopg_pool import PoolTimeout
 from pydantic import ValidationError
+from pydantic_settings import BaseSettings
 
-from rootcause.config import ReadOnlySettings
-from rootcause.contracts.base import Budget, TimeWindow
+from rootcause.config import ReadOnlySettings, ServiceSettings
+from rootcause.contracts.base import Budget
 from rootcause.contracts.incident import Incident, IncidentRequest, ObservationContext, Scope, Subject
 from rootcause.diagnosis.engine import STRATEGIES
 from rootcause.diagnosis.table import RULES, RULES_HASH
+from rootcause.incidents import Refused, opened, windows
 from rootcause.render import as_text
-from rootcause.resources import INVENTORY
 from rootcause.tools import snapshot
 from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.errors import ToolFailure
 from rootcause.tools.history import BusyError, StatementHistory, watch
 from rootcause.tools.live import LiveBackend
-from rootcause.tools.models import METRIC_GRID
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Backend, Toolbox
 
-SETTLED = timedelta(seconds=2)  # after which a scrape is stored for certain
-SHORTEST, LONGEST = timedelta(seconds=15), timedelta(hours=1)
-BASELINES = timedelta(seconds=30), timedelta(minutes=10)
 SESSION = timedelta(minutes=30)  # of an MCP client, which thinks between its questions
 UNITS = {"s": "seconds", "m": "minutes", "h": "hours"}
-
-
-class Refused(Exception):
-    """There will be no report. The text says why."""
 
 
 def duration(text: str) -> timedelta:
@@ -57,22 +53,6 @@ def since(text: str) -> datetime | timedelta:
     return at.astimezone(UTC)
 
 
-def windows(
-    began: datetime | timedelta, before: timedelta | None, now: datetime
-) -> tuple[TimeWindow, TimeWindow]:
-    """The normal time to compare with, and the incident. That ends where all metrics are in."""
-    settled = (now - SETTLED).timestamp()
-    end = datetime.fromtimestamp(settled // METRIC_GRID * METRIC_GRID, UTC)
-    start = now - began if isinstance(began, timedelta) else began
-    if not SHORTEST <= end - start <= LONGEST:
-        raise Refused("--since has to be between 20 seconds and one hour ago")
-    shortest, longest = BASELINES
-    length = before or min(max(end - start, shortest), longest)
-    if not shortest <= length <= longest:
-        raise Refused("--baseline has to be between 30 seconds and 10 minutes")
-    return TimeWindow(start=start - length, end=start), TimeWindow(start=start, end=end)
-
-
 def incident_of(options: argparse.Namespace, now: datetime) -> tuple[Incident, Scope]:
     try:
         request = IncidentRequest(
@@ -90,25 +70,8 @@ def incident_of(options: argparse.Namespace, now: datetime) -> tuple[Incident, S
         raise Refused(f"{options.symptom} also needs {', '.join(f'--{name}' for name in names)}")
     baseline, window = windows(options.since, options.baseline, now)
     name = f"cli-{now:%Y%m%dT%H%M%SZ}-{uuid.uuid4().hex[:6]}"
-    s = request.subject
-    # Whoever runs this holds the read-only accounts, so nobody else has to grant anything. The diagnosis
-    # still gets no further than the objects of this one complaint.
-    scope = Scope(
-        scope_ref=name,
-        environment="lab",
-        viewer_ids={s.viewer_id} - {None},
-        author_ids={s.author_id} - {None},
-        video_ids={s.video_id} - {None},
-    )
-    incident = Incident(
-        **request.model_dump(),
-        incident_id=name,
-        window=window,
-        baseline=baseline,
-        services=sorted(INVENTORY.services),
-        scope_ref=name,
-    )
-    return incident, scope
+    # Whoever runs this holds the read-only accounts, so nobody else has to grant anything.
+    return opened(name, request, baseline, window)
 
 
 def investigate(incident: Incident, scope: Scope, backend: Backend, options: argparse.Namespace) -> None:
@@ -142,16 +105,16 @@ def investigate(incident: Incident, scope: Scope, backend: Backend, options: arg
         print(as_text(report, tools.evidence))
 
 
-def settings() -> ReadOnlySettings:
+def settings[T: BaseSettings](kind: type[T]) -> T:
     try:
-        return ReadOnlySettings()
+        return kind()
     except ValidationError as error:  # it repeats the values, and one of them may be a password
         names = sorted({f"ROOTCAUSE_{str(problem['loc'][0]).upper()}" for problem in error.errors()})
         raise Refused(f"missing or invalid in the environment: {', '.join(names)}") from None
 
 
 def diagnose(options: argparse.Namespace) -> None:
-    backend = LiveBackend(settings())
+    backend = LiveBackend(settings(ReadOnlySettings))
     incident, scope = incident_of(options, backend.now())
     investigate(incident, scope, backend, options)
 
@@ -166,7 +129,7 @@ def replay(options: argparse.Namespace) -> None:
 
 
 def keep_watching(options: argparse.Namespace) -> None:
-    connection = settings()
+    connection = settings(ReadOnlySettings)
     if connection.statement_history is None:
         raise Refused("ROOTCAUSE_STATEMENT_HISTORY has to name the file to write")
     print(f"writing {connection.statement_history}, stop with Ctrl-C", file=sys.stderr, flush=True)
@@ -175,6 +138,37 @@ def keep_watching(options: argparse.Namespace) -> None:
         watch(LiveBackend(connection), history, lambda text: print(text, file=sys.stderr, flush=True))
     except (BusyError, OSError, ToolFailure) as error:
         raise Refused(str(error)) from None
+
+
+def serve(options: argparse.Namespace) -> None:
+    import uvicorn  # these take a while to load, and no other command needs them
+
+    from rootcause.alerts import AlertWatch
+    from rootcause.api import build, load_principals
+    from rootcause.store import Store
+
+    config = settings(ServiceSettings)
+    principals = load_principals(config.principals)
+    store = Store(config.database_url.get_secret_value())
+    try:
+        store.prepare()
+    except (DatabaseError, PoolTimeout) as error:  # its text may hold the address and the user
+        store.close()
+        raise Refused(f"the database does not answer: {type(error).__name__}") from None
+    url = config.prometheus_url
+    watch = AlertWatch(store, url, config.alert_seconds) if url else None
+    try:
+        uvicorn.run(build(store, principals, watch), host=options.host, port=options.port)
+    finally:
+        store.close()
+
+
+def new_token(options: argparse.Namespace) -> None:
+    from rootcause.api import hashed
+
+    token = secrets.token_urlsafe(32)
+    print(f"token, shown only now: {token}\n\n[[principal]]\nname = {json.dumps(options.name)}")
+    print(f'token_sha256 = "{hashed(token)}"\nviewers = "*"  # or a list of ids')
 
 
 def show_rules(options: argparse.Namespace) -> None:
@@ -238,6 +232,13 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser(
         "watch", help="keep reading MySQL's statement statistics, which a slow query can only be told from"
     ).set_defaults(run=keep_watching)
+    service = commands.add_parser("serve", help="take in complaints over HTTP, and alerts from Prometheus")
+    service.add_argument("--host", default="127.0.0.1")
+    service.add_argument("--port", type=int, default=18090)
+    service.set_defaults(run=serve)
+    token = commands.add_parser("token", help="make a token for a caller of serve")
+    token.add_argument("name")
+    token.set_defaults(run=new_token)
     commands.add_parser("rules", help="show the rule table and its hash").set_defaults(run=show_rules)
     return top
 
