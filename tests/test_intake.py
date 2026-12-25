@@ -525,10 +525,12 @@ def test_without_the_database_nothing_is_accepted(database: str, clock: Clock) -
 def test_the_schema_can_be_prepared_by_many_at_once() -> None:
     with new_database() as url:  # an empty one: only the first time is a race
         stores = [Store(url) for _ in range(8)]
-        with ThreadPoolExecutor(8) as pool:
-            list(pool.map(lambda one: one.prepare(), stores))
-        for one in stores:
-            one.close()
+        try:
+            with ThreadPoolExecutor(8) as pool:
+                list(pool.map(lambda one: one.prepare(), stores))
+        finally:
+            for one in stores:
+                one.close()
 
 
 def test_the_rules_of_the_lab_name_components_that_are_known() -> None:
