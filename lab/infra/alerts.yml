@@ -1,0 +1,17 @@
+# What the agent's service takes in. The labels name the component; the agent knows no other fields.
+groups:
+  - name: streamhub
+    rules:
+      - alert: ServiceDown
+        expr: up{job="streamhub"} == 0
+        for: 15s
+        labels: { severity: critical }
+      # A group without members is gone from the exporter after a while, or stays there with 0.
+      - alert: ConsumerGroupEmpty
+        expr: max by (consumergroup) (kafka_consumergroup_members) == 0
+        for: 15s
+        labels: { severity: critical }
+      - alert: ConsumerGroupLagging
+        expr: sum by (consumergroup) (clamp_min(kafka_consumergroup_lag, 0)) > 100
+        for: 30s
+        labels: { severity: warning }

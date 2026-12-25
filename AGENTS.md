@@ -26,6 +26,7 @@ uv run ruff check .
 uv run ruff format --check .
 uv run lint-imports
 uv run pytest
+uv run python -m lab db        # 只启动 Agent 自己的数据库；然后 uv run pytest -m db
 uv run python -m lab up        # 启动隔离的实验环境，down 停止，destroy 连同数据卷删除
 uv run pytest -m lab           # 需要实验环境的测试
 uv run python -m lab experiment <场景>   # 注入、测量、恢复一次；runs 统计所有实验

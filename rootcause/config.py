@@ -2,8 +2,21 @@
 
 from pathlib import Path
 
-from pydantic import Field, SecretStr
+from pydantic import Field, HttpUrl, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class ServiceSettings(BaseSettings):
+    """Of ``python -m rootcause serve``, which only takes in incidents: it needs no access to StreamHub."""
+
+    model_config = SettingsConfigDict(env_prefix="ROOTCAUSE_")
+
+    database_url: SecretStr  # of the agent's own PostgreSQL
+    principals: Path  # who may call, see rootcause/api.py
+    prometheus_url: HttpUrl | None = None  # None: complaints only, no alerts
+    alert_seconds: float = Field(default=15, ge=1, le=300)
+    # An alert that has been away for so long is over. A restart of Prometheus has to fit in.
+    alert_quiet_seconds: float = Field(default=300, ge=10, le=3600)
 
 
 class ReadOnlySettings(BaseSettings):

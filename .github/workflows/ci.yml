@@ -15,6 +15,12 @@ env:
 jobs:
   check:
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env: { POSTGRES_USER: rootcause, POSTGRES_PASSWORD: rootcause, POSTGRES_DB: rootcause }
+        ports: ["15432:5432"]
+        options: --health-cmd "pg_isready -U rootcause" --health-interval 2s --health-retries 30
     steps:
       - uses: actions/checkout@v7
       - uses: actions/checkout@v7
@@ -30,4 +36,5 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run lint-imports
       - run: uv run pytest
+      - run: uv run pytest -m db
       - run: uv run python scripts/verify_streamhub.py .streamhub

@@ -18,3 +18,4 @@ private/
 
 # Lab process ids and logs
 .lab/
+principals.toml

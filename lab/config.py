@@ -17,6 +17,12 @@ REDIS_PASSWORD = "streamhub"  # of the application account; anonymous clients ge
 KAFKA_BOOTSTRAP = "127.0.0.1:19092"
 SERVICE_PORTS = {"api": 18080, "worker": 18081, "transcoder": 18082}  # in start order
 
+AGENT_DB_PORT = 15432
+AGENT_DB = f"postgresql://rootcause:rootcause@127.0.0.1:{AGENT_DB_PORT}/rootcause"
+
+# Of python -m rootcause serve, together with ROOTCAUSE_PRINCIPALS.
+SERVICE_ENV = {"ROOTCAUSE_DATABASE_URL": AGENT_DB}
+
 # What the agent gets. These accounts are created by lab/infra and cannot write.
 AGENT_ENV = {
     "ROOTCAUSE_MYSQL_HOST": "127.0.0.1",
