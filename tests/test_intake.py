@@ -97,9 +97,10 @@ def test_only_firing_alerts_about_registered_components_count() -> None:
             reported("Watchdog", NOW),
         )
     )
-    assert [(one.alert.name, one.target) for one in found] == [
-        ("Lagging", FANOUT),
-        ("ServiceDown", "streamhub-worker"),
+    assert [(one.alert and one.alert.name, one.target, one.pending) for one in found] == [
+        ("Lagging", FANOUT, False),
+        (None, LIKES, True),
+        ("ServiceDown", "streamhub-worker", False),
     ]
 
 
@@ -550,14 +551,16 @@ def test_no_answer_does_not_end_an_alert(
         assert thread.is_alive()  # it goes on asking
         assert store.latest(10)[0].quiet_since is None and watch.answered_at == NOW
         # Without the alert, and still it only counts from here.
-        prometheus.broken, prometheus.alerts = None, []
-        thread.join(0.2)
-        assert watch.answered_at == clock.at and store.latest(10)[0].quiet_since is None
-        clock.at += timedelta(minutes=6)
-        for _ in range(100):
-            if store.latest(10)[0].quiet_since:
-                break
-            thread.join(0.02)
+        prometheus.alerts, prometheus.broken = [], None
+        for minute in range(6):
+            assert minute == 5 or store.latest(10)[0].quiet_since is None
+            clock.at += timedelta(minutes=1)
+            for _ in range(200):
+                if watch.answered_at == clock.at:
+                    break
+                thread.join(0.01)
+            assert watch.answered_at == clock.at
+        thread.join(0.1)
     finally:
         watch.stop()
         thread.join(5)
@@ -589,16 +592,72 @@ def test_a_restart_of_prometheus_is_not_a_new_firing(
     assert store.latest(10)[0].quiet_since is None
 
 
+def outage(prometheus: Prometheus, watch: AlertWatch) -> None:
+    prometheus.broken = "down"
+    with pytest.raises(httpx.ConnectError):
+        watch.poll()
+    prometheus.broken = None
+
+
 @db
-def test_what_comes_back_too_late_is_another_firing(
+def test_time_without_an_answer_does_not_count(
     watch: AlertWatch, prometheus: Prometheus, store: Store, clock: Clock
 ) -> None:
     alert = reported("Lagging", NOW, consumergroup=FANOUT)
-    for alerts, later in (([alert], 0), ([], 1), ([alert], 6)):  # nobody asked in between
-        prometheus.alerts = alerts
-        clock.at += timedelta(minutes=later)
+    for alerts, open_after in (([], True), ([alert], True), ([], True)):
+        prometheus.alerts = [alert]
         watch.poll()
-    assert [one.quiet_since is None for one in store.latest(10)] == [True, False]
+        prometheus.alerts = []
+        clock.at += timedelta(minutes=1)
+        watch.poll()  # missing once
+        outage(prometheus, watch)
+        clock.at += timedelta(minutes=10)
+        prometheus.alerts = alerts
+        assert watch.poll() == 0
+        [filed] = store.latest(10)
+        assert (filed.quiet_since is None) == open_after
+    # From the last outage on, it is missing for five minutes.
+    for minute in range(1, 6):
+        clock.at += timedelta(minutes=1)
+        watch.poll()
+        assert (store.latest(10)[0].quiet_since is None) == (minute < 5)
+
+
+@db
+def test_who_asks_seldom_needs_more_than_one_answer_without_it(
+    store: Store, prometheus: Prometheus, clock: Clock
+) -> None:
+    http = httpx.Client(transport=httpx.MockTransport(prometheus))
+    watch = AlertWatch(store, "http://p", 300, http=http, now=clock)
+    alert = reported("Lagging", NOW, consumergroup=FANOUT)
+    for alerts, still in (([alert], True), ([], True), ([alert], True), ([], True), ([], False)):
+        prometheus.alerts = alerts
+        watch.poll()
+        [filed] = store.latest(10)
+        assert (filed.quiet_since is None) == still
+        clock.at += timedelta(minutes=5)
+
+
+@db
+def test_pending_after_a_restart_is_not_away(
+    watch: AlertWatch, prometheus: Prometheus, store: Store, clock: Clock
+) -> None:
+    for state, minutes in (("firing", 1), ("pending", 12), ("firing", 1)):  # with a long "for"
+        for _ in range(minutes):
+            clock.at += timedelta(minutes=1)
+            prometheus.alerts = [reported("Lagging", NOW, state, consumergroup=FANOUT)]
+            watch.poll()
+    [filed] = store.latest(10)
+    assert filed.quiet_since is None and filed.seen == 2
+
+
+@db
+@pytest.mark.parametrize("ahead", [timedelta(hours=2), timedelta(days=365 * 5000)])
+def test_a_start_yet_to_come_is_one_firing(
+    watch: AlertWatch, prometheus: Prometheus, store: Store, clock: Clock, ahead: timedelta
+) -> None:
+    prometheus.alerts = [reported("Lagging", NOW + ahead, consumergroup=FANOUT)]
+    assert [watch.poll() for _ in range(4)] == [1, 0, 0, 0]
 
 
 @db
@@ -621,10 +680,13 @@ def test_an_odd_alert_hides_no_other_and_is_not_over(
     good, odd = (reported("Lagging", NOW, consumergroup=group) for group in (FANOUT, LIKES))
     prometheus.alerts = [odd]
     watch.poll()
+    prometheus.alerts = []
+    clock.at += timedelta(minutes=1)
+    watch.poll()  # missing once, and then odd
     prometheus.alerts = [odd | {"activeAt": "soon"}, good]
     assert watch.poll() == 1
-    for _ in range(3):
-        clock.at += timedelta(minutes=4)
+    for _ in range(12):
+        clock.at += timedelta(minutes=1)
         watch.poll()
     assert [one.quiet_since for one in store.latest(10)] == [None, None]
 
@@ -634,8 +696,10 @@ def test_a_late_answer_does_not_take_away_what_was_seen_since(store: Store) -> N
     [one] = firing(answer(reported("Lagging", NOW, consumergroup=FANOUT)))
     assert one.alert is not None
     store.file_alert(*of_alert("i", one.alert, NOW), one.key, NOW)
-    store.absent([], NOW - timedelta(seconds=1), timedelta(minutes=5))  # asked before that
-    store.absent([], NOW + timedelta(minutes=5), timedelta(minutes=5))
+    minutes = [timedelta(minutes=minute) for minute in range(6)]
+    store.answered([], NOW - timedelta(seconds=1), minutes[5], minutes[2])  # asked before that
+    for minute in minutes[1:]:
+        store.answered([], NOW + minute, minutes[5], minutes[2])
     assert store.latest(10)[0].quiet_since is None
 
 

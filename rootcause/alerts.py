@@ -27,6 +27,7 @@ from rootcause.store import Store
 
 log = logging.getLogger(__name__)
 NAME = "alertname"
+GAP = timedelta(minutes=2)  # without an answer for longer, nobody knows what was missing
 
 
 class _Reported(BaseModel):
@@ -47,9 +48,10 @@ class _Answer(BaseModel):
 
 @dataclass(frozen=True)
 class Firing:
-    alert: Alert | None  # None: it is there, but it cannot be read
+    alert: Alert | None  # None: it is pending, or it cannot be read
     target: str
     key: str  # of the alert, not of this firing
+    pending: bool = False  # which files nothing, but after a restart what fires is pending first
 
 
 def target_of(labels: dict[str, str]) -> str | None:
@@ -61,14 +63,14 @@ def target_of(labels: dict[str, str]) -> str | None:
 
 
 def firing(answer: object) -> list[Firing]:
-    """Those that fire and are about something this agent knows."""
+    """Those that are about something this agent knows, and fire or are about to."""
     found = []
     for reported in _Answer.model_validate(answer).data.alerts:
         target = target_of(reported.labels)
-        if target is None or reported.state in ("pending", "inactive"):
+        if target is None or reported.state == "inactive":
             continue
         fingerprint = hashlib.sha256(json.dumps(reported.labels, sort_keys=True).encode()).hexdigest()
-        found.append(Firing(_read(reported), target, f"{fingerprint}|{target}"))
+        found.append(Firing(_read(reported), target, f"{fingerprint}|{target}", reported.state == "pending"))
     return found
 
 
@@ -105,6 +107,7 @@ class AlertWatch:
         self._url = f"{prometheus_url.rstrip('/')}/api/v1/alerts"
         self._every = every
         self._quiet = quiet
+        self._gap = max(timedelta(seconds=3 * every), GAP)
         self._http = http or httpx.Client(timeout=5)
         self._now = now
         self._stop = threading.Event()
@@ -115,11 +118,11 @@ class AlertWatch:
         response = self._http.get(self._url)
         response.raise_for_status()
         current = firing(response.json())
-        self._store.absent([one.key for one in current], asked, self._quiet)
         new = 0
         for one in current:
             if one.alert is None:
-                log.warning("an alert about %s cannot be read", one.target)
+                if not one.pending:
+                    log.warning("an alert about %s cannot be read", one.target)
                 continue
             incident, scope = of_alert(str(uuid.uuid4()), one.alert, asked)
             filed, fresh = self._store.file_alert(incident, scope, one.key, asked)
@@ -127,6 +130,7 @@ class AlertWatch:
                 new += 1
                 name = filed.incident.incident_id
                 log.info("incident=%s alert=%s target=%s", name, one.alert.name, one.target)
+        self._store.answered([one.key for one in current], asked, self._quiet, self._gap)
         self.answered_at = asked
         return new
 

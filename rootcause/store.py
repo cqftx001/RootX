@@ -105,8 +105,8 @@ class Store:
         return known, False
 
     def file_alert(self, incident: Incident, scope: Scope, key: str, now: datetime) -> tuple[Filed, bool]:
-        """The incident of this firing, and whether it is new. ``absent`` ends a firing."""
-        began = incident.alerts[0].starts_at
+        """The incident of this firing, and whether it is new. ``answered`` ends a firing."""
+        began = min(incident.alerts[0].starts_at, now)  # the clock of Prometheus may be ahead
         with self._pool.connection() as connection:
             # Nobody may have asked for days. What began long after the last look is another one.
             connection.execute(
@@ -118,7 +118,7 @@ class Store:
                 "INSERT INTO incident (incident_id, reported_by, alert_key, incident, scope, received_at,"
                 " last_seen_at) VALUES (%s, 'prometheus', %s, %s, %s, %s, %s)"
                 " ON CONFLICT (alert_key) WHERE quiet_since IS NULL DO UPDATE"
-                " SET seen = incident.seen + 1, missing_since = NULL,"
+                " SET seen = incident.seen + 1,"
                 " last_seen_at = greatest(incident.last_seen_at, excluded.last_seen_at)"
                 f" RETURNING {', '.join(f'incident.{name.strip()}' for name in _FILED.split(','))}",
                 (incident.incident_id, key, _json(incident), _json(scope), now, now),
@@ -127,21 +127,29 @@ class Store:
         filed = Filed.model_validate(row)
         return filed, filed.incident.incident_id == incident.incident_id
 
-    def absent(self, present: Iterable[str], asked: datetime, quiet: timedelta) -> None:
-        """Prometheus was asked then and reported just these. Those that stay away for ``quiet`` are closed.
+    def answered(self, present: Iterable[str], asked: datetime, quiet: timedelta, gap: timedelta) -> None:
+        """Prometheus was asked then and knew just these. What stays away for ``quiet`` is closed.
 
-        To be called before ``file_alert``, so that what comes back too late is another firing."""
+        Only time with answers counts: after more than ``gap`` without one it starts again."""
+        keys = list(present)
+        open_alert = "alert_key IS NOT NULL AND quiet_since IS NULL"
         with self._pool.connection() as connection:
             connection.execute(
-                "UPDATE incident SET quiet_since = last_seen_at"
-                " WHERE alert_key IS NOT NULL AND quiet_since IS NULL AND missing_since + %s <= %s",
-                (quiet, asked),
+                "UPDATE incident SET missing_since = NULL, missing_until = NULL,"
+                f" last_seen_at = greatest(last_seen_at, %s) WHERE {open_alert} AND alert_key = ANY(%s)",
+                (asked, keys),
             )
             connection.execute(
-                "UPDATE incident SET missing_since = %s WHERE alert_key IS NOT NULL AND quiet_since IS NULL"
+                "UPDATE incident SET missing_until = greatest(missing_until, %(asked)s), missing_since ="
+                " CASE WHEN missing_until >= %(asked)s - %(gap)s THEN missing_since ELSE %(asked)s END"
                 # Another process may have seen it since.
-                " AND missing_since IS NULL AND last_seen_at < %s AND alert_key <> ALL(%s)",
-                (asked, asked, list(present)),
+                f" WHERE {open_alert} AND alert_key <> ALL(%(keys)s) AND last_seen_at < %(asked)s",
+                {"asked": asked, "gap": gap, "keys": keys},
+            )
+            connection.execute(
+                "UPDATE incident SET quiet_since = last_seen_at"
+                f" WHERE {open_alert} AND missing_until - missing_since >= %s",
+                (quiet,),
             )
 
     def get(self, incident_id: str) -> Filed | None:
