@@ -1,5 +1,6 @@
 """Complaints and alerts on their way in. What needs PostgreSQL is marked: python -m lab db, pytest -m db."""
 
+import itertools
 import os
 import random
 import subprocess
@@ -720,7 +721,8 @@ def test_many_who_ask_at_once_file_an_alert_once(store: Store, prometheus: Prome
 
 @db
 def test_those_who_know_of_different_alerts_do_not_block_each_other(store: Store) -> None:
-    alerts = [reported("Lagging", NOW, consumergroup=FANOUT, shard=str(number)) for number in range(12)]
+    alerts = [reported("Lagging", NOW, consumergroup=FANOUT, shard=str(number)) for number in range(40)]
+    moments = itertools.count(1)  # each asks later than the one before
     known = firing(answer(*alerts))
     for one in known:
         assert one.alert is not None
@@ -728,9 +730,11 @@ def test_those_who_know_of_different_alerts_do_not_block_each_other(store: Store
 
     def ask(who: int) -> None:
         choice = random.Random(who)
-        for step in range(40):
+        for _ in range(40):
             present = [one.key for one in known if choice.random() < 0.5]
-            store.answered(present, NOW + timedelta(seconds=step), timedelta(hours=1), timedelta(minutes=2))
+            store.answered(
+                present, NOW + timedelta(seconds=next(moments)), timedelta(hours=1), timedelta(minutes=2)
+            )
 
     with ThreadPoolExecutor(6) as pool:
         list(pool.map(ask, range(6)))  # a deadlock would be raised here
