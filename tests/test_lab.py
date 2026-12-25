@@ -684,22 +684,29 @@ def test_a_stopped_worker_is_reported_by_alerts_and_by_a_user(intake: httpx.Clie
             def starts() -> dict[str, str]:
                 answer = httpx.get(f"{AGENT_ENV['ROOTCAUSE_PROMETHEUS_URL']}/api/v1/alerts").json()
                 firing = [a for a in answer["data"]["alerts"] if a["state"] == "firing"]
-                return {json.dumps(a["labels"], sort_keys=True): a["activeAt"] for a in firing}
+                known = {target for _, target in (down, *empty)}
+                return {
+                    json.dumps(a["labels"], sort_keys=True): a["activeAt"]
+                    for a in firing
+                    if known & set(a["labels"].values())
+                }
 
             before = starts()
             compose("restart", "prometheus")
             restarted = datetime.now(UTC).isoformat()
 
-            def seen_since(now: dict[tuple[str, str], Any]) -> bool:
-                return all(now[key]["last_seen_at"] > restarted for key in found)
+            def fire_again(now: dict[tuple[str, str], Any]) -> bool:
+                seen = all(now[key]["last_seen_at"] > restarted for key in found)
+                return seen and starts().keys() >= before.keys()
 
-            again = wait(seen_since)
+            wait(fire_again)
+            time.sleep(5)  # two more looks of the service
+            again = alerts()
             assert {k: v["incident"]["incident_id"] for k, v in again.items()}.items() >= {
                 k: v["incident"]["incident_id"] for k, v in found.items()
             }.items()
             after = starts()
-            both = before.keys() & after.keys()
-            assert both and all(before[labels] != after[labels] for labels in both)
+            assert len(before) >= 3 and all(before[labels] != after[labels] for labels in before)
             print("restarted:", len(before), len(after))
             complaint = {
                 "entry": "complaint",
