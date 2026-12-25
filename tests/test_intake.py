@@ -6,6 +6,7 @@ import threading
 import uuid
 from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -152,15 +153,21 @@ db = pytest.mark.db
 type Call = Callable[..., httpx.Response]
 
 
-@pytest.fixture(scope="module")
-def database() -> Iterator[str]:
-    """A database of its own, next to the one that somebody may be using."""
+@contextmanager
+def new_database() -> Iterator[str]:
+    """One of its own, next to the one that somebody may be using."""
     server = os.environ.get("ROOTCAUSE_TEST_DATABASE", AGENT_DB)
     name = f"test_{uuid.uuid4().hex}"
     with psycopg.connect(server, autocommit=True) as connection:
         connection.execute(sql.SQL("CREATE DATABASE {}").format(sql.Identifier(name)))
         yield server.rpartition("/")[0] + "/" + name
         connection.execute(sql.SQL("DROP DATABASE {} WITH (FORCE)").format(sql.Identifier(name)))
+
+
+@pytest.fixture(scope="module")
+def database() -> Iterator[str]:
+    with new_database() as url:
+        yield url
 
 
 @pytest.fixture
@@ -381,6 +388,8 @@ class Prometheus:
         assert request.url.path == "/api/v1/alerts"
         if self.broken == "down":
             raise httpx.ConnectError("no")
+        if self.broken == "500":
+            return httpx.Response(500, json=answer())
         if self.broken:
             return httpx.Response(200, text=self.broken)
         return httpx.Response(200, json=answer(*self.alerts))
@@ -439,7 +448,7 @@ def test_alerts_at_the_same_time_stay_apart(watch: AlertWatch, prometheus: Prome
 
 
 @db
-@pytest.mark.parametrize("broken", ["down", "<html>", '{"status": "error"}'])
+@pytest.mark.parametrize("broken", ["down", "500", "<html>", '{"status": "error"}'])
 def test_no_answer_does_not_end_an_alert(
     watch: AlertWatch, prometheus: Prometheus, store: Store, clock: Clock, broken: str
 ) -> None:
@@ -447,7 +456,7 @@ def test_no_answer_does_not_end_an_alert(
     watch.poll()
     prometheus.broken = broken
     clock.at += timedelta(minutes=5)
-    thread = threading.Thread(target=watch.run)
+    thread = threading.Thread(target=watch.run, daemon=True)
     thread.start()
     thread.join(0.2)
     assert thread.is_alive()  # it goes on asking
@@ -511,12 +520,13 @@ def test_without_the_database_nothing_is_accepted(database: str, clock: Clock) -
 
 
 @db
-def test_the_schema_can_be_prepared_by_many_at_once(database: str) -> None:
-    stores = [Store(database) for _ in range(4)]
-    with ThreadPoolExecutor(4) as pool:
-        list(pool.map(lambda one: one.prepare(), stores * 3))
-    for one in stores:
-        one.close()
+def test_the_schema_can_be_prepared_by_many_at_once() -> None:
+    with new_database() as url:  # an empty one: only the first time is a race
+        stores = [Store(url) for _ in range(8)]
+        with ThreadPoolExecutor(8) as pool:
+            list(pool.map(lambda one: one.prepare(), stores))
+        for one in stores:
+            one.close()
 
 
 def test_the_rules_of_the_lab_name_components_that_are_known() -> None:
