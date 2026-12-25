@@ -22,7 +22,6 @@ from fastapi import Path as InPath
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from psycopg import Error as DatabaseError
-from psycopg_pool import PoolTimeout
 from pydantic import Field, StringConstraints, ValidationError, model_validator
 
 from rootcause.alerts import AlertWatch
@@ -203,7 +202,6 @@ def build(
         return JSONResponse({"error": "unavailable", "message": "the database does not answer"}, 503)
 
     app.add_exception_handler(DatabaseError, no_database)
-    app.add_exception_handler(PoolTimeout, no_database)
 
     @app.get("/healthz")
     def health() -> Health:

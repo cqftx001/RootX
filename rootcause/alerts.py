@@ -14,7 +14,6 @@ from datetime import UTC, datetime
 
 import httpx
 from psycopg import Error as DatabaseError
-from psycopg_pool import PoolTimeout
 from pydantic import BaseModel
 
 from rootcause.contracts.incident import Alert
@@ -116,7 +115,7 @@ class AlertWatch:
             try:
                 self.poll()
             # ValueError: no JSON, or not what Prometheus answers.
-            except (httpx.HTTPError, ValueError, DatabaseError, PoolTimeout) as error:
+            except (httpx.HTTPError, ValueError, DatabaseError) as error:
                 log.warning("alerts not read: %s", type(error).__name__)
             self._stop.wait(self._every)
 

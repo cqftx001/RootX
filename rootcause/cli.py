@@ -12,7 +12,6 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from psycopg import Error as DatabaseError
-from psycopg_pool import PoolTimeout
 from pydantic import ValidationError
 from pydantic_settings import BaseSettings
 
@@ -152,7 +151,7 @@ def serve(options: argparse.Namespace) -> None:
     store = Store(config.database_url.get_secret_value())
     try:
         store.prepare()
-    except (DatabaseError, PoolTimeout) as error:  # its text may hold the address and the user
+    except DatabaseError as error:  # its text may hold the address and the user
         store.close()
         raise Refused(f"the database does not answer: {type(error).__name__}") from None
     url = config.prometheus_url
