@@ -458,16 +458,18 @@ def test_no_answer_does_not_end_an_alert(
     clock.at += timedelta(minutes=5)
     thread = threading.Thread(target=watch.run, daemon=True)
     thread.start()
-    thread.join(0.2)
-    assert thread.is_alive()  # it goes on asking
-    assert store.latest(10)[0].resolved_at is None and watch.answered_at == NOW
-    prometheus.broken, prometheus.alerts = None, []
-    for _ in range(100):
-        if store.latest(10)[0].resolved_at:
-            break
-        thread.join(0.02)
-    watch.stop()
-    thread.join(5)
+    try:
+        thread.join(0.2)
+        assert thread.is_alive()  # it goes on asking
+        assert store.latest(10)[0].resolved_at is None and watch.answered_at == NOW
+        prometheus.broken, prometheus.alerts = None, []
+        for _ in range(100):
+            if store.latest(10)[0].resolved_at:
+                break
+            thread.join(0.02)
+    finally:
+        watch.stop()
+        thread.join(5)
     assert store.latest(10)[0].resolved_at == clock.at and not thread.is_alive()
 
 
