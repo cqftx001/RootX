@@ -131,20 +131,19 @@ class Store:
         """Prometheus was asked then and knew just these. What stays away for ``quiet`` is closed.
 
         Only time with answers counts: after more than ``gap`` without one it starts again."""
-        keys = list(present)
         open_alert = "alert_key IS NOT NULL AND quiet_since IS NULL"
         with self._pool.connection() as connection:
             connection.execute(
                 "UPDATE incident SET missing_since = NULL, missing_until = NULL,"
                 f" last_seen_at = greatest(last_seen_at, %s) WHERE {open_alert} AND alert_key = ANY(%s)",
-                (asked, keys),
+                (asked, list(present)),
             )
             connection.execute(
                 "UPDATE incident SET missing_until = greatest(missing_until, %(asked)s), missing_since ="
                 " CASE WHEN missing_until >= %(asked)s - %(gap)s THEN missing_since ELSE %(asked)s END"
-                # Another process may have seen it since.
-                f" WHERE {open_alert} AND alert_key <> ALL(%(keys)s) AND last_seen_at < %(asked)s",
-                {"asked": asked, "gap": gap, "keys": keys},
+                # Neither those from above nor what another process has seen since.
+                f" WHERE {open_alert} AND last_seen_at < %(asked)s",
+                {"asked": asked, "gap": gap},
             )
             connection.execute(
                 "UPDATE incident SET quiet_since = last_seen_at"
