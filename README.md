@@ -80,7 +80,7 @@ uv run python -m rootcause rules                # 规则表和它的哈希
 
 `diagnose` 和 `replay` 加上 `--mcp`，就不输出报告，而是作为 stdio 服务，把这次事故的只读查询工具开放给 MCP 客户端。能看的对象和查询次数在启动时定下，客户端改不了，见 [T2.1](docs/execution/T2.1.md)。
 
-把投诉和告警记成事故的常驻服务，同一件事只记一次。目前只接收和记录，还不会自动诊断，用法和接口见 [T3.1](docs/execution/T3.1.md)：
+把投诉和告警记成事故的常驻服务，同一件事只记一次。目前只接收和记录，还不会自动诊断。`serve` 要先设置数据库地址和调用者名单，用法和接口见 [T3.1](docs/execution/T3.1.md)：
 
 ```bash
 uv run python -m lab db                         # RootX 自己的 PostgreSQL，lab up 也会启动它
