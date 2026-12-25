@@ -17,7 +17,7 @@ from rootcause.contracts.incident import Incident, Scope
 from rootcause.incidents import LONGEST
 
 SCHEMA = Path(__file__).with_name("schema.sql")
-_SCHEMA_LOCK = 0x526F6F7443  # any number, as long as every process takes the same
+_SCHEMA_LOCK, _ALERTS_LOCK = 0x526F6F7443, 0x526F6F7444  # any numbers, as long as all take the same
 
 
 class Filed(ContractModel):
@@ -133,6 +133,8 @@ class Store:
         Only time with answers counts: after more than ``gap`` without one it starts again."""
         open_alert = "alert_key IS NOT NULL AND quiet_since IS NULL"
         with self._pool.connection() as connection:
+            # One at a time: two that know of different alerts would wait for each other's rows.
+            connection.execute("SELECT pg_advisory_xact_lock(%s)", (_ALERTS_LOCK,))
             connection.execute(
                 "UPDATE incident SET missing_since = NULL, missing_until = NULL,"
                 f" last_seen_at = greatest(last_seen_at, %s) WHERE {open_alert} AND alert_key = ANY(%s)",
