@@ -7,6 +7,7 @@ dependencies = [
     "confluent-kafka==2.16.2",
     "cryptography==51.0.1",
     "httpx==0.29.0",
+    "mcp==2.4.0",
     "pydantic==2.14.4",
     "pydantic-settings==2.16.4",
     "pymysql==1.2.4",
@@ -59,6 +60,13 @@ forbidden_modules = ["lab", "eval"]
 name = "The replay never imports a live source"
 type = "forbidden"
 source_modules = ["rootcause.tools.replay", "rootcause.tools.snapshot"]
+forbidden_modules = ["rootcause.tools.live", "confluent_kafka", "httpx", "pymysql", "redis"]
+
+# Its clients are not trusted, so the only way to the data is the Toolbox that it is given.
+[[tool.importlinter.contracts]]
+name = "The MCP server never imports a live source"
+type = "forbidden"
+source_modules = ["rootcause.mcp_server"]
 forbidden_modules = ["rootcause.tools.live", "confluent_kafka", "httpx", "pymysql", "redis"]
 
 [[tool.importlinter.contracts]]

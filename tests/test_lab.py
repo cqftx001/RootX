@@ -1,6 +1,8 @@
 """Against the running lab: python -m lab up, then pytest -m lab."""
 
+import asyncio
 import json
+import os
 import signal
 import socket
 import subprocess
@@ -15,6 +17,8 @@ import pymysql
 import pytest
 from confluent_kafka import Consumer, TopicPartition
 from confluent_kafka.admin import AdminClient
+from mcp import Client as McpClient
+from mcp.client.stdio import StdioServerParameters
 from redis import Redis
 from redis.backoff import NoBackoff
 from redis.cluster import RedisCluster
@@ -559,6 +563,43 @@ def test_a_like_that_kafka_refuses_waits_and_arrives_later() -> None:
         client.close()
     wait_until_stored(late, 15)
     assert waiting().pending == 0 and likes(late).counter == 2
+
+
+def test_an_mcp_client_asks_the_running_system() -> None:
+    """A process like the one an MCP client starts, with nothing but the read-only accounts."""
+    who = ["--viewer", VIEWER, "--author", PUSH_AUTHOR, "--video", PUSH_VIDEO, "--since", "1m"]
+    server = StdioServerParameters(
+        command=sys.executable,
+        args=["-m", "rootcause", "diagnose", "feed_missing", *who, "--mcp"],
+        cwd=ROOT,
+        env={"PATH": os.environ["PATH"], **AGENT_ENV},
+    )
+
+    async def ask() -> tuple[dict[str, Any], Any, Any]:
+        async with McpClient(server) as client:
+            about = (await client.call_tool("get_incident")).structured_content["incident"]
+            window = about["window"]
+            questions: dict[str, dict[str, Any]] = {
+                "get_video_state": {"video_id": PUSH_VIDEO},
+                "check_inbox_membership": {"viewer_id": VIEWER, "video_id": PUSH_VIDEO},
+                "get_fanout_mode": {"author_id": PUSH_AUTHOR},
+                "kafka_group_describe": {"group": GROUP},
+                "mysql_table_indexes": {"table": "user_follow"},
+                "prom_query_range": {"metric": "group_lag", "target": GROUP, "window": window},
+                "loki_query_range": {"service": "streamhub-api", "window": window},
+            }
+            answers = {name: await client.call_tool(name, args) for name, args in questions.items()}
+            stranger = await client.call_tool("get_video_state", {"video_id": PULL_VIDEO})
+            return answers, stranger, await client.call_tool("diagnose_incident")
+
+    answers, stranger, told = asyncio.run(ask())
+    for name, answer in answers.items():
+        assert not answer.is_error, (name, answer.content[0].text)
+        assert answer.structured_content["result"]["source"] == "live"
+    assert answers["get_video_state"].structured_content["result"]["data"]["status"] == "PUBLISHED"
+    assert stranger.structured_content["result"]["error"]["code"] == ErrorCode.SCOPE_DENIED
+    assert told.structured_content["report"]["verdict"] == "normal"
+    assert told.structured_content["budget_left"]["calls"] < 20 - len(answers)
 
 
 def test_the_normal_pull_path() -> None:

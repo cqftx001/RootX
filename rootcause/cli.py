@@ -32,6 +32,7 @@ from rootcause.tools.toolbox import Backend, Toolbox
 SETTLED = timedelta(seconds=2)  # after which a scrape is stored for certain
 SHORTEST, LONGEST = timedelta(seconds=15), timedelta(hours=1)
 BASELINES = timedelta(seconds=30), timedelta(minutes=10)
+SESSION = timedelta(minutes=30)  # of an MCP client, which thinks between its questions
 UNITS = {"s": "seconds", "m": "minutes", "h": "hours"}
 
 
@@ -111,7 +112,9 @@ def incident_of(options: argparse.Namespace, now: datetime) -> tuple[Incident, S
 
 
 def investigate(incident: Incident, scope: Scope, backend: Backend, options: argparse.Namespace) -> None:
-    budget = Budget(calls=options.calls, heavy_calls=min(2, options.calls), tokens=0, wall_ms=120_000)
+    allowed = SESSION if options.mcp else timedelta(minutes=2)
+    wall_ms = int(allowed.total_seconds() * 1000)
+    budget = Budget(calls=options.calls, heavy_calls=min(2, options.calls), tokens=0, wall_ms=wall_ms)
     tools = Toolbox(
         run_id=str(uuid.uuid4()),
         scope=scope,
@@ -120,6 +123,11 @@ def investigate(incident: Incident, scope: Scope, backend: Backend, options: arg
         budget=BudgetMeter(budget),
         backend=backend,
     )
+    if options.mcp:
+        from rootcause.mcp_server import serve  # it takes a while to load, and no other command needs it
+
+        serve(incident, tools, STRATEGIES[options.strategy])
+        return
     report = STRATEGIES[options.strategy](incident, tools)
     if options.json:
         found = {
@@ -192,7 +200,13 @@ def parser() -> argparse.ArgumentParser:
         " fixed: all checks in one order",
     )
     how.add_argument("--calls", type=int, choices=range(1, 41), default=20, metavar="N", help="at most (20)")
-    how.add_argument("--json", action="store_true", help="the report with all of its evidence")
+    output = how.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="the report with all of its evidence")
+    output.add_argument(
+        "--mcp",
+        action="store_true",
+        help="no report: offer the tools for this one incident to an MCP client, on stdin and stdout",
+    )
 
     top = argparse.ArgumentParser(prog="python -m rootcause", description=__doc__)
     commands = top.add_subparsers(required=True, metavar="command")
@@ -231,7 +245,8 @@ def parser() -> argparse.ArgumentParser:
 def main(arguments: Sequence[str] | None = None) -> int:
     """0: there is a report, whatever it says. 1: there is none. 2: wrong usage."""
     options = parser().parse_args(arguments)
-    logging.getLogger("rootcause.audit").setLevel(logging.ERROR)  # the report names what did not answer
+    if not getattr(options, "mcp", False):  # the report names what did not answer
+        logging.getLogger("rootcause.audit").setLevel(logging.ERROR)
     try:
         options.run(options)
     except Refused as refusal:
