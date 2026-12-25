@@ -31,6 +31,7 @@ from redis.retry import Retry
 
 from lab import __main__ as control
 from lab import experiment, faults, normal, probe, seed, services
+from lab.__main__ import compose
 from lab.config import AGENT_DB, AGENT_ENV, KAFKA_BOOTSTRAP, LOGS, MYSQL_PORT, PROJECT, REDIS_PORTS, ROOT
 from lab.faults import LikeDispatchPending
 from lab.probe import LIKE_GROUP
@@ -621,6 +622,7 @@ def intake(tmp_path: Path) -> Iterator[httpx.Client]:
         "ROOTCAUSE_PRINCIPALS": str(who),
         "ROOTCAUSE_PROMETHEUS_URL": AGENT_ENV["ROOTCAUSE_PROMETHEUS_URL"],
         "ROOTCAUSE_ALERT_SECONDS": "2",
+        "ROOTCAUSE_ALERT_QUIET_SECONDS": "60",
     }
     command = [sys.executable, "-m", "rootcause", "serve", "--port", str(port)]
     with psycopg.connect(AGENT_DB, autocommit=True) as connection:
@@ -640,6 +642,9 @@ def intake(tmp_path: Path) -> Iterator[httpx.Client]:
                     assert time.monotonic() < deadline, (tmp_path / "serve.log").read_text()
                     time.sleep(0.1)
                 yield client
+            told = (tmp_path / "serve.log").read_text()
+            assert "rootcause.audit caller=oncall incident=" in told and " alert=ServiceDown target=" in told
+            assert AGENT_DB.partition("@")[2].partition("/")[0] not in told
         finally:
             process.terminate()
             process.wait(15)
@@ -661,7 +666,7 @@ def test_a_stopped_worker_is_reported_by_alerts_and_by_a_user(intake: httpx.Clie
     def wait(until: Callable[[dict[tuple[str, str], Any]], bool]) -> dict[tuple[str, str], Any]:
         deadline = time.monotonic() + 120
         while not until(found := alerts()):
-            assert time.monotonic() < deadline, {k: v["resolved_at"] for k, v in found.items()}
+            assert time.monotonic() < deadline, {k: v["quiet_since"] for k, v in found.items()}
             time.sleep(1)
         return found
 
@@ -674,6 +679,28 @@ def test_a_stopped_worker_is_reported_by_alerts_and_by_a_user(intake: httpx.Clie
         try:
             found = wait(lambda found: {down, *empty} <= found.keys())
             assert all(not filed["scope"]["viewer_ids"] for filed in found.values())
+
+            # Prometheus forgets since when these have been true, and tells another start. Still the same.
+            def starts() -> dict[str, str]:
+                answer = httpx.get(f"{AGENT_ENV['ROOTCAUSE_PROMETHEUS_URL']}/api/v1/alerts").json()
+                firing = [a for a in answer["data"]["alerts"] if a["state"] == "firing"]
+                return {json.dumps(a["labels"], sort_keys=True): a["activeAt"] for a in firing}
+
+            before = starts()
+            compose("restart", "prometheus")
+            restarted = datetime.now(UTC).isoformat()
+
+            def seen_since(now: dict[tuple[str, str], Any]) -> bool:
+                return all(now[key]["last_seen_at"] > restarted for key in found)
+
+            again = wait(seen_since)
+            assert {k: v["incident"]["incident_id"] for k, v in again.items()}.items() >= {
+                k: v["incident"]["incident_id"] for k, v in found.items()
+            }.items()
+            after = starts()
+            both = before.keys() & after.keys()
+            assert both and all(before[labels] != after[labels] for labels in both)
+            print("restarted:", len(before), len(after))
             complaint = {
                 "entry": "complaint",
                 "symptom": "feed_missing",
@@ -687,7 +714,7 @@ def test_a_stopped_worker_is_reported_by_alerts_and_by_a_user(intake: httpx.Clie
         finally:
             fault.recover()
             fault.verify_recovered()
-    ended = wait(lambda found: all(filed["resolved_at"] for filed in found.values()))
+    ended = wait(lambda found: all(filed["quiet_since"] for filed in found.values()))
     assert {key: filed["incident"]["incident_id"] for key, filed in found.items()}.items() <= {
         key: filed["incident"]["incident_id"] for key, filed in ended.items()
     }.items()

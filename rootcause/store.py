@@ -4,7 +4,7 @@ What must not exist twice is unique in the schema, so several processes can take
 """
 
 from collections.abc import Iterable
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
 
@@ -14,6 +14,7 @@ from psycopg_pool import ConnectionPool
 
 from rootcause.contracts.base import ContractModel, Text, UtcDatetime
 from rootcause.contracts.incident import Incident, Scope
+from rootcause.incidents import LONGEST
 
 SCHEMA = Path(__file__).with_name("schema.sql")
 _SCHEMA_LOCK = 0x526F6F7443  # any number, as long as every process takes the same
@@ -27,7 +28,8 @@ class Filed(ContractModel):
     received_at: UtcDatetime
     last_seen_at: UtcDatetime
     seen: int
-    resolved_at: UtcDatetime | None
+    # Of an alert: when it was last seen, once Prometheus has gone on without it. No proof that it is over.
+    quiet_since: UtcDatetime | None
 
 
 class Link(ContractModel):
@@ -44,7 +46,7 @@ class KeyReusedError(Exception):
     """The same request key came with another request."""
 
 
-_FILED = "incident, scope, status, reported_by, received_at, last_seen_at, seen, resolved_at"
+_FILED = "incident, scope, status, reported_by, received_at, last_seen_at, seen, quiet_since"
 
 
 class Store:
@@ -103,12 +105,20 @@ class Store:
         return known, False
 
     def file_alert(self, incident: Incident, scope: Scope, key: str, now: datetime) -> tuple[Filed, bool]:
+        """The incident of this firing, and whether it is new. ``absent`` ends a firing."""
+        began = incident.alerts[0].starts_at
         with self._pool.connection() as connection:
+            # Nobody may have asked for days. What began long after the last look is another one.
+            connection.execute(
+                "UPDATE incident SET quiet_since = last_seen_at"
+                " WHERE alert_key = %s AND quiet_since IS NULL AND last_seen_at + %s < %s",
+                (key, LONGEST, began),
+            )
             row = connection.execute(
                 "INSERT INTO incident (incident_id, reported_by, alert_key, incident, scope, received_at,"
                 " last_seen_at) VALUES (%s, 'prometheus', %s, %s, %s, %s, %s)"
-                # Not firing for a moment, as while Prometheus restarts, is not the end of this firing.
-                " ON CONFLICT (alert_key) DO UPDATE SET seen = incident.seen + 1, resolved_at = NULL,"
+                " ON CONFLICT (alert_key) WHERE quiet_since IS NULL DO UPDATE"
+                " SET seen = incident.seen + 1, missing_since = NULL,"
                 " last_seen_at = greatest(incident.last_seen_at, excluded.last_seen_at)"
                 f" RETURNING {', '.join(f'incident.{name.strip()}' for name in _FILED.split(','))}",
                 (incident.incident_id, key, _json(incident), _json(scope), now, now),
@@ -117,14 +127,22 @@ class Store:
         filed = Filed.model_validate(row)
         return filed, filed.incident.incident_id == incident.incident_id
 
-    def resolve_all_but(self, keys: Iterable[str], now: datetime) -> int:
-        """The alerts that Prometheus no longer reports. Only after it has answered."""
+    def absent(self, present: Iterable[str], asked: datetime, quiet: timedelta) -> None:
+        """Prometheus was asked then and reported just these. Those that stay away for ``quiet`` are closed.
+
+        To be called before ``file_alert``, so that what comes back too late is another firing."""
         with self._pool.connection() as connection:
-            return connection.execute(
-                "UPDATE incident SET resolved_at = %s"
-                " WHERE alert_key IS NOT NULL AND resolved_at IS NULL AND alert_key <> ALL(%s)",
-                (now, list(keys)),
-            ).rowcount
+            connection.execute(
+                "UPDATE incident SET quiet_since = last_seen_at"
+                " WHERE alert_key IS NOT NULL AND quiet_since IS NULL AND missing_since + %s <= %s",
+                (quiet, asked),
+            )
+            connection.execute(
+                "UPDATE incident SET missing_since = %s WHERE alert_key IS NOT NULL AND quiet_since IS NULL"
+                # Another process may have seen it since.
+                " AND missing_since IS NULL AND last_seen_at < %s AND alert_key <> ALL(%s)",
+                (asked, asked, list(present)),
+            )
 
     def get(self, incident_id: str) -> Filed | None:
         with self._pool.connection() as connection:

@@ -11,7 +11,7 @@ import re
 import threading
 import tomllib
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Callable, Iterator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
@@ -96,7 +96,8 @@ class SplitRequest(ContractModel):
 
 
 class Health(ContractModel):
-    alerts_read_at: datetime | None  # None: not since the start, or nobody asks for alerts
+    asks_for_alerts: bool
+    alerts_read_at: datetime | None  # None: not once since the start
 
 
 class Problem(Exception):
@@ -127,9 +128,17 @@ def _parse[T: ContractModel](kind: type[T], body: bytes) -> T:
         known = {*kind.model_fields, *(n for f in ("subject", "context") for n in _fields(kind, f))}
         places = {".".join(str(part) for part in p["loc"] if str(part) in known) or "body" for p in problems}
         raise Problem(422, "invalid", "not a valid request", fields=sorted(places)) from None
-    if "\\u0000" in parsed.model_dump_json():  # PostgreSQL has no such character
+    if any("\0" in text for text in _texts(parsed.model_dump())):  # PostgreSQL has no such character
         raise Problem(422, "invalid", "not a valid request", fields=["body"])
     return parsed
+
+
+def _texts(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for one in value.values():
+            yield from _texts(one)
 
 
 def _fields(kind: type[ContractModel], name: str) -> tuple[str, ...]:
@@ -155,7 +164,7 @@ def build(
             watch.stop()
             thread.join(timeout=10)
 
-    app = FastAPI(title="RootCause Agent", docs_url=None, redoc_url=None, lifespan=lifespan)
+    app = FastAPI(title="RootCause Agent", openapi_url=None, lifespan=lifespan)
 
     def caller(authorization: Annotated[str | None, Header()] = None) -> Principal:
         scheme, _, token = (authorization or "").partition(" ")
@@ -206,7 +215,7 @@ def build(
     @app.get("/healthz")
     def health() -> Health:
         store.answers()
-        return Health(alerts_read_at=watch.answered_at if watch else None)
+        return Health(asks_for_alerts=watch is not None, alerts_read_at=watch and watch.answered_at)
 
     @app.post("/incidents", status_code=201)
     def report(
@@ -234,6 +243,8 @@ def build(
             if known is None:
                 at = now()
                 incident, scope = of_complaint(str(uuid.uuid4()), request, at)
+                if not who.on_call:  # nothing shows that it was a request of this viewer
+                    scope = scope.model_copy(update={"request_ids": frozenset()})
                 known, fresh = store.file_complaint(incident, scope, who.name, at, idempotency_key, sha256)
         except KeyReusedError:
             raise Problem(409, "key_reused", "this Idempotency-Key came with another request") from None

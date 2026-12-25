@@ -12,6 +12,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from psycopg import Error as DatabaseError
+from psycopg.conninfo import conninfo_to_dict
 from pydantic import ValidationError
 from pydantic_settings import BaseSettings
 
@@ -26,7 +27,6 @@ from rootcause.tools import snapshot
 from rootcause.tools.budget import BudgetMeter
 from rootcause.tools.errors import ToolFailure
 from rootcause.tools.history import BusyError, StatementHistory, watch
-from rootcause.tools.live import LiveBackend
 from rootcause.tools.registry import TOOLS
 from rootcause.tools.replay import ReplayBackend
 from rootcause.tools.toolbox import Backend, Toolbox
@@ -113,6 +113,8 @@ def settings[T: BaseSettings](kind: type[T]) -> T:
 
 
 def diagnose(options: argparse.Namespace) -> None:
+    from rootcause.tools.live import LiveBackend  # here, so that serve never loads it
+
     backend = LiveBackend(settings(ReadOnlySettings))
     incident, scope = incident_of(options, backend.now())
     investigate(incident, scope, backend, options)
@@ -132,6 +134,8 @@ def keep_watching(options: argparse.Namespace) -> None:
     if connection.statement_history is None:
         raise Refused("ROOTCAUSE_STATEMENT_HISTORY has to name the file to write")
     print(f"writing {connection.statement_history}, stop with Ctrl-C", file=sys.stderr, flush=True)
+    from rootcause.tools.live import LiveBackend
+
     history = StatementHistory(connection.statement_history)
     try:
         watch(LiveBackend(connection), history, lambda text: print(text, file=sys.stderr, flush=True))
@@ -148,14 +152,25 @@ def serve(options: argparse.Namespace) -> None:
 
     config = settings(ServiceSettings)
     principals = load_principals(config.principals)
-    store = Store(config.database_url.get_secret_value())
+    address = config.database_url.get_secret_value()
+    try:
+        conninfo_to_dict(address)
+    except DatabaseError:  # its text holds the address
+        raise Refused("ROOTCAUSE_DATABASE_URL is not the address of a PostgreSQL database") from None
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    # It repeats the address, too. What fails is logged by its kind in api.py and alerts.py.
+    logging.getLogger("psycopg.pool").setLevel(logging.CRITICAL)
+    store = Store(address)
     try:
         store.prepare()
     except DatabaseError as error:  # its text may hold the address and the user
         store.close()
         raise Refused(f"the database does not answer: {type(error).__name__}") from None
-    url = config.prometheus_url
-    watch = AlertWatch(store, url, config.alert_seconds) if url else None
+    watch = None
+    if config.prometheus_url:
+        quiet = timedelta(seconds=config.alert_quiet_seconds)
+        watch = AlertWatch(store, str(config.prometheus_url), config.alert_seconds, quiet)
     try:
         uvicorn.run(build(store, principals, watch), host=options.host, port=options.port)
     finally:
@@ -245,7 +260,8 @@ def parser() -> argparse.ArgumentParser:
 def main(arguments: Sequence[str] | None = None) -> int:
     """0: there is a report, whatever it says. 1: there is none. 2: wrong usage."""
     options = parser().parse_args(arguments)
-    if not getattr(options, "mcp", False):  # the report names what did not answer
+    # The report names what did not answer, and nobody else reads along.
+    if options.run in (diagnose, replay) and not options.mcp:
         logging.getLogger("rootcause.audit").setLevel(logging.ERROR)
     try:
         options.run(options)

@@ -1,20 +1,24 @@
 """Asks Prometheus which alerts fire. One firing of one alert is one incident, however often it is seen.
 
+A firing lasts until Prometheus has answered for some minutes without the alert. The start that Prometheus
+gives does not tell firings apart: after a restart it forgets since when a short-lived rule has been true.
+
 Alerts at the same time stay apart: that they have one cause is for the diagnosis or a person to say.
 """
 
 import hashlib
 import json
 import logging
+import math
 import threading
 import uuid
 from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import httpx
-from psycopg import Error as DatabaseError
-from pydantic import BaseModel
+from pydantic import BaseModel, ValidationError
 
 from rootcause.contracts.incident import Alert
 from rootcause.incidents import of_alert
@@ -27,9 +31,9 @@ NAME = "alertname"
 
 class _Reported(BaseModel):
     labels: dict[str, str]
-    state: str
-    activeAt: datetime
-    value: float | None = None
+    state: Any = None  # looked at one by one: an odd alert must not hide the others
+    activeAt: Any = None
+    value: Any = None
 
 
 class _Alerts(BaseModel):
@@ -43,9 +47,9 @@ class _Answer(BaseModel):
 
 @dataclass(frozen=True)
 class Firing:
-    alert: Alert
+    alert: Alert | None  # None: it is there, but it cannot be read
     target: str
-    key: str
+    key: str  # of the alert, not of this firing
 
 
 def target_of(labels: dict[str, str]) -> str | None:
@@ -60,16 +64,30 @@ def firing(answer: object) -> list[Firing]:
     """Those that fire and are about something this agent knows."""
     found = []
     for reported in _Answer.model_validate(answer).data.alerts:
-        if reported.state != "firing":
+        target = target_of(reported.labels)
+        if target is None or reported.state in ("pending", "inactive"):
             continue
-        target, name = target_of(reported.labels), reported.labels.get(NAME)
-        if target is None or not name:
-            log.info("an alert is about nothing that is registered")
-            continue
-        alert = Alert(name=name, labels=reported.labels, starts_at=reported.activeAt, value=reported.value)
         fingerprint = hashlib.sha256(json.dumps(reported.labels, sort_keys=True).encode()).hexdigest()
-        found.append(Firing(alert, target, f"{fingerprint}|{target}|{alert.starts_at.isoformat()}"))
+        found.append(Firing(_read(reported), target, f"{fingerprint}|{target}"))
     return found
+
+
+def _read(reported: _Reported) -> Alert | None:
+    try:
+        value = float(reported.value)
+    except (TypeError, ValueError):
+        value = math.nan
+    if reported.state != "firing" or any("\0" in part for pair in reported.labels.items() for part in pair):
+        return None
+    try:
+        return Alert(
+            name=reported.labels.get(NAME, ""),
+            labels=reported.labels,
+            starts_at=reported.activeAt,
+            value=value if math.isfinite(value) else None,  # a rule may well divide by zero
+        )
+    except ValidationError:
+        return None
 
 
 class AlertWatch:
@@ -78,6 +96,7 @@ class AlertWatch:
         store: Store,
         prometheus_url: str,
         every: float,
+        quiet: timedelta = timedelta(minutes=5),
         http: httpx.Client | None = None,
         now: Callable[[], datetime] = lambda: datetime.now(UTC),
     ) -> None:
@@ -85,6 +104,7 @@ class AlertWatch:
         self._store = store
         self._url = f"{prometheus_url.rstrip('/')}/api/v1/alerts"
         self._every = every
+        self._quiet = quiet
         self._http = http or httpx.Client(timeout=5)
         self._now = now
         self._stop = threading.Event()
@@ -95,27 +115,28 @@ class AlertWatch:
         response = self._http.get(self._url)
         response.raise_for_status()
         current = firing(response.json())
+        self._store.absent([one.key for one in current], asked, self._quiet)
         new = 0
         for one in current:
+            if one.alert is None:
+                log.warning("an alert about %s cannot be read", one.target)
+                continue
             incident, scope = of_alert(str(uuid.uuid4()), one.alert, asked)
             filed, fresh = self._store.file_alert(incident, scope, one.key, asked)
             if fresh:
                 new += 1
-                log.info(
-                    "incident=%s alert=%s target=%s", filed.incident.incident_id, one.alert.name, one.target
-                )
-        self._store.resolve_all_but([one.key for one in current], asked)
+                name = filed.incident.incident_id
+                log.info("incident=%s alert=%s target=%s", name, one.alert.name, one.target)
         self.answered_at = asked
         return new
 
     def run(self) -> None:
-        """Until ``stop``. A failure is not "no alert": nothing is resolved, and /healthz tells how old the
-        last answer is."""
+        """Until ``stop``. A failure is not "no alert": nothing ends by it, and /healthz tells how old
+        the last answer is."""
         while not self._stop.is_set():
             try:
                 self.poll()
-            # ValueError: no JSON, or not what Prometheus answers.
-            except (httpx.HTTPError, ValueError, DatabaseError) as error:
+            except Exception as error:  # whatever it is, the next answer may be fine
                 log.warning("alerts not read: %s", type(error).__name__)
             self._stop.wait(self._every)
 

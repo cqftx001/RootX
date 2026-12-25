@@ -70,16 +70,16 @@ def opened(
 def of_complaint(name: str, request: IncidentRequest, now: datetime) -> tuple[Incident, Scope]:
     if request.observed_at > now + SKEW:
         raise Refused("observed_at is in the future")
-    began = min(request.observed_at, now) - BEFORE_COMPLAINT
-    if now - began > LONGEST:
+    if now - request.observed_at > LONGEST - BEFORE_COMPLAINT:
         raise Refused("observed_at is more than 55 minutes ago")
-    baseline, window = windows(began, None, now)
+    baseline, window = windows(min(request.observed_at, now) - BEFORE_COMPLAINT, None, now)
     return opened(name, request, baseline, window)
 
 
 def of_alert(name: str, alert: Alert, now: datetime) -> tuple[Incident, Scope]:
     """About a component. An alert names no user and no video, and nobody guesses whom it concerns."""
     request = IncidentRequest(entry="alert", symptom="component_alert", observed_at=now)
-    began = min(alert.starts_at, now) - BEFORE_ALERT  # its clock may be ahead
-    baseline, window = windows(max(began, now - LONGEST), None, now)
+    # Its clock may be ahead. Of one that has been firing for longer, only the last hour can be looked at.
+    began = min(max(alert.starts_at, now - LONGEST + BEFORE_ALERT), now) - BEFORE_ALERT
+    baseline, window = windows(began, None, now)
     return opened(name, request, baseline, window, [alert])
